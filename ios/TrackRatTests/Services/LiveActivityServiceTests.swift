@@ -202,4 +202,73 @@ class LiveActivityServiceTests: XCTestCase {
         XCTAssertNil(predicted)
         XCTAssertNil(confidence)
     }
+
+    // MARK: - Tracking Window Tests (issue #1979)
+
+    func testTrackingWindowIsSixHoursInsideApplesEightHourLimit() {
+        print("maxTrackingWindow = \(LiveActivityService.maxTrackingWindow)s")
+        XCTAssertEqual(LiveActivityService.maxTrackingWindow, 6 * 60 * 60)
+        XCTAssertLessThan(LiveActivityService.maxTrackingWindow, 8 * 60 * 60,
+                          "Must fit inside Apple's 8h Live Activity lifetime")
+    }
+
+    func testTrackingUnavailableReason_nilWhenArrivalInsideWindow() {
+        let now = Date()
+        // Mock arrives at PH one hour after departure: departs 4h out, arrives 5h out.
+        let train = MockDataFactory.createMockTrainV2(departureTime: now.addingTimeInterval(4 * 3600))
+        let reason = LiveActivityService.trackingUnavailableReason(for: train, to: "PH", now: now)
+        print("arrival +5h reason: \(reason ?? "nil")")
+        XCTAssertNil(reason)
+    }
+
+    func testTrackingUnavailableReason_countsTripDurationNotJustDeparture() {
+        let now = Date()
+        // Departs 5.5h out (inside 6h) but arrives 6.5h out, after pushes would stop.
+        let train = MockDataFactory.createMockTrainV2(departureTime: now.addingTimeInterval(5.5 * 3600))
+        let reason = LiveActivityService.trackingUnavailableReason(for: train, to: "PH", now: now)
+        let expectedFrom = now.addingTimeInterval(0.5 * 3600)
+        print("arrival +6.5h reason: \(reason ?? "nil")")
+        XCTAssertEqual(reason, "Updates from \(DateFormatter.easternTimeShort.string(from: expectedFrom))")
+    }
+
+    func testTrackingUnavailableReason_usesDelayAdjustedArrival() {
+        let now = Date()
+        // Scheduled arrival 5.5h out, but a 45 min delay on the destination stop pushes it past 6h.
+        var train = MockDataFactory.createMockTrainV2(departureTime: now.addingTimeInterval(4.5 * 3600))
+        let scheduledArrival = now.addingTimeInterval(5.5 * 3600)
+        train.stops?[1] = StopV2(
+            stationCode: "PH", stationName: "Philadelphia", sequence: 2,
+            scheduledArrival: scheduledArrival, scheduledDeparture: nil,
+            updatedArrival: scheduledArrival.addingTimeInterval(45 * 60), updatedDeparture: nil,
+            actualArrival: nil, actualDeparture: nil, track: nil, rawStatus: nil,
+            hasDepartedStation: false, predictedArrival: nil, predictedArrivalSamples: nil
+        )
+        let reason = LiveActivityService.trackingUnavailableReason(for: train, to: "PH", now: now)
+        print("delayed arrival +6.25h reason: \(reason ?? "nil")")
+        XCTAssertNotNil(reason, "A delay that pushes arrival past the window must block the start")
+    }
+
+    func testTrackingUnavailableReason_cancelledAndCompleted() {
+        let soon = Date().addingTimeInterval(600)
+        let cancelled = MockDataFactory.createMockTrainV2(departureTime: soon, isCancelled: true)
+        let completed = MockDataFactory.createMockTrainV2(departureTime: soon, isCompleted: true)
+        XCTAssertEqual(LiveActivityService.trackingUnavailableReason(for: cancelled, to: "PH"), "Cancelled")
+        XCTAssertEqual(LiveActivityService.trackingUnavailableReason(for: completed, to: "PH"), "Trip completed")
+    }
+
+    func testStartTrackingTrainRefusesFarFutureTrainWithoutStarting() async {
+        let train = MockDataFactory.createMockTrainV2(departureTime: Date().addingTimeInterval(12 * 3600))
+        do {
+            try await liveActivityService.startTrackingTrain(
+                train, from: "NY", to: "PH", origin: "New York Penn Station", destination: "Philadelphia"
+            )
+            XCTFail("Start must be refused for a train arriving 13h out")
+        } catch LiveActivityError.trainNotTrackable(let reason) {
+            print("refused with: \(reason)")
+            XCTAssertTrue(reason.hasPrefix("Updates from "))
+        } catch {
+            XCTFail("Expected trainNotTrackable, got \(error)")
+        }
+        XCTAssertNil(liveActivityService.currentActivity)
+    }
 }

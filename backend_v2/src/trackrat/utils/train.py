@@ -4,19 +4,21 @@ Train-related utility functions for TrackRat V2.
 
 import re
 from collections.abc import Container
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from sqlalchemy import Select, and_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm.base import NO_VALUE
 from structlog import get_logger
 
-from trackrat.utils.time import normalize_to_et
+from trackrat.models.database import TrainJourney
+from trackrat.utils.time import normalize_to_et, now_et
 
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from trackrat.models.database import JourneyStop, TrainJourney
+    from trackrat.models.database import JourneyStop
 
 
 def _stops_loaded(journey: "TrainJourney") -> bool:
@@ -601,3 +603,81 @@ def parse_njt_line_code(line: str) -> str:
     # Unknown — log for investigation, fall back to truncation
     logger.warning("unknown_njt_line_name", line=line, fallback=line[:2])
     return line[:2]
+
+
+def live_activity_journey_query(
+    train_number: str, data_source: str | None
+) -> Select[tuple[TrainJourney]]:
+    """The journey a Live Activity for ``train_number`` follows.
+
+    Shared by the push job and ``/live-activities/register`` so registration
+    checks the same run that will be pushed. Callers add their own eager loads.
+
+    Filter by data_source when the token has one to avoid picking the wrong
+    journey on cross-system train_id collisions.
+
+    Don't anchor to today's date alone: PATH (and any late-night service)
+    stamps ``journey_date`` from the origin departure, which for trains that
+    begin late in the ET evening sits on the *previous* calendar day once the
+    user pulls into a midnight-or-later stop. An equality filter on today's
+    date would miss those rows and silently stop push updates while the trip
+    is still in progress (issue #1211). Search a 2-day window (yesterday +
+    today) and take the most recently updated journey — token ``expires_at``
+    is only 6 h so we can't pick up something genuinely stale, and
+    ``ORDER BY journey_date DESC`` keeps tomorrow's pre-generated SCHEDULED
+    rows from outranking today's OBSERVED one for recurring NJT train numbers.
+    PATH alone may also match tomorrow: a train departing just after midnight
+    is dated tomorrow while it is already listed tonight (issue #1918), and
+    PATH ids embed the origin epoch, so no other trip can share the id.
+    """
+    today = now_et().date()
+    filters = [
+        TrainJourney.train_id == train_number,
+        TrainJourney.journey_date >= today - timedelta(days=1),
+        or_(
+            TrainJourney.journey_date <= today,
+            and_(
+                TrainJourney.data_source == "PATH",
+                TrainJourney.journey_date <= today + timedelta(days=1),
+            ),
+        ),
+    ]
+    if data_source:
+        filters.append(TrainJourney.data_source == data_source)
+    return (
+        select(TrainJourney)
+        .where(and_(*filters))
+        .order_by(
+            TrainJourney.journey_date.desc(),
+            TrainJourney.last_updated_at.desc(),
+        )
+        .limit(1)
+    )
+
+
+def live_activity_rejection_reason(
+    journey: "TrainJourney", destination_code: str, expires_at: datetime
+) -> str | None:
+    """Why a Live Activity can't follow ``journey``, or None when it can.
+
+    Backstop for the iOS gate (issue #1979), which also covers clients that
+    predate it: a cancelled or completed run gets no useful pushes, and a trip
+    arriving after the registration expires loses its pushes mid-ride. Uses the
+    scheduled arrival, so it never refuses a trip the delay-aware iOS gate
+    allowed. ``journey.stops`` must be loaded; an unknown arrival is allowed.
+    """
+    if journey.is_cancelled:
+        return "cancelled"
+    if journey.is_completed:
+        return "completed"
+    arrival = next(
+        (
+            stop.scheduled_arrival
+            for stop in journey.stops
+            if stop.station_code == destination_code
+        ),
+        None,
+    )
+    if arrival is not None and normalize_to_et(arrival) > expires_at:
+        return "arrives_after_expiry"
+    return None

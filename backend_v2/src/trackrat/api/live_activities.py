@@ -12,14 +12,27 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.db.engine import get_db
-from trackrat.models.database import TRAIN_ID_MAX_LENGTH, LiveActivityToken
+from trackrat.models.database import (
+    TRAIN_ID_MAX_LENGTH,
+    LiveActivityToken,
+    TrainJourney,
+)
 from trackrat.services.gtfs import GTFSService
 from trackrat.utils.time import now_et
+from trackrat.utils.train import (
+    live_activity_journey_query,
+    live_activity_rejection_reason,
+)
 
 logger = get_logger(__name__)
+
+# How long a registration receives pushes. Mirrored by
+# LiveActivityService.maxTrackingWindow on iOS (issue #1979).
+LIVE_ACTIVITY_TTL = timedelta(hours=6)
 
 router = APIRouter(prefix="/api/v2/live-activities", tags=["live-activities"])
 
@@ -52,10 +65,29 @@ async def register_live_activity(
     """Register or update an iOS Live Activity for push notifications.
 
     If a token already exists, updates the associated train and stations.
-    Registrations expire after 6 hours.
+    Registrations expire after LIVE_ACTIVITY_TTL. A journey that is cancelled,
+    completed, or arrives after expiry is refused with 422.
     """
-    # Simple expiration: 6 hours from now
-    expires_at = now_et() + timedelta(hours=6)
+    expires_at = now_et() + LIVE_ACTIVITY_TTL
+
+    journey = await db.scalar(
+        live_activity_journey_query(request.train_number, request.data_source).options(
+            selectinload(TrainJourney.stops)
+        )
+    )
+    if journey is not None:
+        reason = live_activity_rejection_reason(
+            journey, request.destination_code, expires_at
+        )
+        if reason is not None:
+            logger.info(
+                "live_activity_registration_refused",
+                train_number=request.train_number,
+                destination=request.destination_code,
+                data_source=request.data_source,
+                reason=reason,
+            )
+            raise HTTPException(status_code=422, detail=reason)
 
     # Check if token already exists
     existing = await db.execute(
