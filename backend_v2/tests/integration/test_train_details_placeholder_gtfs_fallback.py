@@ -209,6 +209,39 @@ class TestPlaceholderGtfsFallback:
         print(f"stops={codes}")
         assert codes == ["HB"]
 
+    async def test_cancelled_placeholder_keeps_db_response(
+        self, db_session: AsyncSession
+    ):
+        """A placeholder cancelled by unobserved-train reconciliation stays
+        cancelled: GTFS details would report it as running (PR #2032 review)."""
+        today = now_et().date()
+        await _seed_gtfs(db_session, today)
+        journey = _journey(today, complete=False)
+        journey.is_cancelled = True
+        journey.cancellation_reason = "not_observed"
+        db_session.add(journey)
+        db_session.add(_placeholder_stop(journey))
+        await db_session.commit()
+
+        response = await get_train_details(
+            train_id=TRAIN_ID,
+            date=today,
+            refresh=False,
+            include_predictions=False,
+            from_station=None,
+            data_source="NJT",
+            db=db_session,
+        )
+
+        codes = [s.station.code for s in response.train.stops]
+        print(
+            f"is_cancelled={response.train.is_cancelled} "
+            f"reason={response.train.cancellation_reason} stops={codes}"
+        )
+        assert response.train.is_cancelled is True
+        assert response.train.cancellation_reason == "not_observed"
+        assert codes == ["HB"]
+
     async def test_complete_db_journey_preferred_over_gtfs(
         self, db_session: AsyncSession
     ):

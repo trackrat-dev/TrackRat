@@ -523,8 +523,13 @@ async def get_train_details(
     # An NJT SCHEDULED row keeps its single placeholder stop until
     # getTrainStopList has data for it, which before the train is live it
     # usually doesn't (issue #2020) — and since #2011 a prior-run response is
-    # skipped too. GTFS has the full timetable the board already lists.
-    if not journey.has_complete_journey and len(journey.stops) < 2:
+    # skipped too. GTFS has the full timetable the board already lists. A
+    # cancelled row is kept: GTFS knows nothing of the cancellation.
+    if (
+        not journey.has_complete_journey
+        and not journey.is_cancelled
+        and len(journey.stops) < 2
+    ):
         gtfs_details = await GTFSService().get_train_details(
             db,
             train_id,
