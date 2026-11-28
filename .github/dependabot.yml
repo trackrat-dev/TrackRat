@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # SQLAlchemy 2.1 removed sqlalchemy.ext.mypy.plugin; without it mypy reports
+      # ~725 errors on the legacy Column() models. Unblock after the Mapped[] migration.
+      - dependency-name: "sqlalchemy"
+        versions: ["2.1.x"]
 
   - package-ecosystem: "npm"
     directory: "/webpage_v2"
