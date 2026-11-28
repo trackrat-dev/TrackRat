@@ -224,7 +224,7 @@ def sync_engine(test_settings):
     from sqlalchemy import create_engine
 
     # Convert async URL to sync URL
-    sync_url = TEST_DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    sync_url = TEST_DATABASE_URL.replace("+asyncpg", "+psycopg2")
     engine = create_engine(sync_url)
 
     # Create tables
