@@ -577,7 +577,13 @@ def test_leg_groups_are_well_formed_subway_line_codes(
 # reported "0 trips" plus an ASYMMETRY FAIL for a line that doesn't run.
 
 TRIP_BIDI_STUBS = """
-BOLD=""; NC=""; DOW_NAME="Saturday"
+BOLD=""; NC=""; DOW_NAME="Saturday"; API="http://api"; TODAY="2026-11-26"
+API_CODE=200; TIMETABLE='[{}]'
+api() {
+  echo "$1" >> "$TMPDIR/api_calls.txt"
+  printf '{"departures": %s}' "$TIMETABLE" > "$TMPDIR/resp.json"
+  echo "$API_CODE"
+}
 station_system() { :; }
 is_source_disabled() { return 1; }
 skip() { echo "SKIP $*"; }
@@ -586,12 +592,20 @@ trip_test() { echo "TRIP $2->$3"; return 0; }
 """
 
 
+def _api_calls(tmp_path: Path) -> list[str]:
+    """URLs the stubbed `api` was asked for, in order."""
+    calls = tmp_path / "api_calls.txt"
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
 def _run_bash(tmp_path: Path, routes: list[str], body: str) -> tuple[int, str]:
     """Run `body` with ROUTES set to `routes` and the real helper functions."""
     array = " ".join(f'"{r}"' for r in routes)
     script = tmp_path / "harness.sh"
     script.write_text(
-        f"ROUTES=({array})\n{TRIP_BIDI_STUBS}\n"
+        f'TMPDIR="{tmp_path}"\nROUTES=({array})\n{TRIP_BIDI_STUBS}\n'
+        f"{_shell_function('has_timetable_today')}\n"
+        f"{_shell_function('weekday_service_gap')}\n"
         f"{_shell_function('is_weekday_only_pair')}\n"
         f"{_shell_function('trip_bidi')}\n{body}\n"
     )
@@ -618,10 +632,12 @@ FIXTURE_ROUTES = ["Weekday|AA|BB|PATH||w", "Daily|AA|CC|PATH||", "Sched|DD|EE|PA
 def test_is_weekday_only_pair(
     tmp_path: Path, from_code: str, to_code: str, expected: int
 ) -> None:
-    rc, _ = _run_bash(
+    rc, out = _run_bash(
         tmp_path, FIXTURE_ROUTES, f"is_weekday_only_pair {from_code} {to_code}"
     )
     assert rc == expected, f"{from_code}->{to_code}: rc={rc}, want {expected}"
+    # A match prints the row's source: trip_bidi probes that source's timetable.
+    assert out.strip() == ("PATH" if expected == 0 else ""), out
 
 
 @pytest.mark.parametrize("is_weekend,searched", [("true", False), ("false", True)])
@@ -637,6 +653,37 @@ def test_trip_bidi_skips_weekday_only_pair_only_on_weekends(
     assert ("TRIP AA->BB" in out) == searched, out
     assert ("SKIP Pair (weekday-only, today is Saturday)" in out) != searched, out
     assert "FAIL" not in out, out
+
+
+def test_trip_bidi_skips_weekday_only_pair_on_a_weekday_holiday(
+    tmp_path: Path,
+) -> None:
+    """Thanksgiving (#2017): a Thursday, but the timetable runs no trips."""
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        'IS_WEEKEND=false\nTIMETABLE=\'[]\'\ntrip_bidi "Pair" "BB" "AA" "direct"',
+    )
+    assert "TRIP" not in out, out
+    assert "SKIP Pair (weekday-only, no timetabled trips today)" in out, out
+    calls = _api_calls(tmp_path)
+    assert len(calls) == 1, calls
+    assert "from=BB&to=AA&" in calls[0] and "data_sources=PATH&" in calls[0], (
+        "The probe must ask about the searched pair, on the w row's source; "
+        f"got {calls[0]}"
+    )
+
+
+def test_trip_bidi_never_probes_the_timetable_for_daily_pairs(
+    tmp_path: Path,
+) -> None:
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        'IS_WEEKEND=false\ntrip_bidi "Pair" "AA" "CC" "direct"',
+    )
+    assert "TRIP AA->CC" in out and "TRIP CC->AA" in out, out
+    assert _api_calls(tmp_path) == [], "A daily pair has no reason to be probed"
 
 
 def test_trip_bidi_still_searches_daily_pairs_on_weekends(tmp_path: Path) -> None:
@@ -663,6 +710,105 @@ def test_path_hoboken_wtc_trip_search_is_weekday_only_in_the_real_script(
             tmp_path, real_routes, f'is_weekday_only_pair "{args[1]}" "{args[2]}"'
         )
         assert rc == 0, f"{args[0]} would still be searched on weekends"
+
+
+# ── Weekday holidays come from the backend's timetable (issue #2017) ────────
+#
+# Thanksgiving 2026 is a Thursday, so the clock said "weekday" and NJT HB->DV /
+# NP->HG FAILed with 0 trains while NJT ran its holiday schedule. The script now
+# asks the backend's GTFS timetable whether the pair runs today
+# (`/trains/departures?schedule_only=true`) instead of keeping a holiday list.
+
+
+@pytest.mark.parametrize(
+    "api_code,timetable,expected_rc",
+    [
+        ("200", "[{}]", 0),  # timetable runs trips on the pair today
+        ("200", "[]", 1),  # no trips today: holiday (or weekend) schedule
+        ("500", "[]", 0),  # failed lookup counts as service: test it as usual
+        ("000", "[]", 0),  # unreachable: same
+    ],
+)
+def test_has_timetable_today(
+    tmp_path: Path, api_code: str, timetable: str, expected_rc: int
+) -> None:
+    rc, _ = _run_bash(
+        tmp_path,
+        [],
+        f"API_CODE={api_code}\nTIMETABLE='{timetable}'\n"
+        "has_timetable_today HB DV NJT",
+    )
+    assert rc == expected_rc, f"HTTP {api_code} with {timetable}: rc={rc}"
+
+
+def test_has_timetable_today_asks_for_todays_full_timetable(tmp_path: Path) -> None:
+    """schedule_only + today's date is what makes departed trains count.
+
+    Without schedule_only the backend serves the live board, which after the
+    last train of the day is empty on any weekday and would skip the route.
+    """
+    _run_bash(tmp_path, [], "has_timetable_today SR01 SR20 SUBWAY W")
+    assert _api_calls(tmp_path) == [
+        "http://api/trains/departures?from=SR01&to=SR20&date=2026-11-26"
+        "&schedule_only=true&limit=1&data_sources=SUBWAY&lines=W"
+    ]
+
+
+@pytest.mark.parametrize(
+    "is_weekend,timetable,expected_rc,expected_out,probed",
+    [
+        ("true", "[{}]", 0, "today is Saturday", False),
+        ("false", "[]", 0, "no timetabled trips today", True),
+        ("false", "[{}]", 1, "", True),
+    ],
+)
+def test_weekday_service_gap(
+    tmp_path: Path,
+    is_weekend: str,
+    timetable: str,
+    expected_rc: int,
+    expected_out: str,
+    probed: bool,
+) -> None:
+    rc, out = _run_bash(
+        tmp_path,
+        [],
+        f"IS_WEEKEND={is_weekend}\nTIMETABLE='{timetable}'\n"
+        "weekday_service_gap HB DV NJT",
+    )
+    assert rc == expected_rc, f"rc={rc}, want {expected_rc}"
+    assert out.strip() == expected_out, out
+    # Weekends need no request: the clock already answers.
+    assert bool(_api_calls(tmp_path)) == probed, _api_calls(tmp_path)
+
+
+def test_route_loop_skips_weekday_only_routes_via_weekday_service_gap() -> None:
+    """The departures loop is where #2017 FAILed; it must use the shared check."""
+    assert re.search(
+        r'\[\[ "\$flags" == \*w\* \]\] && '
+        r'gap=\$\(weekday_service_gap "\$from" "\$to" "\$source"\)',
+        E2E_SCRIPT.read_text(),
+    ), "The route loop no longer skips w routes through weekday_service_gap"
+
+
+def test_w_train_probe_pair_is_served_by_the_w() -> None:
+    """The Astoria leg lists the W only when its timetable runs W trains today.
+
+    The probe pair must lie on a SUBWAY route carrying the W, or the probe
+    would read 0 every day and drop the W from the leg group permanently.
+    """
+    call = re.search(
+        r'weekday_service_gap "(\w+)" "(\w+)" "SUBWAY" "W"', E2E_SCRIPT.read_text()
+    )
+    assert call, "No W-train weekday_service_gap probe found"
+    frm, to = call.groups()
+    serving = [
+        r.name
+        for r in get_routes_for_data_source("SUBWAY")
+        if "W" in r.line_codes and r.contains_segment(frm, to)
+    ]
+    print(f"W probe {frm}->{to} lies on: {serving}")
+    assert serving, f"No SUBWAY route with line code W serves {frm}->{to}"
 
 
 # ── Day of week is Eastern, not the container clock (issue #1998) ───────────

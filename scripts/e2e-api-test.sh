@@ -140,6 +140,27 @@ check_timing() {
   fi
 }
 
+# True unless the backend's own GTFS timetable has no trips on this pair today.
+# A failed lookup counts as service, so an outage can't hide behind a skip.
+# Usage: has_timetable_today from to source [lines]
+has_timetable_today() {
+  [[ "$(api "$API/trains/departures?from=$1&to=$2&date=$TODAY&schedule_only=true&limit=1&data_sources=$3&lines=${4:-}")" != "200" ]] ||
+    [[ "$(jq '.departures | length' "$TMPDIR/resp.json")" -gt 0 ]]
+}
+
+# Why a weekday-only pair has no service today; returns 1 when it has service.
+# Weekends come from the clock, weekday holidays from the timetable (#2017).
+# Usage: weekday_service_gap from to source [lines]
+weekday_service_gap() {
+  if [[ "$IS_WEEKEND" == "true" ]]; then
+    echo "today is $DOW_NAME"
+  elif ! has_timetable_today "$@"; then
+    echo "no timetabled trips today"
+  else
+    return 1
+  fi
+}
+
 # --- Preflight ---
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required"; exit 1; }
@@ -414,8 +435,9 @@ echo ""
 # --- Routes ---
 # Format: "label|from|to|data_source|ml_station|flags|lines"
 #   ml_station: station code for ML prediction tests (empty if none)
-#   flags:  w = weekday-only (skip on weekends, along with any trip search
-#               over the same pair; see is_weekday_only_pair)
+#   flags:  w = weekday-only (skip on weekends and on days the backend's
+#               timetable has no trips on the pair, e.g. holidays, along with
+#               any trip search over the same pair; see weekday_service_gap)
 #           s = schedule-only data source (skip OBSERVED check)
 #   lines:  comma-separated line codes serving this pair, as they appear in
 #           service alerts' `affected_route_ids`. Used only to explain an empty
@@ -642,19 +664,19 @@ for route in "${ROUTES[@]}"; do
   flags="${flags:-}"
   lines="${lines:-}"
 
-  # Skip weekday-only routes on weekends
-  if [[ "$IS_WEEKEND" == "true" && "$flags" == *w* ]]; then
+  # Skip data sources this deployment has disabled (no data is served for them)
+  if is_source_disabled "$source"; then
     echo -e "${YELLOW}--- $label ($from -> $to) ---${NC}"
-    skip "$label (weekday-only, today is $DOW_NAME)"
+    skip "$label ($source disabled on this deployment)"
     echo ""
     IDX=$((IDX + 1))
     continue
   fi
 
-  # Skip data sources this deployment has disabled (no data is served for them)
-  if is_source_disabled "$source"; then
+  # Skip weekday-only routes with no weekday service today
+  if [[ "$flags" == *w* ]] && gap=$(weekday_service_gap "$from" "$to" "$source"); then
     echo -e "${YELLOW}--- $label ($from -> $to) ---${NC}"
-    skip "$label ($source disabled on this deployment)"
+    skip "$label (weekday-only, $gap)"
     echo ""
     IDX=$((IDX + 1))
     continue
@@ -1157,8 +1179,8 @@ trip_test() {
 }
 
 # True when a ROUTES entry flagged w (weekday-only) covers this pair, in either
-# direction. Lets trip searches inherit the route list's weekday flag instead of
-# restating it per call.
+# direction, printing that entry's data source. Lets trip searches inherit the
+# route list's weekday flag instead of restating it per call.
 is_weekday_only_pair() {
   local entry r_label r_from r_to r_source r_ml r_flags r_lines
   for entry in "${ROUTES[@]}"; do
@@ -1166,6 +1188,7 @@ is_weekday_only_pair() {
     [[ "${r_flags:-}" == *w* ]] || continue
     if [[ "$r_from" == "$1" && "$r_to" == "$2" ]] ||
        [[ "$r_from" == "$2" && "$r_to" == "$1" ]]; then
+      echo "$r_source"
       return 0
     fi
   done
@@ -1180,7 +1203,7 @@ is_weekday_only_pair() {
 trip_bidi() {
   local label="$1" from="$2" to="$3" expected="$4" always_expect="${5:-false}"
   local source="${6:-}" lines="${7:-}" legs="${8:-}"
-  local fwd_rc=0 rev_rc=0 sys_from sys_to
+  local fwd_rc=0 rev_rc=0 sys_from sys_to w_source gap
 
   # Skip pairs whose endpoints belong to a disabled data source.
   sys_from=$(station_system "$from")
@@ -1192,11 +1215,13 @@ trip_bidi() {
     return 0
   fi
 
-  # A pair ROUTES marks weekday-only (w) serves no trains on weekends, so 0 trips
-  # then is correct, not a failure (#1970: PATH Hoboken↔WTC).
-  if [[ "$IS_WEEKEND" == "true" ]] && is_weekday_only_pair "$from" "$to"; then
+  # A pair ROUTES marks weekday-only (w) serves no trains without weekday
+  # service, so 0 trips then is correct, not a failure (#1970: PATH
+  # Hoboken↔WTC on weekends; #2017: weekday holidays).
+  if w_source=$(is_weekday_only_pair "$from" "$to") &&
+     gap=$(weekday_service_gap "$from" "$to" "$w_source"); then
     echo -e "  ${BOLD}$label${NC}"
-    skip "$label (weekday-only, today is $DOW_NAME)"
+    skip "$label (weekday-only, $gap)"
     return 0
   fi
 
@@ -1280,11 +1305,11 @@ trip_bidi "SUBWAY L↔4/5 BedfordAv↔WallSt"    "SL08" "S419" "transfer" "true"
 # (W 4 St, Canal St or 145 St; any of the four lines can take the Coney Island leg)
 trip_bidi "SUBWAY A↔D Inwood↔ConeyIsland"    "SA02" "SD43" "transfer" "true" "SUBWAY" "" "A;D,F,N,Q"
 # Flushing(7) ↔ Astoria(N/W) — no shared stations, requires 7↔N transfer.
-# The W serves Astoria on weekdays only.
-if [[ "$DOW" -le 5 ]]; then
-  trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N,W"
-else
+# The W serves Astoria on weekdays only, so not on weekends or holidays.
+if weekday_service_gap "SR01" "SR20" "SUBWAY" "W" >/dev/null; then
   trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N"
+else
+  trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N,W"
 fi
 # Pelham Bay(6) ↔ Canarsie(L) — requires 6↔L transfer
 trip_bidi "SUBWAY 6↔L PelhamBay↔Canarsie"    "S601" "SL29" "transfer" "true" "SUBWAY" "" "6;L"
@@ -1322,7 +1347,7 @@ echo -e "  ${GREEN}PASS${NC}: $PASS"
 echo -e "  ${RED}FAIL${NC}: $FAIL"
 [[ "$WARN" -gt 0 ]] && echo -e "  ${YELLOW}WARN${NC}: $WARN"
 if [[ "$SKIP" -gt 0 ]]; then
-  skip_note="weekday-only routes, today is $DOW_NAME"
+  skip_note="weekday-only routes with no weekday service today"
   [[ -n "$DISABLED_SOURCES" ]] && skip_note="$skip_note; disabled sources: $DISABLED_SOURCES"
   echo -e "  ${YELLOW}SKIP${NC}: $SKIP ($skip_note)"
 fi

@@ -144,6 +144,13 @@ post-midnight service stay strict (#2003). An empty board ("0 trains") is a WARN
 than a FAIL when `/trains/recent-departures` shows the pair ran in the last 4 hours, since
 the route's service day is then over rather than dark.
 
+Weekday-only (`w`) routes, and trip searches over their pairs, are skipped on weekends by
+the ET clock and on weekdays whose backend GTFS timetable has no trips on the pair
+(`/trains/departures?date=<today>&schedule_only=true`, `weekday_service_gap`). That is how
+weekday holidays are detected without a holiday list (#2017); a failed lookup counts as
+service. The same probe decides whether the W counts toward the Astoria transfer leg.
+PATH holidays are not detected: its expired calendar is matched by day of week only (#1419).
+
 **Ground Truth Validation:**
 
 Compares TrackRat departures against raw transit provider APIs to verify data quality.

@@ -417,11 +417,14 @@ class DepartureService:
         line_codes: list[str] | None = None,
         label_matched_stop: bool = False,
         skip_inline_refresh: bool = False,
+        schedule_only: bool = False,
     ) -> DeparturesResponse:
         """Get train departures between stations.
 
         For future dates (> today), queries GTFS static schedule data.
         For today or past dates, uses real-time TrainJourney data.
+        ``schedule_only`` forces the GTFS path for any date, so callers can ask
+        what the timetable runs today, departed trains included (issue #2017).
 
         ``line_codes`` optionally scopes results to specific lines (raw match
         against ``TrainDeparture.line.code``, same semantics as the
@@ -468,8 +471,8 @@ class DepartureService:
         today = now_et().date()
         target_date = date or today
 
-        # For future dates, use GTFS static schedule data
-        if target_date > today:
+        # For future dates (or on request), use GTFS static schedule data
+        if target_date > today or schedule_only:
             from trackrat.services.gtfs import GTFSService
             from trackrat.utils.time import ensure_timezone_aware
 
