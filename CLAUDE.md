@@ -140,9 +140,11 @@ after 20:00 ET when at least one train is OBSERVED: the 00:45 job generates SCHE
 rows for today *and* tomorrow, but the departures query window ends at 02:00 ET
 tomorrow, so an all-OBSERVED evening board is expected. NJT gets the same exemption only
 on pairs whose GTFS board for tomorrow has no departure before 02:00 ET; pairs with
-post-midnight service stay strict (#2003). An empty board ("0 trains") is a WARN rather
-than a FAIL when `/trains/recent-departures` shows the pair ran in the last 4 hours, since
-the route's service day is then over rather than dark.
+post-midnight service stay strict (#2003). After 20:00 ET an empty board ("0 trains") is a
+WARN rather than a FAIL when `/trains/recent-departures` shows the pair ran in the last 4
+hours, since the route's service day is then over rather than dark. Earlier in the day, and
+always for SUBWAY, an empty board stays a FAIL: the GTFS merge keeps a working board
+non-empty, and `recent-departures` is a separate query that would mask a departures regression.
 
 **Ground Truth Validation:**
 

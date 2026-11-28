@@ -686,15 +686,19 @@ for route in "${ROUTES[@]}"; do
     # Likewise after the route's last train of the day: the board then holds
     # nothing until tomorrow. hide_departed=false can't tell that apart — the
     # departures query drops completed journeys — so ask recent-departures,
-    # which keeps them. Mid-day an outage still leaves GTFS-merged SCHEDULED
-    # rows on the board, so an empty board right after real service is the
-    # end of the day (issue #2003). What this gives up: a route that goes dark
-    # within RAN_RECENTLY_WINDOW_MINUTES of a train *and* has lost its GTFS
-    # timetable is a WARN; /health's lapsed_sources and the coverage sweep
-    # cover a lost timetable.
+    # which keeps them (issue #2003). Only from SCHEDULE_QUIET_FROM_HOUR: the
+    # board's window ends at 02:00 ET tomorrow, so only in the evening can a
+    # route have legitimately run out of trains. Earlier in the day the GTFS
+    # merge fills the board from now on, so an empty board is a defect — and
+    # recent-departures is a separate query, so excusing it then would let a
+    # departures regression that empties every board pass as WARNs. SUBWAY
+    # runs all night and is never excused. What this gives up: a route that
+    # goes dark in the evening within RAN_RECENTLY_WINDOW_MINUTES of a train
+    # is a WARN.
     if pw_note=$(planned_work_note "$source" "$lines"); then
       warn "Departures: 0 trains — planned work: $pw_note"
-    elif [[ "$(api "$API/trains/recent-departures?from=$from&to=$to&window_minutes=$RAN_RECENTLY_WINDOW_MINUTES&limit=50&data_sources=$source")" == "200" ]] &&
+    elif [[ "$source" != "SUBWAY" && "$(current_et_hour)" -ge "$SCHEDULE_QUIET_FROM_HOUR" ]] &&
+         [[ "$(api "$API/trains/recent-departures?from=$from&to=$to&window_minutes=$RAN_RECENTLY_WINDOW_MINUTES&limit=50&data_sources=$source")" == "200" ]] &&
          ran=$(jq '[.departures[] | select(.is_cancelled != true)] | length' "$TMPDIR/resp.json") &&
          [[ "$ran" -gt 0 ]]; then
       warn "Departures: 0 trains left — $ran ran in the last $((RAN_RECENTLY_WINDOW_MINUTES / 60))h (service over for the day)"

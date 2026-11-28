@@ -893,3 +893,87 @@ def test_subway_planned_work_is_not_closure_gated(tmp_path: Path) -> None:
     """The gate is source-scoped; subway keeps the any-planned-work rule."""
     rows = [("SUBWAY", "4", "[4] runs local between 125 St and Grand Central", "0")]
     assert _legs_note(tmp_path, rows, "planned_work_note", "SUBWAY", "4")[0] == 0
+
+
+# --- Empty-board "ran recently" WARN is evening-only (issue #2003) ----------
+#
+# The script's real `0 trains` branch is run in bash with the hour, source and
+# recent-departures response controlled. Before SCHEDULE_QUIET_FROM_HOUR the
+# GTFS merge keeps a working board non-empty, so an empty one must FAIL even
+# when trains ran recently: recent-departures is a separate query and would
+# otherwise mask a departures regression that empties every board.
+
+
+def _empty_board_branch() -> str:
+    """The `if pw_note=$(planned_work_note ...` ... `fi` block, verbatim."""
+    match = re.search(
+        r"^    if pw_note=\$\(planned_work_note .*?^    fi$",
+        E2E_SCRIPT.read_text(),
+        re.DOTALL | re.MULTILINE,
+    )
+    assert match, f"No empty-board branch in {E2E_SCRIPT.name}"
+    return match.group(0)
+
+
+def _run_empty_board_branch(
+    tmp_path: Path, source: str, hour: int, recent: list[dict]
+) -> tuple[str, list[str]]:
+    (tmp_path / "recent.json").write_text(json.dumps({"departures": recent}))
+    program = "\n".join(
+        [
+            'TMPDIR="$1"; API=http://api; source="$2"; from=A; to=B; lines=""',
+            "label=test; FAILED_ROUTES=(); RAN_RECENTLY_WINDOW_MINUTES=240",
+            _shell_assignment("SCHEDULE_QUIET_FROM_HOUR"),
+            "planned_work_note() { return 1; }",
+            f"current_et_hour() {{ echo {hour}; }}",
+            'api() { echo "$1" >> "$TMPDIR/calls.txt";'
+            ' cp "$TMPDIR/recent.json" "$TMPDIR/resp.json"; echo 200; }',
+            'warn() { echo "WARN $1"; }',
+            'fail() { echo "FAIL $1"; }',
+            _empty_board_branch(),
+        ]
+    )
+    result = subprocess.run(
+        ["bash", "-c", program, "bash", str(tmp_path), source],
+        capture_output=True,
+        text=True,
+    )
+    calls_file = tmp_path / "calls.txt"
+    calls = calls_file.read_text().split() if calls_file.exists() else []
+    print(f"source={source} hour={hour} recent={recent}")
+    print(f"stdout={result.stdout!r} stderr={result.stderr!r} api_calls={calls}")
+    assert not result.stderr, f"shell error: {result.stderr}"
+    return result.stdout.strip(), calls
+
+
+def _shell_assignment(name: str) -> str:
+    match = re.search(rf"^{name}=\S+$", E2E_SCRIPT.read_text(), re.MULTILINE)
+    assert match, f"No top-level {name}= in {E2E_SCRIPT.name}"
+    return match.group(0)
+
+
+@pytest.mark.parametrize(
+    "source,hour,recent,expected",
+    [
+        # Evening, a train ran recently: the service day is over.
+        ("AMTRAK", 20, [{"is_cancelled": False}], "WARN"),
+        ("NJT", 23, [{"is_cancelled": False}], "WARN"),
+        # Mid-day and early morning stay strict even though trains ran.
+        ("AMTRAK", 14, [{"is_cancelled": False}], "FAIL"),
+        ("NJT", 1, [{"is_cancelled": False}], "FAIL"),
+        # The subway runs all night: an empty board is never end of service.
+        ("SUBWAY", 22, [{"is_cancelled": False}], "FAIL"),
+        # Only cancelled trains, or none at all, did not run.
+        ("NJT", 21, [{"is_cancelled": True}], "FAIL"),
+        ("NJT", 21, [], "FAIL"),
+    ],
+)
+def test_empty_board_ran_recently_warn_is_evening_only(
+    tmp_path: Path, source: str, hour: int, recent: list[dict], expected: str
+) -> None:
+    out, calls = _run_empty_board_branch(tmp_path, source, hour, recent)
+    assert out.startswith(expected), f"expected {expected}, got {out!r}"
+    if hour < 20 or source == "SUBWAY":
+        assert not calls, f"recent-departures queried outside the gate: {calls}"
+    else:
+        assert any("/trains/recent-departures?" in c for c in calls), calls
