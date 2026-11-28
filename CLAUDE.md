@@ -135,7 +135,10 @@ going genuinely dark. Subway *transfer* trip-search pairs use a different rule (
 its leg groups (`"L;4,5"` = the L, then the 4 or 5), and an empty result is a WARN only when some
 leg has **every** line that can serve it under a *suspension* — a `No [X] between …` or
 `[X] is suspended` headline for that line, classified against the full alert text. Skip-stops,
-local running, reduced frequency and single-station closures never excuse a transfer pair. Amtrak is likewise exempt from the "0 SCHEDULED trains" assertion
+local running and reduced frequency never excuse a transfer pair. A single-station closure
+(`No [X] at <stop>`) counts only when it closes the pair's own origin or destination, matched
+by the alert's `affected_stop_ids`, never by station name (#2008): the 7 closed at Flushing
+empties Flushing↔Astoria, while the N closed at Coney Island still leaves the D, F and Q. Amtrak is likewise exempt from the "0 SCHEDULED trains" assertion
 after 20:00 ET when at least one train is OBSERVED: the 00:45 job generates SCHEDULED
 rows for today *and* tomorrow, but the departures query window ends at 02:00 ET
 tomorrow, so an all-OBSERVED evening board is expected. NJT gets the same exemption only

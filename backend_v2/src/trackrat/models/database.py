@@ -519,6 +519,9 @@ class ServiceAlert(Base):
     data_source = Column(String(20), nullable=False)  # SUBWAY, LIRR, MNR
     alert_type = Column(String(20), nullable=False)  # planned_work, alert, elevator
     affected_route_ids = Column(JSON, nullable=False)  # ["G", "4"] - GTFS route_ids
+    affected_stop_ids = Column(
+        JSON, nullable=False, server_default="[]"
+    )  # ["701"] - raw feed stop_ids
     header_text = Column(Text, nullable=False)  # English plain text header
     description_text = Column(Text, nullable=True)  # English plain text description
     active_periods = Column(

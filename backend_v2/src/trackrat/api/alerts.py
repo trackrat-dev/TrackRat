@@ -354,6 +354,7 @@ class ServiceAlertResponse(BaseModel):
     data_source: str
     alert_type: str
     affected_route_ids: list[str]
+    affected_stop_ids: list[str]
     header_text: str
     description_text: str | None = None
     active_periods: list[ServiceAlertActivePeriod]
@@ -394,6 +395,7 @@ async def get_service_alerts(
                 data_source=a.data_source,
                 alert_type=a.alert_type,
                 affected_route_ids=a.affected_route_ids or [],
+                affected_stop_ids=a.affected_stop_ids,
                 header_text=a.header_text,
                 description_text=a.description_text,
                 active_periods=[

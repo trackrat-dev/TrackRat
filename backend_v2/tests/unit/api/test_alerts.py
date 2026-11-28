@@ -15,7 +15,7 @@ from trackrat.api.alerts import (
     _subscription_identity,
     _subscription_identity_from_item,
 )
-from trackrat.models.database import DeviceToken, RouteAlertSubscription
+from trackrat.models.database import DeviceToken, RouteAlertSubscription, ServiceAlert
 
 
 class TestDeviceRegistration:
@@ -808,6 +808,41 @@ class TestServiceAlertsEndpoint:
         data = resp.json()
         assert data["count"] == 0
         assert data["alerts"] == []
+
+    def test_service_alerts_expose_affected_stop_ids(
+        self, e2e_client: TestClient, sync_engine
+    ):
+        """Stop ids are served raw, as the feed named them (issue #2008)."""
+        with Session(sync_engine) as session:
+            session.add_all(
+                [
+                    ServiceAlert(
+                        alert_id="lmm:planned_work:36507",
+                        data_source="SUBWAY",
+                        alert_type="planned_work",
+                        affected_route_ids=["7"],
+                        affected_stop_ids=["701"],
+                        header_text="In Queens, no [7] at Flushing-Main St",
+                        active_periods=[],
+                    ),
+                    # No stop ids given: the column default applies.
+                    ServiceAlert(
+                        alert_id="lmm:planned_work:1",
+                        data_source="SUBWAY",
+                        alert_type="planned_work",
+                        affected_route_ids=["G"],
+                        header_text="[G] runs every 12 minutes",
+                        active_periods=[],
+                    ),
+                ]
+            )
+            session.commit()
+
+        resp = e2e_client.get("/api/v2/alerts/service?data_source=SUBWAY")
+        assert resp.status_code == 200
+        stops = {a["alert_id"]: a["affected_stop_ids"] for a in resp.json()["alerts"]}
+        print(f"  affected_stop_ids by alert: {stops}")
+        assert stops == {"lmm:planned_work:36507": ["701"], "lmm:planned_work:1": []}
 
     def test_service_alerts_with_data_source_filter(self, e2e_client: TestClient):
         """Filtering by data_source works."""

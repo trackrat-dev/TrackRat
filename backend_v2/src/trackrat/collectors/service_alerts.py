@@ -265,9 +265,9 @@ class ParsedAlert(BaseModel):
     header_text: str
     description_text: str | None
     active_periods: list[dict[str, int | None]]  # [{"start": epoch, "end": epoch}]
-    # Raw feed stop_ids from the alert's informed_entity list. Collection-time
-    # only — not persisted; `service_alerts` has no stop column. SEPTA uses these
-    # to tell a stop-only Metro alert from a stop-only bus alert (issue #1630).
+    # Raw feed stop_ids from the alert's informed_entity list. SEPTA uses these
+    # to tell a stop-only Metro alert from a stop-only bus alert (issue #1630);
+    # the E2E suite matches a station closure to a trip pair's endpoint (#2008).
     affected_stop_ids: list[str] = []
 
 
@@ -631,6 +631,9 @@ async def upsert_service_alerts(
             if existing.affected_route_ids != alert.affected_route_ids:
                 existing.affected_route_ids = alert.affected_route_ids
                 changed = True
+            if existing.affected_stop_ids != alert.affected_stop_ids:
+                existing.affected_stop_ids = alert.affected_stop_ids
+                changed = True
             if existing.alert_type != alert.alert_type:
                 existing.alert_type = alert.alert_type
                 changed = True
@@ -646,6 +649,7 @@ async def upsert_service_alerts(
                 data_source=data_source,
                 alert_type=alert.alert_type,
                 affected_route_ids=alert.affected_route_ids,
+                affected_stop_ids=alert.affected_stop_ids,
                 header_text=alert.header_text,
                 description_text=alert.description_text,
                 active_periods=alert.active_periods,
