@@ -7,8 +7,11 @@ in-memory so these tests run fast and deterministically.
 import sys
 import os
 from datetime import UTC, datetime, timedelta, timezone
+from itertools import pairwise
 
 import pytest
+
+from trackrat.config.route_topology import ALL_ROUTES
 
 # Add scripts dir so we can import the validation module
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts"))
@@ -1606,6 +1609,74 @@ class TestProbeLineDeparturesLineCodeFilter:
         # contract check must not fire on the unrelated line it returns.
         assert all(c["lines"] is None for c in calls)
         assert errors == []
+
+
+class TestCoverageProbeScope:
+    """``coverage_probe_scope`` must let the sweep see Port Jervis service (#1999).
+
+    Production departures tag every Port Jervis train ``MA`` or ``BE`` (e.g.
+    2026-11-28 HB->PO: ``79 BE``, ``0081 MA``); ``PJ`` never appears, so probing
+    with the topology's ``lines=PJ`` reported the line permanently empty.
+    """
+
+    @staticmethod
+    def _njt_route(route_id):
+        routes = {r.id: r for r in gtv.get_routes_for_data_source("NJT")}
+        assert route_id in routes, f"{route_id} missing from NJT topology"
+        return routes[route_id]
+
+    def test_port_jervis_probes_suffern_west_with_main_and_bergen_codes(self):
+        route = self._njt_route("njt-port-jervis")
+        stations, codes = gtv.coverage_probe_scope(route)
+        print(f"probe stations={stations} codes={sorted(codes)}")
+        assert stations == ["SF", "XG", "TC", "RM", "CW", "CB", "MD", "OS", "PO"]
+        assert codes == frozenset({"PJ", "MA", "BE"})
+
+    @pytest.mark.parametrize("route_id", sorted(gtv.COVERAGE_PROBE_SCOPES))
+    def test_scoped_probe_segments_are_exclusive_to_the_route(self, route_id):
+        # The widened codes belong to sibling lines, so a probed segment that a
+        # sibling also serves would let a live sibling mask a dark line.
+        route = next((r for r in ALL_ROUTES if r.id == route_id), None)
+        assert route, f"{route_id} missing from route_topology"
+        routes = gtv.get_routes_for_data_source(route.data_source)
+        stations, _codes = gtv.coverage_probe_scope(route)
+        shared = [
+            (a, b, other.id)
+            for a, b in pairwise(stations)
+            for other in routes
+            if other.id != route_id and other.contains_segment(a, b)
+        ]
+        print(f"{route_id} probe stations={stations} shared segments={shared}")
+        assert shared == []
+
+    def test_unscoped_route_is_unchanged(self):
+        route = self._njt_route("njt-main")
+        stations, codes = gtv.coverage_probe_scope(route)
+        assert stations == list(route.stations)
+        assert codes == route.line_codes
+
+    def test_sweep_finds_running_port_jervis_line(self, monkeypatch):
+        # Production-shaped board: OS->PO carries Bergen-coded train 79 and the
+        # trunk carries Main Line trains. The scoped probe must find 79 and never
+        # look at the shared trunk.
+        calls: list[tuple[str, str, frozenset | None]] = []
+
+        def fake_fetch(client, base_url, origin, dest, source, lines=None):
+            calls.append((origin, dest, lines))
+            if (origin, dest) == ("OS", "PO"):
+                return [_tr(train_id="79", dest="PO", line_code="BE")]
+            return [_tr(train_id="main", line_code="MA")]
+
+        monkeypatch.setattr(gtv, "fetch_trackrat_departures", fake_fetch)
+        stations, codes = gtv.coverage_probe_scope(self._njt_route("njt-port-jervis"))
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "NJT", stations, codes
+        )
+        print(f"calls={calls} direction={direction} deps={[d.train_id for d in deps]}")
+        assert [d.train_id for d in deps] == ["79"]
+        assert direction == "OS->PO"
+        assert errors == []
+        assert calls == [("OS", "PO", codes)]
 
 
 class _RecordingClient:

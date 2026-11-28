@@ -25,7 +25,10 @@ from trackrat.collectors.path.collector import (  # noqa: E402
     _get_destination_station_from_headsign,
 )
 from trackrat.collectors.path.ridepath_client import RIDEPATH_API_URL  # noqa: E402
-from trackrat.config.route_topology import get_routes_for_data_source  # noqa: E402
+from trackrat.config.route_topology import (  # noqa: E402
+    Route,
+    get_routes_for_data_source,
+)
 from trackrat.config.stations import (  # noqa: E402
     DISCOVERY_STATIONS,
     AMTRAK_TO_INTERNAL_STATION_MAP,
@@ -2291,6 +2294,34 @@ def scoped_line_violations(
     return sorted({(d.line_code or BLANK_LINE_CODE) for d in departures} - line_codes)
 
 
+# Routes whose departures never carry the topology's own ``line_codes``, mapped to
+# (first station of the stretch only this route serves, codes its trains carry).
+# NJT real time and GTFS both tag Port Jervis trains with their Hoboken routing,
+# Main (``MA``) or Bergen County (``BE``); ``PJ`` reaches only service alerts, so
+# a ``lines=PJ`` probe reports a running line as permanently empty (#1999). Main
+# and Bergen also run the HB..SF trunk, so the probe is confined to Suffern and
+# west, where every MA/BE train is a Port Jervis train.
+COVERAGE_PROBE_SCOPES: dict[str, tuple[str, frozenset[str]]] = {
+    "njt-port-jervis": ("SF", frozenset({"MA", "BE"})),
+}
+
+
+def coverage_probe_scope(route: Route) -> tuple[list[str], frozenset[str]]:
+    """Return the (stations, line_codes) the coverage sweep probes for ``route``.
+
+    Unchanged for every route except those in ``COVERAGE_PROBE_SCOPES``, which are
+    cut to their exclusive stretch and widened by the codes their trains actually
+    carry (the topology's own codes are kept, so a later canonicalization to them
+    still counts).
+    """
+    stations = list(route.stations)
+    scope = COVERAGE_PROBE_SCOPES.get(route.id)
+    if scope is None:
+        return stations, route.line_codes
+    first_station, departure_codes = scope
+    return stations[stations.index(first_station) :], route.line_codes | departure_codes
+
+
 def _probe_line_departures(
     client: httpx.Client,
     base_url: str,
@@ -2445,12 +2476,12 @@ def run_line_coverage(
             live_expected_lines = 0
             live_observed_total = 0
             for route in routes:
-                stations = list(route.stations)
+                stations, line_codes = coverage_probe_scope(route)
                 if len(stations) < 2:
                     continue
                 lines_checked += 1
                 deps, direction, probe_errors = _probe_line_departures(
-                    client, base_url, source, stations, route.line_codes
+                    client, base_url, source, stations, line_codes
                 )
                 contract_failures.extend(probe_errors)
                 label = f"{route.name} [{route.id}] ({direction})"
@@ -2459,7 +2490,7 @@ def run_line_coverage(
                     obs = sum(1 for d in deps if d.observation_type == "OBSERVED")
                     sched = sum(1 for d in deps if d.observation_type == "SCHEDULED")
                     expects_live = expects_real_time_departures(
-                        source, route.line_codes
+                        source, line_codes
                     )
                     if expects_live:
                         live_expected_lines += 1
