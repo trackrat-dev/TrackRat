@@ -721,9 +721,8 @@ class JourneyCollector:
                 # journeys never leaving the head of the oldest-first batch and
                 # from the JIT path re-asking on every station-board view;
                 # advancing the clock ends both. Bounding total daily volume is
-                # a different problem — the quota guard / circuit breaker the
-                # issue raises separately — and expiring live trains is not a
-                # substitute for it.
+                # a different problem — the upstream-5xx cooldown in client.py
+                # (#2007) — and expiring live trains is not a substitute for it.
                 mark_refresh_attempted(journey)
                 logger.warning(
                     "train_upstream_error_skipped",

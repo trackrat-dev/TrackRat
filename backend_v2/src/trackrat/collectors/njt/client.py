@@ -4,6 +4,7 @@ NJ Transit API client for TrackRat V2.
 Handles all communication with NJ Transit's rail data API.
 """
 
+import time
 from typing import Any
 
 import httpx
@@ -20,6 +21,19 @@ logger = get_logger(__name__)
 # the body was previously interpolated whole into the raised error message.
 NJT_ERROR_BODY_MAX_CHARS = 500
 NJT_REQUIRED_TRAIN_FIELDS = ("TRAIN_ID", "LINECODE", "BACKCOLOR", "DESTINATION")
+
+# Upstream-5xx cooldown (issue #2007). During an NJT outage every queued
+# collect_journey job still made its call, because a 5xx fails fast and frees
+# its semaphore permit. After NJT_5XX_TRIP_COUNT 5xx responses within
+# NJT_5XX_WINDOW_SECONDS, with no success in between, calls are short-circuited
+# for NJT_5XX_COOLDOWN_SECONDS. Module-level rather than per-instance because
+# the scheduler, the JIT refresh, the train API and the alert collector each
+# build their own client, and the cooldown has to cover all of their traffic.
+NJT_5XX_TRIP_COUNT = 5
+NJT_5XX_WINDOW_SECONDS = 30.0
+NJT_5XX_COOLDOWN_SECONDS = 60.0
+_njt_recent_5xx_times: list[float] = []
+_njt_cooldown_until: float | None = None
 
 
 def _has_explicit_null_train_fields(response: dict[str, Any]) -> bool:
@@ -139,8 +153,20 @@ class NJTransitClient:
             JSON response data
 
         Raises:
-            NJTransitAPIError: If the request fails
+            NJTransitAPIError: If the request fails, or without calling NJT
+                while the upstream-5xx cooldown is active. The bare base class
+                is deliberate: callers already treat it as a no-strike
+                upstream error that still advances the freshness clock.
         """
+        global _njt_cooldown_until
+        if _njt_cooldown_until is not None:
+            if time.monotonic() < _njt_cooldown_until:
+                raise NJTransitAPIError(
+                    f"Skipped {endpoint}: NJT upstream-5xx cooldown active"
+                )
+            _njt_cooldown_until = None
+            logger.info("njt_upstream_cooldown_ended", endpoint=endpoint)
+
         url = f"{self.base_url}/{endpoint}"
         data["token"] = self.token
 
@@ -159,6 +185,7 @@ class NJTransitClient:
 
             # NJ Transit API returns JSON
             result = response.json()
+            _njt_recent_5xx_times.clear()
 
             logger.debug(
                 "njt_api_request_success",
@@ -182,6 +209,26 @@ class NJTransitClient:
                 error_type=type(e).__name__,
                 body_preview=body,
             )
+            # Responses still in flight when the cooldown opened don't count
+            # toward the next one, so it opens (and logs) once per outage.
+            if e.response.status_code >= 500 and _njt_cooldown_until is None:
+                now = time.monotonic()
+                _njt_recent_5xx_times[:] = [
+                    t
+                    for t in _njt_recent_5xx_times
+                    if now - t <= NJT_5XX_WINDOW_SECONDS
+                ] + [now]
+                if len(_njt_recent_5xx_times) >= NJT_5XX_TRIP_COUNT:
+                    _njt_cooldown_until = now + NJT_5XX_COOLDOWN_SECONDS
+                    _njt_recent_5xx_times.clear()
+                    logger.warning(
+                        "njt_upstream_cooldown_started",
+                        endpoint=endpoint,
+                        status_code=e.response.status_code,
+                        trip_count=NJT_5XX_TRIP_COUNT,
+                        window_seconds=NJT_5XX_WINDOW_SECONDS,
+                        cooldown_seconds=NJT_5XX_COOLDOWN_SECONDS,
+                    )
             raise NJTransitAPIError(
                 f"HTTP {e.response.status_code} from {endpoint}: {body}"
             ) from e
