@@ -685,3 +685,112 @@ class TestStationBoardActualDeparture:
         assert (
             na.actual_departure == captured
         ), f"a valid first capture must not be revised, got {na.actual_departure}"
+
+
+class TestStationBoardStopSequence:
+    """Board-inserted stops must take their place in board order (#2006).
+
+    Production shape (train 1109, 2026-11-20): the overnight getTrainStopList
+    returned 14 stops without TS/UF/WK, sequenced 0..13. The morning board then
+    listed all 17 stops and the refresh inserted TS/UF/WK with their board
+    index (1, 10, 11) — tying LN/RY/17 from the older numbering. Ties sort by
+    row id, so each inserted stop rendered after the stop it should precede
+    (HB → LN → TS …, matching the reported getTrainStopList inversions). Train
+    5719 had the same shape, and its inserted stops also lacked scheduled
+    times, so a time-based resequence would key them on delayed live
+    estimates and still misplace them.
+
+    Runs on the Postgres ``db_session`` fixture: the insert path uses
+    ``ON CONFLICT`` and an advisory lock, and sequence ordering differs on
+    SQLite (docs/journey-lifecycle.md §7).
+    """
+
+    OLD_LIST = ["HB", "LN", "DL", "PS", "IF", "RN", "HW", "RS", "RW"]
+    OLD_LIST += ["AZ", "RY", "17", "MZ", "SF"]
+    BOARD = ["HB", "TS", "LN", "DL", "PS", "IF", "RN", "HW", "RS", "RW"]
+    BOARD += ["UF", "WK", "AZ", "RY", "17", "MZ", "SF"]
+    INSERTED = {"TS", "UF", "WK"}
+
+    @pytest.mark.asyncio
+    async def test_inserted_stops_follow_board_order_without_schedule(self, db_session):
+        from sqlalchemy import select
+
+        from trackrat.services.departure import _NJT_REFRESH_LOAD_OPTIONS
+        from trackrat.utils.time import parse_njt_time
+
+        # 20 min late with 15 min stop spacing: a schedule-less stop keyed on
+        # its live TIME would sort after the next stop's schedule.
+        stops_data = _make_stops_data(self.BOARD, delay_minutes=20)
+        for stop_data in stops_data:
+            if stop_data["STATION_2CHAR"] in self.INSERTED:
+                # Like 5719's inserted stops: live TIME only, no timetable.
+                del stop_data["SCHED_DEP_DATE"]
+                del stop_data["SCHED_ARR_DATE"]
+                del stop_data["DEP_TIME"]
+        sched_by_code = {
+            s["STATION_2CHAR"]: parse_njt_time(s["SCHED_DEP_DATE"])
+            for s in stops_data
+            if "SCHED_DEP_DATE" in s
+        }
+
+        journey = TrainJourney(
+            train_id="1109",
+            journey_date=now_et().date(),
+            line_code="MA",
+            line_name="Main/Bergen County",
+            destination="Suffern",
+            origin_station_code="HB",
+            terminal_station_code="SF",
+            data_source="NJT",
+            observation_type="OBSERVED",
+            scheduled_departure=sched_by_code["HB"],
+            has_complete_journey=True,
+            is_cancelled=False,
+            is_completed=False,
+        )
+        # The older, shorter stop list as collection sequenced it.
+        for seq, code in enumerate(self.OLD_LIST):
+            journey.stops.append(
+                JourneyStop(
+                    station_code=code,
+                    station_name=f"Station {code}",
+                    stop_sequence=seq,
+                    scheduled_departure=sched_by_code[code],
+                )
+            )
+        db_session.add(journey)
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(TrainJourney)
+            .where(TrainJourney.id == journey.id)
+            .options(*_NJT_REFRESH_LOAD_OPTIONS)
+        )
+        loaded = result.scalar_one()
+
+        await DepartureService()._update_stops_from_embedded_data(
+            db_session, loaded, stops_data
+        )
+        await db_session.commit()
+
+        rows = (
+            await db_session.execute(
+                select(JourneyStop.station_code, JourneyStop.stop_sequence)
+                .where(JourneyStop.journey_id == journey.id)
+                .order_by(JourneyStop.stop_sequence, JourneyStop.id)
+            )
+        ).all()
+        print("\nstored order after board refresh:")
+        for code, seq in rows:
+            marker = " (inserted)" if code in self.INSERTED else ""
+            print(f"  {seq:>2} {code}{marker}")
+
+        sequences = [seq for _, seq in rows]
+        duplicates = sorted({s for s in sequences if sequences.count(s) > 1})
+        assert not duplicates, f"duplicate stop_sequence values: {duplicates}"
+        assert [
+            code for code, _ in rows
+        ] == self.BOARD, (
+            f"stored order {[code for code, _ in rows]} != board order {self.BOARD}"
+        )
+        assert sequences == list(range(len(self.BOARD)))
