@@ -51,6 +51,14 @@ DISCOVERY_MAX_PAGES = 10
 DISCOVERY_STALE_AFTER = timedelta(hours=1)
 
 
+class DiscoveryError(RuntimeError):
+    """Cloud Logging rejected the instance discovery query.
+
+    Raised rather than exiting so callers choose: this script stops, while
+    scripts/server-usage.py still reports traffic without app logs.
+    """
+
+
 def _check_dependencies():
     """Verify required packages are importable, with actionable error on failure."""
     try:
@@ -130,11 +138,9 @@ def discover_instance_id(token, env, now=None):
     for _ in range(DISCOVERY_MAX_PAGES):
         data = requests.post(url, json=body, headers=headers).json()
         if "error" in data:
-            print(
-                f"API error: {data['error'].get('message', data['error'])}",
-                file=sys.stderr,
+            raise DiscoveryError(
+                f"API error: {data['error'].get('message', data['error'])}"
             )
-            sys.exit(1)
         for e in data.get("entries", []):
             hostname = e.get("jsonPayload", {}).get("_HOSTNAME", "")
             instance_id = e.get("resource", {}).get("labels", {}).get("instance_id", "")
@@ -240,7 +246,11 @@ def main():
     token = get_credentials()
 
     # Discover instance
-    instance_id, hostname, last_seen = discover_instance_id(token, args.env)
+    try:
+        instance_id, hostname, last_seen = discover_instance_id(token, args.env)
+    except DiscoveryError as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
     if not instance_id:
         print(
             f"No {args.env} instance has logged in the last "

@@ -143,7 +143,9 @@ def discover_instance_id(token, env):
     """Find the GCE instance_id for an environment using gcp-logs.py's discovery.
 
     Loaded rather than copied: the copy that used to live here kept the
-    unbounded-scan bug after gcp-logs.py was fixed (issue #1994).
+    unbounded-scan bug after gcp-logs.py was fixed (issue #1994). A rejected
+    query returns ``(None, None)`` like a missing instance, so the report
+    still runs without app logs instead of exiting.
     """
     import importlib.util
 
@@ -151,7 +153,11 @@ def discover_instance_id(token, env):
     spec = importlib.util.spec_from_file_location("gcp_logs", path)
     gcp_logs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gcp_logs)
-    instance_id, hostname, _ = gcp_logs.discover_instance_id(token, env)
+    try:
+        instance_id, hostname, _ = gcp_logs.discover_instance_id(token, env)
+    except gcp_logs.DiscoveryError as e:
+        print(f"Instance discovery failed: {e}", file=sys.stderr)
+        return None, None
     return instance_id, hostname
 
 

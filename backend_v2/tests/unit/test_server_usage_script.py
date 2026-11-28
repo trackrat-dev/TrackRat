@@ -514,3 +514,24 @@ def test_discover_instance_id_uses_gcp_logs_discovery(su, monkeypatch):
     assert result == ("650014", "trackrat-production-b2jw")
     assert len(bodies) == 2
     assert "timestamp>=" in bodies[0]["filter"]
+
+
+def test_discover_instance_id_api_error_skips_app_logs(su, monkeypatch, capsys):
+    """A rejected discovery query must not abort the usage report.
+
+    gcp-logs.py exits on it; server-usage.py treats it as "no instance" and
+    still reports traffic, as it did before discovery was shared (#1994).
+    """
+    import requests
+
+    page = {"error": {"message": "Permission denied"}}
+
+    def post(url, json=None, headers=None):
+        return type("Resp", (), {"json": lambda self: page})()
+
+    monkeypatch.setattr(requests, "post", post)
+    result = su.discover_instance_id("tok", "production")
+    err = capsys.readouterr().err
+    print(f"result={result} stderr={err!r}")
+    assert result == (None, None)
+    assert "Instance discovery failed" in err and "Permission denied" in err

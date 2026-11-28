@@ -197,11 +197,13 @@ def test_discovery_page_budget_is_bounded(gcp_logs, pages):
     assert len(recorder.bodies) == gcp_logs.DISCOVERY_MAX_PAGES
 
 
-def test_discovery_exits_on_api_error(gcp_logs, pages, capsys):
+def test_discovery_raises_on_api_error(gcp_logs, pages):
+    """A rejected query raises instead of exiting, so each caller decides."""
     pages({"error": {"message": "Permission denied"}})
-    with pytest.raises(SystemExit):
+    with pytest.raises(gcp_logs.DiscoveryError) as excinfo:
         gcp_logs.discover_instance_id("tok", "staging", now=_NOW)
-    assert "Permission denied" in capsys.readouterr().err
+    print(f"raised={excinfo.value!r}")
+    assert "Permission denied" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
