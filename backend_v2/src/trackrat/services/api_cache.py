@@ -4,6 +4,7 @@ API response caching service for performance optimization.
 Pre-computes expensive API responses and serves from cache for sub-100ms response times.
 """
 
+import asyncio
 import hashlib
 import json
 from datetime import timedelta
@@ -52,6 +53,11 @@ CONGESTION_PROVIDERS = [
 # timing clients out). The demand path and the precompute now share this value
 # so they can't drift back apart (#1607).
 ROUTE_HISTORY_CACHE_TTL_SECONDS = 600
+
+# Cap on one compute_route_history call, shared by the live endpoint and the
+# precompute. It fires before the engine's 55s statement_timeout, so a slow
+# param set is cancelled cleanly instead of by the database (#903, #1993).
+ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS = 45.0
 
 
 class ApiCacheService:
@@ -658,14 +664,17 @@ class ApiCacheService:
         for params in param_sets:
             try:
                 async with get_session() as iteration_db:
-                    response = await compute_route_history(
-                        db=iteration_db,
-                        from_station=params["from_station"],
-                        to_station=params["to_station"],
-                        data_source=params["data_source"],
-                        days=params.get("days", 30),
-                        hours=params.get("hours"),
-                        lines=params.get("lines"),
+                    response = await asyncio.wait_for(
+                        compute_route_history(
+                            db=iteration_db,
+                            from_station=params["from_station"],
+                            to_station=params["to_station"],
+                            data_source=params["data_source"],
+                            days=params.get("days", 30),
+                            hours=params.get("hours"),
+                            lines=params.get("lines"),
+                        ),
+                        timeout=ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS,
                     )
 
                     await self.store_cached_response(
@@ -679,6 +688,13 @@ class ApiCacheService:
                 logger.info(
                     "precomputed_route_history_response",
                     params=params,
+                )
+
+            except TimeoutError:
+                logger.error(
+                    "precompute_route_history_timeout",
+                    params=params,
+                    timeout_seconds=ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS,
                 )
 
             except Exception as e:

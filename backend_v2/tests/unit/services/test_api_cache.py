@@ -5,6 +5,7 @@ Tests the API response caching system including cache hits/misses,
 parameter hashing, expiration, and pre-computation of expensive queries.
 """
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -12,7 +13,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
+from trackrat.models.api import (
+    AggregateStats,
+    HistoricalRouteInfo,
+    RouteHistoryResponse,
+)
 from trackrat.models.database import CachedApiResponse
 from trackrat.services.api_cache import (
     CONGESTION_PROVIDERS,
@@ -655,6 +662,92 @@ class TestApiCacheService:
 
             # Only 43 successful (first one failed)
             assert mock_store.call_count == 43
+
+    @pytest.mark.asyncio
+    async def test_precompute_route_history_timeout_does_not_block_others(
+        self, cache_service, mock_db
+    ):
+        """One hung route-history param set is cancelled and the rest still precompute (#1993).
+
+        Before the fix the precompute awaited compute_route_history with no
+        cap, so a slow param set ran until the 55s statement_timeout and held
+        the loop for the whole time. The middle param set here never returns;
+        it must be cancelled at ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS, logged
+        as a timeout, and the param sets on either side must still be stored.
+        """
+        param_sets = [
+            {"from_station": "NY", "to_station": "TR", "data_source": "NJT"},
+            {"from_station": "S101", "to_station": "S142", "data_source": "SUBWAY"},
+            {"from_station": "GCT", "to_station": "MNR_ST", "data_source": "MNR"},
+        ]
+        slow_params = param_sets[1]
+        discovery_result = Mock()
+        discovery_result.fetchall.return_value = [(p,) for p in param_sets]
+        mock_db.execute.return_value = discovery_result
+
+        computed_calls: list[str] = []
+        slow_call_cancelled = asyncio.Event()
+
+        async def _compute(db, from_station, to_station, data_source, **kwargs):
+            computed_calls.append(from_station)
+            if from_station == slow_params["from_station"]:
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    slow_call_cancelled.set()
+                    raise
+            return RouteHistoryResponse(
+                route=HistoricalRouteInfo(
+                    from_station=from_station,
+                    to_station=to_station,
+                    total_trains=1,
+                    data_source=data_source,
+                ),
+                aggregate_stats=AggregateStats(cancellation_rate=0.0),
+            )
+
+        with (
+            patch(
+                "trackrat.services.api_cache.get_session", side_effect=_mock_get_session
+            ),
+            patch(
+                "trackrat.services.api_cache.ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS",
+                0.1,
+            ),
+            patch("trackrat.api.routes.compute_route_history", side_effect=_compute),
+            patch.object(cache_service, "store_cached_response") as mock_store,
+            capture_logs() as logs,
+        ):
+            await asyncio.wait_for(
+                cache_service.precompute_route_history_responses(mock_db), timeout=5
+            )
+
+        stored_params = [c.kwargs["params"] for c in mock_store.call_args_list]
+        timeout_logs = [
+            e for e in logs if e["event"] == "precompute_route_history_timeout"
+        ]
+        print(f"compute calls: {computed_calls}")
+        print(f"stored params: {stored_params}")
+        print(f"timeout logs: {timeout_logs}")
+
+        assert computed_calls == [
+            "NY",
+            "S101",
+            "GCT",
+        ], f"Every param set must be attempted in order; got {computed_calls}"
+        assert (
+            slow_call_cancelled.is_set()
+        ), "The hung compute_route_history call must be cancelled by the timeout"
+        assert stored_params == [
+            param_sets[0],
+            param_sets[2],
+        ], f"Only the two fast param sets should be cached; got {stored_params}"
+        assert len(timeout_logs) == 1, f"Expected one timeout log, got {timeout_logs}"
+        assert timeout_logs[0]["params"] == slow_params
+        assert timeout_logs[0]["log_level"] == "error"
+        assert not [
+            e for e in logs if e["event"] == "precompute_route_history_error"
+        ], "A timeout must be logged as a timeout, not as a generic error"
 
     @pytest.mark.asyncio
     async def test_compute_departure_response(self, cache_service, mock_db):
