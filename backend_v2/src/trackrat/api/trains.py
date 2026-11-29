@@ -546,15 +546,19 @@ async def get_train_details(
         and len(journey.stops) < 2
     ):
         try:
-            gtfs_details = await GTFSService().get_train_details(
-                db,
-                train_id,
-                journey.journey_date or date,
-                data_source=journey.data_source,
-            )
+            # A savepoint, so a database error in the lookup rolls back only
+            # the lookup: an aborted request transaction would turn get_db's
+            # final commit into a ROLLBACK and drop the JIT writes flushed above.
+            async with db.begin_nested():
+                gtfs_details = await GTFSService().get_train_details(
+                    db,
+                    train_id,
+                    journey.journey_date or date,
+                    data_source=journey.data_source,
+                )
         except Exception as e:
             # The DB row is still a valid response; a GTFS failure must not
-            # turn it into a 500. Later steps use their own sessions.
+            # turn it into a 500.
             logger.warning(
                 "train_details_placeholder_gtfs_fallback_failed",
                 train_id=train_id,
