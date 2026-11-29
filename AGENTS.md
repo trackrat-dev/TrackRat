@@ -88,6 +88,11 @@ bash scripts/validate-staging.sh --coverage               # Include line-coverag
 bash scripts/validate-staging.sh https://apiv2.trackrat.net
 ```
 
+Every requested step runs even after an earlier one fails (#2002): a failing E2E step is
+exactly when logs and ground truth are most useful. The script ends with a per-step summary
+and exits non-zero if any step failed. The only early exit is an unreachable deployment
+(step 1 fails and `/health/live` does not answer).
+
 The individual steps can still be run separately if needed:
 
 ```bash
@@ -113,10 +118,13 @@ agency's own headline — rather than FAIL — when **every** line serving that 
 closed for planned work; weekend GO work otherwise makes hardcoded terminal-to-terminal
 pairs fail while the backend is entirely correct (#1771). Requiring *all* the pair's
 lines is deliberate: many lines carry some planned work at any hour, so excusing a pair
-because one of its lines is touched would suppress real outages. The `lines` field is
-left empty for LIRR/MNR (MTA publishes numeric route ids in alerts that don't match
-`route_topology`), for many-line trunks, and for sources that never emit `planned_work`
-alerts — an empty field means the route keeps its original strictness. Codes are
+because one of its lines is touched would suppress real outages. LIRR/MNR rows list MTA's
+numeric GTFS route ids (the alert namespace, e.g. `9` = Port Washington), pinned by
+`test_e2e_route_list.py` to every route serving the pair via `LIRR_ROUTES`/`MNR_ROUTES`;
+NJT, LIRR and MNR rows count only when the headline is closure-shaped, since NJT types every
+advisory as planned work and MTA's railroads tag system-wide notices against every route
+id (#1994). The `lines` field is left empty for many-line trunks and for sources that never
+emit `planned_work` alerts — an empty field means the route keeps its original strictness. Codes are
 restricted to what the alert parser actually emits: `route_topology.line_codes` carries
 pre-2026-03 Title-case database aliases (`Ra`, `Mo`, …) that never appear in an alert,
 and since every listed line must match, including them would silently make a pair
@@ -133,7 +141,20 @@ by the alert's `affected_stop_ids`, never by station name (#2008): the 7 closed 
 empties Flushing↔Astoria, while the N closed at Coney Island still leaves the D, F and Q. Amtrak is likewise exempt from the "0 SCHEDULED trains" assertion
 after 20:00 ET when at least one train is OBSERVED: the 00:45 job generates SCHEDULED
 rows for today *and* tomorrow, but the departures query window ends at 02:00 ET
-tomorrow, so an all-OBSERVED evening board is expected.
+tomorrow, so an all-OBSERVED evening board is expected. NJT gets the same exemption only
+on pairs whose GTFS board for tomorrow has no departure before 02:00 ET; pairs with
+post-midnight service stay strict (#2003). After 20:00 ET an empty board ("0 trains") is a
+WARN rather than a FAIL when `/trains/recent-departures` shows the pair ran in the last 4
+hours, since the route's service day is then over rather than dark. Earlier in the day, and
+always for SUBWAY, an empty board stays a FAIL: the GTFS merge keeps a working board
+non-empty, and `recent-departures` is a separate query that would mask a departures regression.
+
+Weekday-only (`w`) routes, and trip searches over their pairs, are skipped on weekends by
+the ET clock and on weekdays whose backend GTFS timetable has no trips on the pair
+(`/trains/departures?date=<today>&schedule_only=true`, `weekday_service_gap`). That is how
+weekday holidays are detected without a holiday list (#2017); a failed lookup counts as
+service. The same probe decides whether the W counts toward the Astoria transfer leg.
+PATH holidays are not detected: its expired calendar is matched by day of week only (#1419).
 
 **Ground Truth Validation:**
 

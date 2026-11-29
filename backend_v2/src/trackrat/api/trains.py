@@ -536,18 +536,33 @@ async def get_train_details(
     # getTrainStopList has data for it, which before the train is live it
     # usually doesn't (issue #2020) — and since #2011 a prior-run response is
     # skipped too. GTFS has the full timetable the board already lists. A
-    # cancelled row is kept: GTFS knows nothing of the cancellation.
+    # cancelled row is kept: GTFS knows nothing of the cancellation. So is an
+    # OBSERVED one: NJT discovery creates incomplete 1-stop rows carrying the
+    # discovery stop's track, which GTFS would serve as SCHEDULED, trackless.
     if (
         not journey.has_complete_journey
         and not journey.is_cancelled
+        and journey.observation_type == "SCHEDULED"
         and len(journey.stops) < 2
     ):
-        gtfs_details = await GTFSService().get_train_details(
-            db,
-            train_id,
-            journey.journey_date or date,
-            data_source=journey.data_source,
-        )
+        try:
+            gtfs_details = await GTFSService().get_train_details(
+                db,
+                train_id,
+                journey.journey_date or date,
+                data_source=journey.data_source,
+            )
+        except Exception as e:
+            # The DB row is still a valid response; a GTFS failure must not
+            # turn it into a 500. Later steps use their own sessions.
+            logger.warning(
+                "train_details_placeholder_gtfs_fallback_failed",
+                train_id=train_id,
+                data_source=journey.data_source,
+                error=str(e) or repr(e),
+                error_type=type(e).__name__,
+            )
+            gtfs_details = None
         if gtfs_details and len(gtfs_details.stops) >= 2:
             logger.info(
                 "train_details_placeholder_gtfs_fallback",
