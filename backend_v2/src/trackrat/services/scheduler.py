@@ -138,11 +138,8 @@ class SchedulerService:
         if self._sync_engine is None:
             from sqlalchemy import create_engine
 
-            db_url = str(self.settings.database_url).replace(
-                "postgresql+asyncpg", "postgresql"
-            )
             self._sync_engine = create_engine(
-                db_url,
+                self.settings.database_url_sync,
                 pool_pre_ping=True,
                 pool_size=10,
                 max_overflow=20,
