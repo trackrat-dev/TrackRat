@@ -3,6 +3,7 @@ Departure service for handling train departure queries.
 """
 
 import asyncio
+import re
 import time
 from collections.abc import Collection
 from datetime import date, datetime, timedelta
@@ -23,6 +24,7 @@ from trackrat.config.stations import (
     SEPTA_METRO_SCHEDULE_ONLY_LINE_CODES,
     expand_station_codes,
     get_station_name,
+    get_subway_route_info,
 )
 from trackrat.db.engine import get_session, retry_on_deadlock
 from trackrat.models.api import (
@@ -33,12 +35,14 @@ from trackrat.models.api import (
     TrainDeparture,
     TrainPosition,
 )
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, ServiceAlert, TrainJourney
+from trackrat.services.gtfs import _subway_realtime_trip_id
 from trackrat.settings import get_settings
 from trackrat.utils.locks import acquire_njt_journey_lock
 from trackrat.utils.sanitize import sanitize_track
 from trackrat.utils.time import (
     DATETIME_MAX_ET,
+    ET,
     normalize_to_et,
     now_et,
     parse_njt_time,
@@ -81,6 +85,52 @@ PATH_OBSERVED_CUTOFF_BUFFER = timedelta(minutes=2)
 # allows roughly two and a half missed cycles before the feed is treated as
 # stalled and the board degrades to schedule-only.
 PATH_REALTIME_STALE_AFTER = timedelta(minutes=10)
+
+# How stale a subway line's newest collection may be before the line stops
+# counting as live for ``_drop_subway_phantoms``. Same 4-minute collector
+# cadence, and so the same margin, as PATH_REALTIME_STALE_AFTER.
+SUBWAY_REALTIME_STALE_AFTER = timedelta(minutes=10)
+
+# A planned-work headline taking a whole subway line out of service: "[M] is
+# suspended - Take the [J] ..." or "[H] Rockaway Park Shuttle is replaced by
+# free shuttle buses". ``[^\[]*`` binds the verb to the nearest preceding line,
+# so the [J] in M's headline is not read as suspended.
+_SUBWAY_LINE_OUT_OF_SERVICE_RE = re.compile(
+    r"\[(\w+)\][^\[]*?\b(?:is|are) (?:suspended|replaced by [^\[]*shuttle buses)"
+)
+
+
+def subway_trip_origin_time(train_id: str, journey_date: date) -> datetime | None:
+    """Scheduled origin departure of a GTFS subway row, read from its train_id.
+
+    NYCT trip ids lead with the origin time in hundredths of a minute past the
+    service day's midnight (``..._077500_1..N03X053`` leaves at 12:55). In the
+    supplemented bundle this matches each trip's first stop_time to the second,
+    except the H, whose first stop is 90s later. GTFS rows carry the trip id
+    behind an ``S{route}-`` prefix. None when the id has no such key.
+    """
+    key = _subway_realtime_trip_id(train_id.split("-", 1)[-1])
+    if key is None:
+        return None
+    offset = timedelta(minutes=int(key.split("_")[0]) / 100)
+    return ET.localize(datetime.combine(journey_date, datetime.min.time()) + offset)
+
+
+def subway_lines_out_of_service(alert: ServiceAlert) -> set[str]:
+    """Line codes a planned-work headline takes wholly out of service.
+
+    A line counts only if the alert also tags it, and a headline naming a
+    segment ("... between X and Y") never counts as whole-line.
+    """
+    header = alert.header_text or ""
+    if " between " in header:
+        return set()
+    tagged = set(alert.affected_route_ids or [])
+    return {
+        (get_subway_route_info(route) or (route,))[0]
+        for route in _SUBWAY_LINE_OUT_OF_SERVICE_RE.findall(header)
+        if route in tagged
+    }
 
 
 def _destination_prefix(destination: str | None) -> str:
@@ -949,6 +999,9 @@ class DepartureService:
                         or dep.departure.scheduled_time > path_cutoff_time
                     )
                 ]
+                gtfs_future = await self._drop_subway_phantoms(
+                    db, gtfs_future, current_time
+                )
 
                 departures = self._merge_departures(
                     realtime=departures,
@@ -1355,6 +1408,84 @@ class DepartureService:
             return current_time
 
         return last_observed + PATH_OBSERVED_CUTOFF_BUFFER
+
+    async def _drop_subway_phantoms(
+        self,
+        db: AsyncSession,
+        gtfs: list[TrainDeparture],
+        current_time: datetime,
+    ) -> list[TrainDeparture]:
+        """Drop subway timetable rows for trips that are not running (#2000).
+
+        During planned work MTA runs replacement trips under ids absent from
+        the static bundle, and those omit the stops they skip; the static trips
+        they replace never enter the real-time feed. So:
+
+        - On a live line (a fresh OBSERVED journey on it), a row whose trip has
+          already left its origin is dropped. The feed lists trips 20-60 min
+          before they start, so a running trip is in it — on this board as its
+          own OBSERVED row if it stops here, absent if it does not.
+        - On a line with no live journey, a row inside an active planned-work
+          alert whose headline takes the whole line out of service is dropped
+          (see ``subway_lines_out_of_service``). Both are required: the
+          headline alone can be wrong about extent, and an empty feed alone
+          can be an outage.
+
+        Everything else is kept, so a dark feed still degrades to the timetable.
+        """
+        if not any(dep.data_source == "SUBWAY" for dep in gtfs):
+            return gtfs
+
+        live = await db.execute(
+            select(TrainJourney.line_code)
+            .where(
+                TrainJourney.data_source == "SUBWAY",
+                TrainJourney.observation_type == "OBSERVED",
+                TrainJourney.journey_date >= current_time.date() - timedelta(days=1),
+                TrainJourney.last_updated_at
+                >= current_time - SUBWAY_REALTIME_STALE_AFTER,
+            )
+            .distinct()
+        )
+        live_lines: set[str] = {code for code in live.scalars() if code}
+
+        out_of_service: dict[str, list[ServiceAlert]] = {}
+        if any(
+            dep.data_source == "SUBWAY" and dep.line.code not in live_lines
+            for dep in gtfs
+        ):
+            alerts = await db.execute(
+                select(ServiceAlert).where(
+                    ServiceAlert.data_source == "SUBWAY",
+                    ServiceAlert.alert_type == "planned_work",
+                    ServiceAlert.is_active.is_(True),
+                )
+            )
+            for alert in alerts.scalars():
+                for line in subway_lines_out_of_service(alert):
+                    out_of_service.setdefault(line, []).append(alert)
+
+        def is_phantom(dep: TrainDeparture) -> bool:
+            if dep.data_source != "SUBWAY":
+                return False
+            if dep.line.code in live_lines:
+                origin = subway_trip_origin_time(dep.train_id, dep.journey_date)
+                return origin is not None and origin <= current_time
+            scheduled = dep.departure.scheduled_time
+            return scheduled is not None and any(
+                alert.is_active_at(scheduled.timestamp())
+                for alert in out_of_service.get(dep.line.code, [])
+            )
+
+        kept = [dep for dep in gtfs if not is_phantom(dep)]
+        if len(kept) < len(gtfs):
+            logger.info(
+                "subway_phantoms_dropped",
+                dropped=len(gtfs) - len(kept),
+                live_lines=sorted(live_lines),
+                out_of_service_lines=sorted(out_of_service),
+            )
+        return kept
 
     async def _has_imminent_scheduled_njt(
         self,

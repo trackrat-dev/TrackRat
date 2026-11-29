@@ -1641,21 +1641,7 @@ def _find_matching_alerts(
             if not alert_routes & gtfs_route_ids:
                 continue
 
-        # Check if any active period is currently active
-        is_currently_active = False
-        for period in alert.active_periods or []:
-            start = period.get("start")
-            end = period.get("end")
-
-            if start is None:
-                continue
-
-            # Currently active (started and not yet ended)
-            if start <= now_epoch and (end is None or end > now_epoch):
-                is_currently_active = True
-                break
-
-        if is_currently_active:
+        if alert.is_active_at(now_epoch):
             matching.append(alert)
 
     return matching
