@@ -26,6 +26,7 @@ from trackrat.models.database import (
     JourneyStop,
     TrainJourney,
 )
+from trackrat.services.departure import apply_njt_board_endpoints
 from trackrat.services.gtfs import GTFSService
 from trackrat.utils.time import ET, now_et
 
@@ -286,3 +287,72 @@ class TestOriginScheduleFromGtfs:
 
         assert journey.scheduled_departure == _et("10:05:00")
         assert origin_sched == _et("10:05:00")
+
+
+def _board_stops(origin_time: str, origin_sched_dep: str | None = None) -> list[dict]:
+    """getTrainSchedule STOPS for 5719: origin SCHED_DEP_DATE is null in production."""
+    return [
+        {
+            "STATION_2CHAR": "NP",
+            "TIME": _njt(origin_time),
+            "DEP_TIME": _njt("10:02:00"),
+            "SCHED_DEP_DATE": origin_sched_dep,
+        },
+        {"STATION_2CHAR": "US", "TIME": _njt("10:11:45")},
+        {
+            "STATION_2CHAR": "HG",
+            "TIME": _njt("11:40:00"),
+            "SCHED_DEP_DATE": _njt("11:40:00"),
+        },
+    ]
+
+
+def _journey(origin: str, departure: str) -> TrainJourney:
+    return TrainJourney(
+        train_id="5719",
+        journey_date=SERVICE_DATE,
+        origin_station_code=origin,
+        terminal_station_code="HG",
+        data_source="NJT",
+        scheduled_departure=_et(departure),
+    )
+
+
+class TestApplyNjtBoardEndpoints:
+    """The board refresh must not fight the collector's origin schedule (#2041)."""
+
+    def test_origin_time_does_not_overwrite_resolved_departure(self):
+        """Origin unchanged: the collector's GTFS 10:02 survives the board's TIME."""
+        journey = _journey("NP", "10:02:00")
+        apply_njt_board_endpoints(journey, _board_stops("09:41:15"))
+        print(f"\nafter board refresh: {journey.scheduled_departure}")
+        assert journey.scheduled_departure == _et(
+            "10:02:00"
+        ), "board TIME 09:41:15 must not replace the resolved origin schedule"
+
+    def test_origin_time_replaces_placeholder_station_departure(self):
+        """Origin moves off discovery's placeholder: TIME replaces DN's time."""
+        journey = _journey("DN", "10:42:30")
+        apply_njt_board_endpoints(journey, _board_stops("09:41:15"))
+        print(
+            f"\norigin={journey.origin_station_code} dep={journey.scheduled_departure}"
+        )
+        assert journey.origin_station_code == "NP"
+        assert journey.scheduled_departure == _et("09:41:15")
+
+    def test_sched_dep_date_is_written_even_when_origin_unchanged(self):
+        journey = _journey("NP", "10:02:00")
+        apply_njt_board_endpoints(
+            journey, _board_stops("09:41:15", origin_sched_dep=_njt("10:04:00"))
+        )
+        assert journey.scheduled_departure == _et("10:04:00")
+
+    def test_terminal_arrival_set_only_when_missing(self):
+        journey = _journey("NP", "10:02:00")
+        apply_njt_board_endpoints(journey, _board_stops("09:41:15"))
+        assert journey.terminal_station_code == "HG"
+        assert journey.scheduled_arrival == _et("11:40:00")
+
+        journey.scheduled_arrival = _et("11:38:00")
+        apply_njt_board_endpoints(journey, _board_stops("09:41:15"))
+        assert journey.scheduled_arrival == _et("11:38:00")
