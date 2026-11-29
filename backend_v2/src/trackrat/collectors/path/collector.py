@@ -1342,44 +1342,7 @@ class PathCollector:
         Returns:
             Update statistics
         """
-        today = now_et().date()
-
-        # Yesterday is in the window because a PATH trip that departs before
-        # midnight is dated to the day it departed, so after the rollover it is
-        # still in flight and still needs updating (issue #1752). Filtering to
-        # `== today` orphaned those rows permanently: never updated, never
-        # completed, never expired, because this is the *only* sweep that
-        # touches a PATH journey — _expire_old_journeys and
-        # schedule_periodic_updates are both NJT-only, and retention_cleanup
-        # does not delete anything for 60 days. The Live Activity push job
-        # already widens to [today-1, today] for the same reason
-        # (services/scheduler.py), and kept pushing "EN ROUTE" for orphans that
-        # had arrived hours earlier.
-        #
-        # Nothing PATH runs is long enough to need a wider window: the longest
-        # route is well under an hour, so a journey dated before yesterday
-        # cannot still be moving, and including it would only re-open rows that
-        # the 3-dry-cycle expiry below has already finished with.
-        #
-        # Tomorrow is in the window for the mirror case: a train whose origin
-        # departs just after midnight is dated tomorrow, and RidePATH lists it
-        # ~40 minutes ahead, so it is discovered before midnight and would
-        # otherwise get no arrival updates until the rollover (issue #1918).
-        oldest_active_date = today - timedelta(days=1)
-        newest_active_date = today + timedelta(days=1)
-
-        # Get all active PATH journeys
-        result = await session.scalars(
-            select(TrainJourney).where(
-                TrainJourney.data_source == "PATH",
-                TrainJourney.journey_date >= oldest_active_date,
-                TrainJourney.journey_date <= newest_active_date,
-                TrainJourney.is_completed == False,  # noqa: E712
-                TrainJourney.is_expired == False,  # noqa: E712
-                TrainJourney.is_cancelled == False,  # noqa: E712
-            )
-        )
-        journeys = list(result.all())
+        journeys = await self._find_updatable_journeys(session)
 
         if not journeys:
             return {"updated": 0, "completed": 0, "errors": 0}
@@ -1443,6 +1406,56 @@ class PathCollector:
                 errors += 1
 
         return {"updated": updated, "completed": completed, "errors": errors}
+
+    async def _find_updatable_journeys(
+        self, session: AsyncSession
+    ) -> list[TrainJourney]:
+        """Load every PATH journey the update pass refreshes.
+
+        Args:
+            session: Database session
+
+        Returns:
+            Active (not completed, expired or cancelled) PATH journeys dated
+            yesterday through tomorrow
+        """
+        today = now_et().date()
+
+        # Yesterday is in the window because a PATH trip that departs before
+        # midnight is dated to the day it departed, so after the rollover it is
+        # still in flight and still needs updating (issue #1752). Filtering to
+        # `== today` orphaned those rows permanently: never updated, never
+        # completed, never expired, because this is the *only* sweep that
+        # touches a PATH journey — _expire_old_journeys and
+        # schedule_periodic_updates are both NJT-only, and retention_cleanup
+        # does not delete anything for 60 days. The Live Activity push job
+        # already widens to [today-1, today] for the same reason
+        # (services/scheduler.py), and kept pushing "EN ROUTE" for orphans that
+        # had arrived hours earlier.
+        #
+        # Nothing PATH runs is long enough to need a wider window: the longest
+        # route is well under an hour, so a journey dated before yesterday
+        # cannot still be moving, and including it would only re-open rows that
+        # the 3-dry-cycle expiry below has already finished with.
+        #
+        # Tomorrow is in the window for the mirror case: a train whose origin
+        # departs just after midnight is dated tomorrow, and RidePATH lists it
+        # ~40 minutes ahead, so it is discovered before midnight and would
+        # otherwise get no arrival updates until the rollover (issue #1918).
+        oldest_active_date = today - timedelta(days=1)
+        newest_active_date = today + timedelta(days=1)
+
+        result = await session.scalars(
+            select(TrainJourney).where(
+                TrainJourney.data_source == "PATH",
+                TrainJourney.journey_date >= oldest_active_date,
+                TrainJourney.journey_date <= newest_active_date,
+                TrainJourney.is_completed == False,  # noqa: E712
+                TrainJourney.is_expired == False,  # noqa: E712
+                TrainJourney.is_cancelled == False,  # noqa: E712
+            )
+        )
+        return list(result.all())
 
     async def _get_journey_stops(
         self, session: AsyncSession, journey: TrainJourney
@@ -1948,18 +1961,58 @@ class PathCollector:
             # Fetch all arrivals
             all_arrivals = await self.client.get_all_arrivals()
 
-            # Claim the arrivals that belong to this journey (headsign, line
-            # color and proximity), at most one per station
+            # The Live Activity job force-refreshes a followed train through
+            # here about once a minute, so for a followed train this path, not
+            # the 4-minute collector, decides what the rider sees. It has to
+            # update the journey exactly as the collector's update pass would
+            # (#1930). Hence the same guards:
+            #
+            # - An empty response is a no-data cycle (see ``collect``): running
+            #   on it would mark every stop departed on the clock.
+            if not all_arrivals:
+                logger.warning(
+                    "path_journey_refresh_skipped_no_arrivals",
+                    train_id=journey.train_id,
+                )
+                return
+
+            # - GTFS segment times. Without them every hop is the flat
+            #   3-minute default, so each refresh re-derived the origin and
+            #   every ETA from different travel times than the collector, and
+            #   a followed train's predictions flipped between the two.
+            segment_times = await get_segment_times(session)
+
+            # - One-to-one claiming against every journey that could compete
+            #   for the same arrivals. Only journeys sharing the normalized
+            #   destination share a run key in ``_assign_arrivals_to_journeys``,
+            #   so loading just those gives this journey the same claims the
+            #   full update pass would. Matched alone, it took whichever train
+            #   was closest — on a 4-minute headway, often the one ahead (#1723).
             stops = await self._get_journey_stops(session, journey)
+            destination = _normalize_headsign(journey.destination or "")
+            journeys_with_stops = [(journey, stops)] + [
+                (rival, await self._get_journey_stops(session, rival))
+                for rival in await self._find_updatable_journeys(session)
+                if rival.id != journey.id
+                and _normalize_headsign(rival.destination or "") == destination
+            ]
             matching = _assign_arrivals_to_journeys(
-                [(journey, stops)], all_arrivals
+                journeys_with_stops, all_arrivals
             ).get(0, [])
 
-            await self._update_stops_from_arrivals(session, journey, stops, matching)
+            had_matching_arrivals = await self._update_stops_from_arrivals(
+                session, journey, stops, matching, segment_times
+            )
 
             journey.last_updated_at = now_et()
             journey.update_count = (journey.update_count or 0) + 1
-            journey.api_error_count = 0
+            # - Strikes. Only a sighting clears them; resetting on every
+            #   refresh meant a followed train that left the feed never
+            #   reached the collector's three-strike expiry and lingered as
+            #   OBSERVED. Strikes are added only by the collector, whose
+            #   4-minute cadence the three-strike threshold is sized for.
+            if had_matching_arrivals:
+                journey.api_error_count = 0
 
             logger.debug(
                 "path_journey_updated",
