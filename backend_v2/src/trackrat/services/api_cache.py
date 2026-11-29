@@ -635,7 +635,11 @@ class ApiCacheService:
         Discovers popular param sets from the cache table (last 7 days) rather than
         hardcoding routes, so it automatically adapts to actual usage patterns.
         """
-        # Discover unique param sets from recent cache entries
+        # Discover param sets from recent cache entries (one row per param set,
+        # uq_cached_api_endpoint_params). Stalest first: generated_at is
+        # refreshed on every store, so a run cut short by its task timeout is
+        # followed by one that starts with the entries it never reached,
+        # rather than restarting the same fixed order (issue #1993).
         query = (
             select(CachedApiResponse.params)
             .where(
@@ -644,10 +648,7 @@ class ApiCacheService:
                     CachedApiResponse.created_at >= now_et() - timedelta(days=7),
                 )
             )
-            .distinct(CachedApiResponse.params_hash)
-            .order_by(
-                CachedApiResponse.params_hash, CachedApiResponse.created_at.desc()
-            )
+            .order_by(CachedApiResponse.generated_at.asc())
             .limit(50)
         )
         result = await db.execute(query)

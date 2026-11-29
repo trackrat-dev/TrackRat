@@ -244,7 +244,7 @@ class SummaryService:
     ) -> dict[str, LineStats]:
         """Compute per-line stats via SQL aggregation.
 
-        Uses PostgreSQL DISTINCT ON to find each journey's last stop
+        Uses a LATERAL top-1 lookup to find each journey's last stop
         (by stop_sequence), then aggregates delay/on-time/cancellation
         counts grouped by line. This avoids loading thousands of ORM
         objects + stops that can exhaust /dev/shm on large result sets.

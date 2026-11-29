@@ -1072,3 +1072,79 @@ class TestApiCacheIntegration:
             )
 
         assert result is None  # Should not return expired cache
+
+
+class TestRouteHistoryPrecomputeRotation:
+    """A route-history precompute run cut short by its task timeout must not
+    starve the param sets it never reached (issue #1993)."""
+
+    @pytest.mark.asyncio
+    async def test_capped_run_then_next_run_covers_every_param_set(
+        self, db_session: AsyncSession
+    ):
+        """Run 1 is cancelled mid-loop, as the 600s task timeout does; run 2
+        must start with the param sets run 1 never stored, so the two runs
+        together warm all of them. In the old params_hash order every run
+        restarted at the same head and the tail stayed cold."""
+        from trackrat.api.routes import compute_route_history
+
+        cache_service = ApiCacheService()
+        param_sets = [
+            {"from_station": code, "to_station": "TR", "data_source": "NJT", "days": 7}
+            for code in ("NY", "NP", "SE", "MP")
+        ]
+        for params in param_sets:
+            await cache_service.store_cached_response(
+                db=db_session,
+                endpoint="/api/v2/routes/history",
+                params=params,
+                response={},
+                ttl_seconds=600,
+            )
+
+        @asynccontextmanager
+        async def _real_session():
+            yield db_session
+
+        computed: list[str] = []
+        hang_on_call: int | None = 3
+
+        async def _compute(db, from_station, **kwargs):
+            computed.append(from_station)
+            if len(computed) == hang_on_call:
+                await asyncio.sleep(3600)  # cancelled by the run's timeout
+            return await compute_route_history(
+                db=db, from_station=from_station, **kwargs
+            )
+
+        with (
+            patch("trackrat.services.api_cache.get_session", _real_session),
+            patch("trackrat.api.routes.compute_route_history", side_effect=_compute),
+        ):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    cache_service.precompute_route_history_responses(db_session),
+                    timeout=2,
+                )
+            first_run = list(computed)
+            stored_in_first_run = first_run[:2]
+
+            computed.clear()
+            hang_on_call = None
+            await cache_service.precompute_route_history_responses(db_session)
+            second_run = list(computed)
+
+        print(f"seeded order:        {[p['from_station'] for p in param_sets]}")
+        print(f"run 1 (capped):      {first_run} -> stored {stored_in_first_run}")
+        print(f"run 2 (uncapped):    {second_run}")
+
+        all_stations = {p["from_station"] for p in param_sets}
+        unreached = all_stations - set(stored_in_first_run)
+        assert len(first_run) == 3
+        # Run 2 begins with everything run 1 didn't store, stalest first...
+        assert set(second_run[: len(unreached)]) == unreached
+        # ...and the two runs' prefixes together cover every param set.
+        assert set(stored_in_first_run) | set(second_run[: len(unreached)]) == (
+            all_stations
+        )
+        assert sorted(second_run) == sorted(all_stations)

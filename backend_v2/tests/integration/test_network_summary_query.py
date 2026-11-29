@@ -54,7 +54,9 @@ class TestNetworkSummaryQuery:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=120)
 
-        recent = _make_journey(train_id="100", last_updated_at=current_time - timedelta(minutes=10))
+        recent = _make_journey(
+            train_id="100", last_updated_at=current_time - timedelta(minutes=10)
+        )
         recent.stops = [
             JourneyStop(
                 station_code="TR",
@@ -66,7 +68,9 @@ class TestNetworkSummaryQuery:
             )
         ]
 
-        stale = _make_journey(train_id="200", last_updated_at=current_time - timedelta(hours=5))
+        stale = _make_journey(
+            train_id="200", last_updated_at=current_time - timedelta(hours=5)
+        )
         stale.stops = [
             JourneyStop(
                 station_code="TR",
@@ -95,7 +99,9 @@ class TestNetworkSummaryQuery:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=120)
 
-        journey = _make_journey(train_id="300", last_updated_at=current_time - timedelta(minutes=10))
+        journey = _make_journey(
+            train_id="300", last_updated_at=current_time - timedelta(minutes=10)
+        )
         scheduled_terminal_arrival = current_time - timedelta(minutes=5)
         journey.stops = [
             # Origin stop, no arrival data.
@@ -150,7 +156,9 @@ class TestNetworkSummaryQuery:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=120)
 
-        recent = _make_journey(train_id="400", last_updated_at=current_time - timedelta(minutes=10))
+        recent = _make_journey(
+            train_id="400", last_updated_at=current_time - timedelta(minutes=10)
+        )
         recent.stops = [
             JourneyStop(
                 station_code="TR",
@@ -163,7 +171,9 @@ class TestNetworkSummaryQuery:
         ]
         # Last month's journey, not updated recently: its partition holds
         # stops but must never be read.
-        old = _make_journey(train_id="500", last_updated_at=current_time - timedelta(days=32))
+        old = _make_journey(
+            train_id="500", last_updated_at=current_time - timedelta(days=32)
+        )
         old.stops = [
             JourneyStop(
                 station_code="TR",
@@ -181,7 +191,9 @@ class TestNetworkSummaryQuery:
         line_stats: dict = {}
 
         async def _run() -> None:
-            line_stats.update(await service._query_line_stats_sql(db_session, cutoff_time))
+            line_stats.update(
+                await service._query_line_stats_sql(db_session, cutoff_time)
+            )
 
         read, plan = await journey_stops_partitions_read(db_session, _run)
         expected = partition_name(
