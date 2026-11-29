@@ -3276,6 +3276,44 @@ class GTFSService:
 
         return stops if stops else None
 
+    async def get_scheduled_departure_at_station(
+        self,
+        db: AsyncSession,
+        data_source: str,
+        train_id: str,
+        target_date: date,
+        station_code: str,
+    ) -> datetime | None:
+        """Static-schedule departure of a train (by train number) at one station.
+
+        Used by the NJT collector to resolve an origin's scheduled departure
+        when getTrainStopList omits SCHED_DEP_DATE (issue #2041).
+
+        Returns:
+            The scheduled departure, or None when no active trip for that train
+            number on ``target_date`` stops at ``station_code``.
+        """
+        service_ids = await self.get_active_service_ids(db, data_source, target_date)
+        if not service_ids:
+            return None
+        trip_row = await self._find_trip_in_source(
+            db, train_id, data_source, service_ids, "train_id"
+        )
+        if not trip_row:
+            return None
+        departure_time = await db.scalar(
+            select(GTFSStopTime.departure_time)
+            .where(
+                GTFSStopTime.trip_id == trip_row.id,
+                GTFSStopTime.station_code == station_code,
+            )
+            .order_by(GTFSStopTime.stop_sequence)
+            .limit(1)
+        )
+        if not departure_time:
+            return None
+        return self._parse_gtfs_time(departure_time, target_date, data_source)
+
     async def _resolve_subway_static_trip_id(
         self,
         db: AsyncSession,
