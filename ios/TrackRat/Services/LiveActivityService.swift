@@ -24,6 +24,30 @@ class LiveActivityService: ObservableObject {
     private init() {
         checkCurrentActivity()
     }
+
+    /// How far ahead of the user's arrival a Live Activity may be started. Apple
+    /// keeps an activity alive for up to 8h, but the backend push registration
+    /// expires 6h after it is made (`LIVE_ACTIVITY_TTL` in
+    /// backend_v2/src/trackrat/api/live_activities.py), so the whole trip has
+    /// to finish inside 6h for pushes to cover it (issue #1979).
+    nonisolated static let maxTrackingWindow: TimeInterval = 6 * 60 * 60
+
+    /// Short reason a train can't be tracked right now, or nil when it can.
+    /// Shown in place of the "Get Updates" button and enforced by `startTrackingTrain`.
+    nonisolated static func trackingUnavailableReason(
+        for train: TrainV2,
+        to destinationCode: String,
+        now: Date = Date()
+    ) -> String? {
+        if train.isCancelled { return "Cancelled" }
+        if train.isCompleted { return "Trip completed" }
+        let arrival = train.getEstimatedArrivalTime(toStationCode: destinationCode) ?? train.departureTime
+        let availableFrom = arrival.addingTimeInterval(-maxTrackingWindow)
+        if availableFrom > now {
+            return "Updates from \(DateFormatter.easternTimeShort.string(from: availableFrom))"
+        }
+        return nil
+    }
     
     // MARK: - Activity Management
     
@@ -35,6 +59,12 @@ class LiveActivityService: ObservableObject {
         origin: String,
         destination: String
     ) async throws {
+        // Checked before ending the current activity so a refused start never
+        // silently replaces the trip the user is already tracking.
+        if let reason = Self.trackingUnavailableReason(for: train, to: destinationCode) {
+            throw LiveActivityError.trainNotTrackable(reason)
+        }
+
         // End any existing activity first
         await endCurrentActivity()
 
@@ -676,6 +706,7 @@ class LiveActivityService: ObservableObject {
 enum LiveActivityError: LocalizedError {
     case activitiesDisabled
     case invalidData(String)
+    case trainNotTrackable(String)
 
     var errorDescription: String? {
         switch self {
@@ -683,6 +714,8 @@ enum LiveActivityError: LocalizedError {
             return "Turn on Live Activities for TrackRat in Settings to track a train"
         case .invalidData(let message):
             return "Invalid data: \(message)"
+        case .trainNotTrackable(let reason):
+            return reason
         }
     }
 }

@@ -22,6 +22,17 @@ struct TrackTrainInlineButton: View {
     }
 
     var body: some View {
+        if !isTrackingThisTrain,
+           let reason = LiveActivityService.trackingUnavailableReason(for: train, to: destinationCode) {
+            Text(reason)
+                .font(font)
+                .foregroundColor(textColor)
+        } else {
+            trackButton
+        }
+    }
+
+    private var trackButton: some View {
         Button {
             handleTap()
         } label: {
