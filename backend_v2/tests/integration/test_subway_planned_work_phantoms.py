@@ -14,8 +14,10 @@ from datetime import date, datetime, time, timedelta
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.subway.collector import _generate_train_id
 from trackrat.models.database import (
     GTFSCalendar,
     GTFSRoute,
@@ -337,3 +339,204 @@ async def test_completed_trip_does_not_keep_a_line_live(db_session):
     board = await _board(db_session, "SH04", "SH15")
 
     assert board == [("H", "20:10", "SCHEDULED")]
+
+
+async def _seed_skipping_d(db: AsyncSession, feed_updated: datetime) -> None:
+    """Norwood -> Fort Hamilton Pkwy, as the D skipped it on 2026-11-28.
+
+    The feed listed tonight's Coney Island-bound D trips 45-55 min before they
+    started, as the static trips minus their path suffix ("121750_D..S") and
+    minus the three skipped stops. None of these has left its origin at 19:15:
+
+    - ``117000`` is listed under its full key, 3 minutes late, and stops here.
+    - ``118000`` is listed under its short key and skips Fort Hamilton Pkwy.
+    - ``119000`` is not listed yet.
+    """
+    await _seed_static_trips(
+        db,
+        "D",
+        [
+            ("L0S5-D-2042-S21_117000_D..S07R", "SD01", "19:30:00", "SB13", "20:35:00"),
+            ("L0S5-D-2042-S21_118000_D..S07R", "SD01", "19:40:00", "SB13", "20:45:00"),
+            ("L0S5-D-2042-S21_119000_D..S07R", "SD01", "19:50:00", "SB13", "20:55:00"),
+        ],
+    )
+    db.add(
+        _live_journey(
+            _generate_train_id("117000_D..S07R", "D"),
+            "D",
+            [("SD01", _at(19, 33)), ("SB13", _at(20, 38))],
+            feed_updated,
+        )
+    )
+    db.add(
+        _live_journey(
+            _generate_train_id("118000_D..S", "D"),
+            "D",
+            [("SD01", _at(19, 40)), ("SB16", _at(20, 50))],
+            feed_updated,
+        )
+    )
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_listed_trip_replaces_its_timetable_row_before_it_starts(db_session):
+    """A trip the feed lists is judged by the feed, started or not.
+
+    Before this, the board also listed 19:30 (the late twin's own timetable
+    row) and 19:40 (a train the feed says skips this stop), each until 5 min
+    before it was due.
+    """
+    await _seed_skipping_d(db_session, feed_updated=NOW - timedelta(minutes=1))
+
+    board = await _board(db_session, "SD01", "SB13")
+
+    assert board == [("D", "19:33", "OBSERVED"), ("D", "19:50", "SCHEDULED")]
+
+
+@pytest.mark.asyncio
+async def test_stale_feed_keeps_listed_trips_timetable_rows(db_session):
+    """Listings from a stalled collector are not evidence of anything."""
+    await _seed_skipping_d(db_session, feed_updated=NOW - timedelta(minutes=20))
+
+    board = await _board(db_session, "SD01", "SB13")
+
+    assert [row for row in board if row[2] == "SCHEDULED"] == [
+        ("D", "19:30", "SCHEDULED"),
+        ("D", "19:40", "SCHEDULED"),
+        ("D", "19:50", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_expired_listing_no_longer_replaces_its_timetable_row(db_session):
+    """A trip dropped from the latest snapshot is no longer being tracked.
+
+    The collector expires it without touching ``last_updated_at``, so inside
+    the stale window it would still match its timetable row. Without the
+    ``is_expired`` guard the 19:40 row stayed hidden although the feed had
+    stopped listing its trip.
+    """
+    await _seed_skipping_d(db_session, feed_updated=NOW - timedelta(minutes=1))
+    dropped = (
+        await db_session.execute(
+            select(TrainJourney).where(
+                TrainJourney.train_id == _generate_train_id("118000_D..S", "D")
+            )
+        )
+    ).scalar_one()
+    dropped.is_expired = True
+    await db_session.commit()
+
+    board = await _board(db_session, "SD01", "SB13")
+
+    print(f"board with 118000 expired: {board}")
+    assert board == [
+        ("D", "19:33", "OBSERVED"),
+        ("D", "19:40", "SCHEDULED"),
+        ("D", "19:50", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_short_key_needs_the_same_origin(db_session):
+    """Two trips can share an origin time, route and direction.
+
+    The bundle has such pairs every day, like these two 4 trips leaving New
+    Lots Av and Crown Hts-Utica Av at the same second. The feed lists the
+    Utica one under the short key; the New Lots one, not listed yet, stays.
+    """
+    await _seed_static_trips(
+        db_session,
+        "4",
+        [
+            (
+                "L0S5-4-2044-S19_117500_4..N02X057",
+                "S257",
+                "19:35:00",
+                "S401",
+                "20:50:00",
+            ),
+            (
+                "L0S5-4-2044-S19_117500_4..N06X033",
+                "S250",
+                "19:35:00",
+                "S401",
+                "20:45:00",
+            ),
+        ],
+    )
+    db_session.add(
+        _live_journey(
+            _generate_train_id("117500_4..N", "4"),
+            "4",
+            [("S250", _at(19, 35)), ("S401", _at(20, 45))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    await db_session.commit()
+
+    assert await _board(db_session, "S257", "S401") == [("4", "19:35", "SCHEDULED")]
+    assert await _board(db_session, "S250", "S401") == [("4", "19:35", "OBSERVED")]
+
+
+@pytest.mark.asyncio
+async def test_same_key_from_another_service_day_is_not_the_trip(db_session):
+    """Trip keys recur daily; yesterday's run does not list today's."""
+    await _seed_static_trips(
+        db_session,
+        "D",
+        [("L0S5-D-2042-S21_117500_D..S07R", "SD01", "19:35:00", "SB13", "20:40:00")],
+    )
+    yesterday = _live_journey(
+        _generate_train_id("117500_D..S", "D"),
+        "D",
+        [
+            ("SD01", _at(19, 35) - timedelta(days=1)),
+            ("SB16", _at(20, 45) - timedelta(days=1)),
+        ],
+        NOW - timedelta(minutes=1),
+    )
+    yesterday.journey_date = SERVICE_DATE - timedelta(days=1)
+    db_session.add(yesterday)
+    await db_session.commit()
+
+    board = await _board(db_session, "SD01", "SB13")
+
+    assert board == [("D", "19:35", "SCHEDULED")]
+
+
+@pytest.mark.asyncio
+async def test_unprefixed_sir_row_is_matched_by_its_own_trip_id(db_session):
+    """SIR's static ids start with "S", so its rows carry no "S{route}-" prefix.
+
+    The origin check must still find the static trip: here a Tottenville-bound
+    trip the feed lists under its short key, cut back to Arthur Kill.
+    """
+    await _seed_static_trips(
+        db_session,
+        "SI",
+        [
+            (
+                "SIR-FA2017-SI017-Saturday-00_117500_SI..S03R",
+                "SS31",
+                "19:35:00",
+                "SS09",
+                "20:20:00",
+            )
+        ],
+    )
+    db_session.add(
+        _live_journey(
+            _generate_train_id("117500_SI..S", "SI"),
+            "SI",
+            [("SS31", _at(19, 35)), ("SS11", _at(20, 15))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    await db_session.commit()
+
+    board = await _board(db_session, "SS31", "SS09")
+
+    assert board == []

@@ -8,8 +8,10 @@ from datetime import date, datetime
 
 import pytest
 
+from trackrat.collectors.subway.collector import _generate_train_id
 from trackrat.models.database import ServiceAlert
 from trackrat.services.departure import (
+    subway_feed_train_ids,
     subway_lines_out_of_service,
     subway_trip_origin_time,
 )
@@ -45,6 +47,36 @@ def test_origin_time_is_none_without_an_nyct_key():
     assert subway_trip_origin_time("SC-unknown", SATURDAY) is None
 
 
+@pytest.mark.parametrize(
+    "train_id, line, full_key, short_key",
+    [
+        # Tonight's Coney Island-bound D skipping Fort Hamilton Pkwy is listed
+        # as "121750_D..S": the static trip without its path suffix.
+        (
+            "SD-L0S5-D-2042-S21_121750_D..S07R",
+            "D",
+            "121750_D..S07R",
+            "121750_D..S",
+        ),
+        # A key that already lacks the suffix has no shorter form.
+        ("S7-AFA26GEN-7038-Saturday-00_111450_7..S", "7", "111450_7..S", None),
+        # Single-dot shuttle keys carry no ".." direction marker to cut at.
+        ("SS-AFA26GEN-GS013-Saturday-00_036000_GS.N01R", "GS", "036000_GS.N01R", None),
+    ],
+)
+def test_feed_train_ids_match_the_collector(train_id, line, full_key, short_key):
+    """The ids must be the ones the subway collector gives the feed's trip."""
+    full_id, short_id = subway_feed_train_ids(train_id, line)
+    print(f"{train_id} [{line}] -> full={full_id} short={short_id}")
+    assert full_id == _generate_train_id(full_key, line)
+    assert short_id == (_generate_train_id(short_key, line) if short_key else None)
+
+
+def test_feed_train_ids_are_none_without_an_nyct_key():
+    """A row without MTA's key can never be matched to a live trip."""
+    assert subway_feed_train_ids("SC-unknown", "C") == (None, None)
+
+
 def _alert(header: str, routes: list[str]) -> ServiceAlert:
     return ServiceAlert(header_text=header, affected_route_ids=routes)
 
@@ -75,6 +107,17 @@ def _alert(header: str, routes: list[str]) -> ServiceAlert:
             set(),
         ),
         ("Downtown [1] skips 125 St", ["1"], set()),
+        # A direction is not the whole line: the other one still runs.
+        ("Southbound [Q] is suspended", ["Q"], set()),
+        ("Manhattan-bound [J] is suspended - take [M] instead", ["J"], set()),
+        ("Downtown [1] is suspended overnight", ["1"], set()),
+        (
+            "Coney Island-bound [D] is replaced by free shuttle buses",
+            ["D"],
+            set(),
+        ),
+        # ...but a direction naming an earlier line does not qualify the next.
+        ("Take Uptown [A] trains. [C] is suspended", ["A", "C"], {"C"}),
         ("[Q] runs every 10 minutes", ["Q"], set()),
         # The headline must name a line the alert also tags.
         (
