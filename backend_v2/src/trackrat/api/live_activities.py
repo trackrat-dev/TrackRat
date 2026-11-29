@@ -4,7 +4,7 @@ Minimal Live Activities API endpoints.
 Simple registration and unregistration for iOS Live Activity tokens.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import cast
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -46,6 +46,10 @@ class RegisterRequest(BaseModel):
     # (e.g. NJT and Amtrak both running 1989). Optional for back-compat with
     # older iOS clients that don't send it.
     data_source: str | None = None
+    # The run being followed (the train's journey_date). Overnight runs are
+    # dated by their own departure, so the train number alone can resolve to
+    # this morning's completed run (issue #2046). Optional for older clients.
+    journey_date: date | None = None
 
 
 class RegisterResponse(BaseModel):
@@ -64,7 +68,9 @@ async def register_live_activity(
     If a token already exists, updates the associated train and stations.
     Registrations expire after LIVE_ACTIVITY_TTL; a trip arriving after that is
     refused with 422 (issue #1979). Cancelled and completed trips are accepted
-    so the push job ends their activity with the reason.
+    so the push job ends their activity with the reason. Without
+    ``journey_date`` (older clients) the run is today's by ET clock, resolved
+    by the push job's 2-day window.
     """
     expires_at = now_et() + LIVE_ACTIVITY_TTL
 
@@ -79,7 +85,7 @@ async def register_live_activity(
         materialized = await GTFSService().materialize_scheduled_journey(
             db,
             request.train_number,
-            now_et().date(),
+            request.journey_date or now_et().date(),
             data_source=request.data_source,
         )
         if materialized is not None:
@@ -95,9 +101,9 @@ async def register_live_activity(
         )
 
     journey = await db.scalar(
-        live_activity_journey_query(request.train_number, request.data_source).options(
-            selectinload(TrainJourney.stops)
-        )
+        live_activity_journey_query(
+            request.train_number, request.data_source, request.journey_date
+        ).options(selectinload(TrainJourney.stops))
     )
     if journey is not None and journey_arrives_after(
         journey, request.destination_code, expires_at
@@ -124,6 +130,7 @@ async def register_live_activity(
         token.origin_code = request.origin_code
         token.destination_code = request.destination_code
         token.data_source = request.data_source
+        token.journey_date = request.journey_date
         token.expires_at = expires_at
         token.is_active = True
     else:
@@ -135,6 +142,7 @@ async def register_live_activity(
             origin_code=request.origin_code,
             destination_code=request.destination_code,
             data_source=request.data_source,
+            journey_date=request.journey_date,
             expires_at=expires_at,
             is_active=True,
         )
@@ -148,6 +156,7 @@ async def register_live_activity(
         origin=request.origin_code,
         destination=request.destination_code,
         data_source=request.data_source,
+        journey_date=str(request.journey_date) if request.journey_date else None,
     )
 
     return RegisterResponse(expires_at=expires_at)
