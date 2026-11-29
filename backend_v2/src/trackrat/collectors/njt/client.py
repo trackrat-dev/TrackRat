@@ -36,6 +36,17 @@ _njt_recent_5xx_times: list[float] = []
 _njt_cooldown_until: float | None = None
 
 
+def njt_upstream_cooldown_remaining_seconds() -> float:
+    """Seconds until the upstream-5xx cooldown ends; 0.0 when none is active.
+
+    For callers that would rather wait than be short-circuited, such as the
+    nightly stop-list sweep (collectors/njt/schedule.py).
+    """
+    if _njt_cooldown_until is None:
+        return 0.0
+    return max(0.0, _njt_cooldown_until - time.monotonic())
+
+
 def _has_explicit_null_train_fields(response: dict[str, Any]) -> bool:
     """Return whether NJT supplied every required train field explicitly null."""
     return all(
@@ -46,6 +57,17 @@ def _has_explicit_null_train_fields(response: dict[str, Any]) -> bool:
 
 class NJTransitAPIError(Exception):
     """Exception raised when NJ Transit API calls fail."""
+
+    pass
+
+
+class NJTransitCooldownError(NJTransitAPIError):
+    """Raised without calling NJT while the upstream-5xx cooldown is active.
+
+    Callers handle it as the base upstream error (stamp, no strike); the
+    subclass exists so upstream_api_requests records it as status="cooldown"
+    rather than "error", since NJT was never called.
+    """
 
     pass
 
@@ -153,15 +175,16 @@ class NJTransitClient:
             JSON response data
 
         Raises:
-            NJTransitAPIError: If the request fails, or without calling NJT
-                while the upstream-5xx cooldown is active. The bare base class
-                is deliberate: callers already treat it as a no-strike
-                upstream error that still advances the freshness clock.
+            NJTransitAPIError: If the request fails.
+            NJTransitCooldownError: Without calling NJT while the upstream-5xx
+                cooldown is active. Callers handle it through the base class,
+                as a no-strike upstream error that still advances the
+                freshness clock.
         """
         global _njt_cooldown_until
         if _njt_cooldown_until is not None:
             if time.monotonic() < _njt_cooldown_until:
-                raise NJTransitAPIError(
+                raise NJTransitCooldownError(
                     f"Skipped {endpoint}: NJT upstream-5xx cooldown active"
                 )
             _njt_cooldown_until = None
@@ -247,7 +270,11 @@ class NJTransitClient:
             )
             raise NJTransitAPIError(f"Failed to call {endpoint}: {detail}") from e
 
-    @track_api_call(api_name="njtransit", endpoint="train_schedule_with_stops")
+    @track_api_call(
+        api_name="njtransit",
+        endpoint="train_schedule_with_stops",
+        cooldown_exceptions=(NJTransitCooldownError,),
+    )
     async def get_train_schedule_with_stops(self, station_code: str) -> dict[str, Any]:
         """Get train schedule for a station WITH embedded stop data.
 
@@ -311,6 +338,7 @@ class NJTransitClient:
         api_name="njtransit",
         endpoint="train_stop_list",
         quiet_exceptions=(NJTransitNullDataError, TrainNotFoundError),
+        cooldown_exceptions=(NJTransitCooldownError,),
     )
     async def get_train_stop_list(self, train_id: str) -> NJTransitTrainData:
         """Get detailed stop list for a specific train.
@@ -412,7 +440,11 @@ class NJTransitClient:
             )
             raise NJTransitAPIError(f"Invalid train data format: {detail}") from e
 
-    @track_api_call(api_name="njtransit", endpoint="station_messages")
+    @track_api_call(
+        api_name="njtransit",
+        endpoint="station_messages",
+        cooldown_exceptions=(NJTransitCooldownError,),
+    )
     async def get_station_messages(
         self, station: str = "", line: str = ""
     ) -> list[dict[str, Any]]:
@@ -451,7 +483,11 @@ class NJTransitClient:
         logger.info("station_messages_retrieved", count=len(response))
         return response
 
-    @track_api_call(api_name="njtransit", endpoint="station_schedule")
+    @track_api_call(
+        api_name="njtransit",
+        endpoint="station_schedule",
+        cooldown_exceptions=(NJTransitCooldownError,),
+    )
     async def get_station_schedule(
         self, station_code: str | None = None, njt_only: bool = False
     ) -> list[dict[str, Any]]:

@@ -13,7 +13,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from trackrat.collectors.njt.client import NJTransitClient, NJTransitNullDataError
+from trackrat.collectors.njt.client import (
+    NJTransitClient,
+    NJTransitNullDataError,
+    njt_upstream_cooldown_remaining_seconds,
+)
 from trackrat.collectors.njt.journey import (
     STALE_PRIOR_RUN_THRESHOLD_SECONDS,
     is_prior_run_response,
@@ -490,6 +494,19 @@ class NJTScheduleCollector:
             train_id: str | None = None
 
             try:
+                # Wait out an upstream-5xx cooldown rather than being skipped
+                # through it: at one train per ~0.25s the sweep would otherwise
+                # spend a 60s cooldown failing ~240 trains. Before session.get
+                # so no transaction sits open across the wait.
+                cooldown = njt_upstream_cooldown_remaining_seconds()
+                if cooldown > 0:
+                    logger.info(
+                        "stop_collection_waiting_for_njt_cooldown",
+                        journey_id=journey_id,
+                        wait_seconds=round(cooldown, 1),
+                    )
+                    await asyncio.sleep(cooldown)
+
                 journey = await session.get(TrainJourney, journey_id)
                 if journey is None:
                     raise RuntimeError(

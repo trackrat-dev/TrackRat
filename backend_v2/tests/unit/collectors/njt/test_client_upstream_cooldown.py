@@ -7,10 +7,12 @@ frees its permit, so every queued job still made its call against an NJT that
 was down. After ``NJT_5XX_TRIP_COUNT`` 5xx within ``NJT_5XX_WINDOW_SECONDS``
 the client now skips NJT for ``NJT_5XX_COOLDOWN_SECONDS``.
 
-While skipping it raises a *bare* ``NJTransitAPIError`` — the type the scheduler,
-collector and JIT paths already handle as a no-strike upstream error that still
-stamps freshness (tests/unit/services/test_njt_upstream_error_freshness.py) — so
-a cooldown changes how often NJT is called and nothing about journey accounting.
+While skipping it raises ``NJTransitCooldownError``, a direct subclass of
+``NJTransitAPIError`` that the scheduler, collector and JIT paths handle through
+their base-class arm as a no-strike upstream error that still stamps freshness
+(tests/unit/services/test_njt_upstream_error_freshness.py) — so a cooldown
+changes how often NJT is called and nothing about journey accounting. The
+subclass only lets ``upstream_api_requests`` label the skip status="cooldown".
 
 Only the HTTP transport is stubbed, at the client boundary, as in
 test_client_error_observability.py. Process-global cooldown state is reset
@@ -35,6 +37,15 @@ from trackrat.collectors.njt.client import (
     NJT_5XX_TRIP_COUNT,
     NJT_5XX_WINDOW_SECONDS,
     NJTransitAPIError,
+    NJTransitCooldownError,
+    NJTransitNullDataError,
+    TrainNotFoundError,
+    njt_upstream_cooldown_remaining_seconds,
+)
+from trackrat.utils.metrics import (
+    upstream_api_duration,
+    upstream_api_errors,
+    upstream_api_requests,
 )
 
 ENDPOINT = "TrainData/getTrainStopList"
@@ -101,9 +112,10 @@ async def test_trip_count_5xx_short_circuits_the_next_call(log_entries):
     assert (
         client._client.post.await_count == NJT_5XX_TRIP_COUNT
     ), "the call during the cooldown must not reach NJT"
-    assert type(skipped) is NJTransitAPIError, (
-        "must be the bare base class: a subclass would bypass the scheduler's "
-        f"no-strike upstream-error arm, got {type(skipped).__name__}"
+    assert type(skipped) is NJTransitCooldownError, type(skipped).__name__
+    assert not isinstance(skipped, (TrainNotFoundError, NJTransitNullDataError)), (
+        "must reach callers' base NJTransitAPIError (no-strike upstream-error) "
+        "arm, not the not-found or null-data arms ordered above it"
     )
     assert "cooldown" in str(skipped)
 
@@ -270,3 +282,83 @@ async def test_in_flight_5xx_after_opening_do_not_reopen(log_entries):
     assert (
         client_module._njt_recent_5xx_times == []
     ), "5xx landing during the cooldown must not pre-arm the next one"
+
+
+@pytest.mark.asyncio
+async def test_remaining_seconds_tracks_the_deadline():
+    """The sweep's wait reads the client's own deadline (no second copy)."""
+    assert njt_upstream_cooldown_remaining_seconds() == 0.0, _state()
+
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=_error(502))
+    for _ in range(NJT_5XX_TRIP_COUNT):
+        await _call(client)
+    remaining = njt_upstream_cooldown_remaining_seconds()
+    print(f"remaining={remaining:.3f}; {_state()}")
+    assert 0 < remaining <= NJT_5XX_COOLDOWN_SECONDS
+
+    client_module._njt_cooldown_until = time.monotonic() - 1
+    assert (
+        njt_upstream_cooldown_remaining_seconds() == 0.0
+    ), f"a passed deadline must read as no wait, not negative: {_state()}"
+
+
+def _sample(metric, **labels) -> float:
+    return metric.labels(**labels)._value.get()
+
+
+@pytest.mark.asyncio
+async def test_skipped_calls_are_counted_as_cooldown_not_error():
+    """A call short-circuited by the cooldown never reached NJT, so
+    upstream_api_requests labels it status="cooldown" and it adds no error
+    count or latency sample; a real 5xx is still status="error"."""
+    labels = {"api": "njtransit", "endpoint": "station_messages"}
+    before = {
+        status: _sample(upstream_api_requests, status=status, **labels)
+        for status in ("error", "cooldown", "success")
+    }
+    cooldown_errors_before = _sample(
+        upstream_api_errors, error_type="NJTransitCooldownError", **labels
+    )
+    duration_count_before = sum(
+        b.get() for b in upstream_api_duration.labels(**labels)._buckets
+    )
+
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=_error(502))
+    for _ in range(NJT_5XX_TRIP_COUNT):
+        with pytest.raises(NJTransitAPIError):
+            await client.get_station_messages()
+    after_trip = {
+        s: _sample(upstream_api_requests, status=s, **labels) - before[s]
+        for s in before
+    }
+    count_after_trip = sum(
+        b.get() for b in upstream_api_duration.labels(**labels)._buckets
+    )
+
+    with pytest.raises(NJTransitCooldownError):
+        await client.get_station_messages()
+    after_skip = {
+        s: _sample(upstream_api_requests, status=s, **labels) - before[s]
+        for s in before
+    }
+    count_after_skip = sum(
+        b.get() for b in upstream_api_duration.labels(**labels)._buckets
+    )
+    print(f"after {NJT_5XX_TRIP_COUNT} 5xx: {after_trip}; after skip: {after_skip}")
+    print(
+        f"duration samples: before={duration_count_before} "
+        f"after_trip={count_after_trip} after_skip={count_after_skip}"
+    )
+
+    assert after_trip == {"error": NJT_5XX_TRIP_COUNT, "cooldown": 0, "success": 0}
+    assert after_skip == {"error": NJT_5XX_TRIP_COUNT, "cooldown": 1, "success": 0}
+    assert client._client.post.await_count == NJT_5XX_TRIP_COUNT
+    assert (
+        _sample(upstream_api_errors, error_type="NJTransitCooldownError", **labels)
+        == cooldown_errors_before
+    ), "a skipped call is not an upstream error"
+    assert (
+        count_after_skip == count_after_trip
+    ), "a skipped call made no request and must not add a latency sample"

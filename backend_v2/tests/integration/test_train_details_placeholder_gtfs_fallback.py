@@ -19,6 +19,7 @@ from datetime import date, datetime, time, timedelta
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from trackrat.api.trains import get_train_details
 from trackrat.models.database import (
@@ -59,7 +60,9 @@ def _unreachable_njt_api(monkeypatch):
     GTFSService._service_id_cache.clear()
 
 
-async def _seed_gtfs(db: AsyncSession, today: date) -> None:
+async def _seed_gtfs(
+    db: AsyncSession, today: date, stops: list[tuple[str, str]] = GTFS_STOPS
+) -> None:
     route = GTFSRoute(
         data_source="NJT",
         route_id="8",
@@ -95,7 +98,7 @@ async def _seed_gtfs(db: AsyncSession, today: date) -> None:
     )
     db.add(trip)
     await db.flush()
-    for sequence, (station_code, clock) in enumerate(GTFS_STOPS, start=1):
+    for sequence, (station_code, clock) in enumerate(stops, start=1):
         db.add(
             GTFSStopTime(
                 trip_id=trip.id,
@@ -285,3 +288,95 @@ class TestPlaceholderGtfsFallback:
         assert codes == ["HB", "HP"]
         assert response.train.observation_type == "OBSERVED"
         assert response.train.stops[0].track == "2"
+
+    async def test_observed_incomplete_row_keeps_db_track(
+        self, db_session: AsyncSession
+    ):
+        """NJT discovery creates an OBSERVED, incomplete, 1-stop row with the
+        track it saw on the board. GTFS would serve it as SCHEDULED and drop
+        the track, so only SCHEDULED placeholders fall back."""
+        today = now_et().date()
+        await _seed_gtfs(db_session, today)
+        journey = _journey(today, complete=False)
+        journey.observation_type = "OBSERVED"
+        journey.discovery_station_code = "HB"
+        journey.discovery_track = "3"
+        db_session.add(journey)
+        db_session.add(
+            JourneyStop(
+                journey=journey,
+                station_code="HB",
+                station_name="Hoboken",
+                stop_sequence=None,
+                scheduled_departure=journey.scheduled_departure,
+                track="3",
+            )
+        )
+        await db_session.commit()
+
+        response = await get_train_details(
+            train_id=TRAIN_ID,
+            date=today,
+            refresh=False,
+            include_predictions=False,
+            from_station=None,
+            data_source="NJT",
+            db=db_session,
+        )
+
+        codes = [s.station.code for s in response.train.stops]
+        tracks = [s.track for s in response.train.stops]
+        print(
+            f"observation_type={response.train.observation_type} stops={codes} "
+            f"tracks={tracks}"
+        )
+        assert (
+            response.train.observation_type == "OBSERVED"
+        ), "an observed train was downgraded to the GTFS SCHEDULED response"
+        assert codes == ["HB"]
+        assert tracks == ["3"], f"the discovery track was dropped: {tracks}"
+
+    async def test_gtfs_failure_keeps_db_response(self, db_session: AsyncSession):
+        """A GTFS lookup that raises must fall back to the DB row, not 500,
+        like the no-journey GTFS fallback earlier in the same function.
+
+        The failure is real: a minute of 75 passes _parse_gtfs_time's int()
+        guard and then fails in datetime.time()."""
+        today = now_et().date()
+        await _seed_gtfs(
+            db_session, today, stops=[("HB", "07:10:00"), ("HP", "08:75:00")]
+        )
+        journey = _journey(today, complete=False)
+        db_session.add(journey)
+        db_session.add(_placeholder_stop(journey))
+        await db_session.commit()
+
+        with pytest.raises(ValueError) as precondition:
+            await GTFSService().get_train_details(
+                db_session, TRAIN_ID, today, data_source="NJT"
+            )
+        print(f"precondition: GTFS lookup raises {precondition.value!r}")
+
+        with capture_logs() as entries:
+            response = await get_train_details(
+                train_id=TRAIN_ID,
+                date=today,
+                refresh=False,
+                include_predictions=False,
+                from_station=None,
+                data_source="NJT",
+                db=db_session,
+            )
+
+        codes = [s.station.code for s in response.train.stops]
+        failures = [
+            e
+            for e in entries
+            if e.get("event") == "train_details_placeholder_gtfs_fallback_failed"
+        ]
+        print(f"stops={codes} failure_logs={failures}")
+        assert codes == ["HB"]
+        assert response.train.observation_type == "SCHEDULED"
+        assert len(failures) == 1, [e.get("event") for e in entries]
+        assert failures[0]["log_level"] == "warning"
+        assert failures[0]["error_type"] == "ValueError"
