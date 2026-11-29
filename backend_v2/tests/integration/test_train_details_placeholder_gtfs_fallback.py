@@ -18,7 +18,8 @@ test reaching the NJT API.
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from trackrat.api.trains import get_train_details
@@ -380,3 +381,73 @@ class TestPlaceholderGtfsFallback:
         assert len(failures) == 1, [e.get("event") for e in entries]
         assert failures[0]["log_level"] == "warning"
         assert failures[0]["error_type"] == "ValueError"
+
+    async def test_gtfs_database_error_keeps_request_transaction_usable(
+        self, db_session: AsyncSession, db_engine
+    ):
+        """A *database* error in the GTFS lookup aborts the request's
+        transaction unless it is contained, and get_db's closing commit then
+        becomes a ROLLBACK that drops the JIT writes flushed earlier in the
+        request (PR #2062 review). The lookup runs in a savepoint, so the
+        request's own writes still commit.
+
+        The failure is real: gtfs_stop_times is renamed away from another
+        connection, so the lookup's stop query raises UndefinedTable."""
+        today = now_et().date()
+        await _seed_gtfs(db_session, today)
+        journey = _journey(today, complete=False)
+        seeded_updated_at = now_et() - timedelta(hours=1)
+        journey.last_updated_at = seeded_updated_at
+        db_session.add(journey)
+        db_session.add(_placeholder_stop(journey))
+        await db_session.commit()
+        journey_id = journey.id
+
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text("ALTER TABLE gtfs_stop_times RENAME TO gtfs_stop_times_away")
+            )
+        try:
+            with capture_logs() as entries:
+                response = await get_train_details(
+                    train_id=TRAIN_ID,
+                    date=today,
+                    refresh=False,
+                    include_predictions=False,
+                    from_station=None,
+                    data_source="NJT",
+                    db=db_session,
+                )
+            # What get_db does once the endpoint returns.
+            await db_session.commit()
+        finally:
+            async with db_engine.begin() as conn:
+                await conn.execute(
+                    text("ALTER TABLE gtfs_stop_times_away RENAME TO gtfs_stop_times")
+                )
+
+        codes = [s.station.code for s in response.train.stops]
+        failures = [
+            e
+            for e in entries
+            if e.get("event") == "train_details_placeholder_gtfs_fallback_failed"
+        ]
+        async with async_sessionmaker(db_engine)() as fresh:
+            stored_updated_at = (
+                await fresh.execute(
+                    select(TrainJourney.last_updated_at).where(
+                        TrainJourney.id == journey_id
+                    )
+                )
+            ).scalar_one()
+        print(
+            f"stops={codes} failure_logs={failures} "
+            f"seeded_updated_at={seeded_updated_at} stored={stored_updated_at}"
+        )
+        assert codes == ["HB"]
+        assert len(failures) == 1, [e.get("event") for e in entries]
+        assert failures[0]["error_type"] == "ProgrammingError", failures[0]
+        assert stored_updated_at > seeded_updated_at, (
+            "the JIT refresh stamp flushed before the GTFS lookup was lost: "
+            "the lookup's database error rolled back the request transaction"
+        )
