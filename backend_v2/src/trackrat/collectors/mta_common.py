@@ -8,7 +8,6 @@ the MTA GTFS-RT feed doesn't provide explicitly.
 Follows the patterns established in the PATH collector.
 """
 
-import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
@@ -18,9 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.utils.logging import get_logger
 from trackrat.utils.time import normalize_to_et
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 JOURNEY_UPDATE_LOAD_OPTIONS = (
     selectinload(TrainJourney.stops),
@@ -351,7 +351,8 @@ def build_complete_stops(
         )
         logger.warning(
             "mta_rt_stop_not_in_static",
-            extra={"station_code": code, "trip_arrivals": len(realtime_arrivals)},
+            station_code=code,
+            trip_arrivals=len(realtime_arrivals),
         )
 
     # Deduplicate by station_code — the unique_journey_stop constraint
@@ -405,13 +406,11 @@ def set_stop_track(
     stop.track = new_track
     logger.info(
         "journey_stop_track_changed",
-        extra={
-            "train_id": train_id,
-            "station_code": stop.station_code,
-            "old_track": old,
-            "new_track": new_track,
-            "data_source": data_source,
-        },
+        train_id=train_id,
+        station_code=stop.station_code,
+        old_track=old,
+        new_track=new_track,
+        data_source=data_source,
     )
 
 
@@ -489,24 +488,20 @@ def select_matching_trip(
     if trip_station_codes != journey_station_codes:
         logger.warning(
             "mta_fuzzy_trip_rejected_stop_set_mismatch",
-            extra={
-                "data_source": data_source,
-                "train_id": journey.train_id,
-                "journey_stations": sorted(journey_station_codes),
-                "candidate_stations": sorted(trip_station_codes),
-                "overlap": len(trip_station_codes & journey_station_codes),
-            },
+            data_source=data_source,
+            train_id=journey.train_id,
+            journey_stations=sorted(journey_station_codes),
+            candidate_stations=sorted(trip_station_codes),
+            overlap=len(trip_station_codes & journey_station_codes),
         )
         return None
 
     logger.info(
         "mta_fuzzy_trip_matched",
-        extra={
-            "data_source": data_source,
-            "train_id": journey.train_id,
-            "station_count": len(trip_station_codes),
-            "time_diff_seconds": best_time_diff,
-        },
+        data_source=data_source,
+        train_id=journey.train_id,
+        station_count=len(trip_station_codes),
+        time_diff_seconds=best_time_diff,
     )
     return best_trip
 
@@ -603,11 +598,9 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
                 stop.departure_source = "sequential_consistency"
                 logger.debug(
                     "mta_sequential_consistency_fix",
-                    extra={
-                        "station_code": stop.station_code,
-                        "stop_sequence": stop.stop_sequence,
-                        "max_departed_sequence": max_departed,
-                    },
+                    station_code=stop.station_code,
+                    stop_sequence=stop.stop_sequence,
+                    max_departed_sequence=max_departed,
                 )
 
 
@@ -687,11 +680,9 @@ def check_journey_completed(journey: TrainJourney, stops: list[JourneyStop]) -> 
         )
         logger.info(
             "mta_journey_completed",
-            extra={
-                "train_id": journey.train_id,
-                "data_source": journey.data_source,
-                "actual_arrival": str(journey.actual_arrival),
-            },
+            train_id=journey.train_id,
+            data_source=journey.data_source,
+            actual_arrival=str(journey.actual_arrival),
         )
 
 
@@ -731,10 +722,8 @@ async def expire_unseen_journey(
     journey.actual_arrival = last_live
     logger.info(
         "mta_journey_completed_on_expiry",
-        extra={
-            "train_id": journey.train_id,
-            "data_source": journey.data_source,
-            "actual_arrival": str(last_live),
-        },
+        train_id=journey.train_id,
+        data_source=journey.data_source,
+        actual_arrival=str(last_live),
     )
     return True

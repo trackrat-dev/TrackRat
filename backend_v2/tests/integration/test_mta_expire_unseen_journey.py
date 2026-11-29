@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from trackrat.collectors.mta_common import (
     UNSEEN_COMPLETION_GRACE,
@@ -114,8 +115,10 @@ async def test_unseen_journey_completes_only_near_its_last_estimate(
 ):
     journey = await _journey(db_session, f"T_{case}", terminal_estimate)
 
-    completed = await expire_unseen_journey(db_session, journey, NOW)
+    with capture_logs() as entries:
+        completed = await expire_unseen_journey(db_session, journey, NOW)
     await db_session.commit()
+    logged = [e for e in entries if e["event"] == "mta_journey_completed_on_expiry"]
 
     print(
         f"{case}: now={NOW:%H:%M:%S} terminal_estimate={terminal_estimate:%H:%M:%S} "
@@ -128,6 +131,17 @@ async def test_unseen_journey_completes_only_near_its_last_estimate(
     assert journey.is_expired is True
     if expect_completed:
         assert journey.actual_arrival == terminal_estimate
+        # The fields must reach the log record: as stdlib ``extra=`` they were
+        # dropped, leaving a bare event name that can't be audited per trip.
+        assert len(logged) == 1, logged
+        assert logged[0]["train_id"] == f"T_{case}", logged
+        assert logged[0]["data_source"] == "SUBWAY", logged
+        # Read back from Postgres, so rendered in UTC: compare the instant.
+        assert (
+            datetime.fromisoformat(logged[0]["actual_arrival"]) == terminal_estimate
+        ), logged
+    else:
+        assert logged == [], logged
 
 
 @pytest.mark.asyncio

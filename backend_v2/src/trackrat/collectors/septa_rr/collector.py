@@ -232,7 +232,7 @@ class SeptaRailCollector:
             stats["expired"] = await reconcile_journey_omissions(
                 session,
                 DATA_SOURCE,
-                collection_start.date(),
+                collection_start,
                 present_journey_keys,
                 unresolved_present_train_ids,
             )

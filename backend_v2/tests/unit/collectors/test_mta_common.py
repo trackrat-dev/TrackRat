@@ -349,19 +349,25 @@ class TestSetStopTrack:
         set_stop_track(stop, "", "LIRR", "L1664", now)
         assert stop.track == "301"
 
-    def test_transition_emits_log(self, caplog):
-        """Every real transition logs journey_stop_track_changed for observability."""
-        import logging
+    def test_transition_emits_log(self):
+        """Every real transition logs journey_stop_track_changed, with its fields.
 
-        caplog.set_level(logging.INFO)
+        ``capture_logs`` sets and restores its own structlog config, so this
+        does not depend on what earlier tests left configured.
+        """
+        from structlog.testing import capture_logs
+
         stop = self._make_track_stop(track=None)
 
-        set_stop_track(stop, "301", "LIRR", "L1664", datetime.now(timezone.utc))
+        with capture_logs() as entries:
+            set_stop_track(stop, "301", "LIRR", "L1664", datetime.now(timezone.utc))
 
-        messages = [r.getMessage() for r in caplog.records]
-        assert any(
-            "journey_stop_track_changed" in m for m in messages
-        ), f"Expected 'journey_stop_track_changed' log; got: {messages}"
+        changed = [e for e in entries if e["event"] == "journey_stop_track_changed"]
+        assert len(changed) == 1, f"Expected one track-change log; got: {entries}"
+        assert changed[0]["train_id"] == "L1664", changed
+        assert changed[0]["data_source"] == "LIRR", changed
+        assert changed[0]["old_track"] is None, changed
+        assert changed[0]["new_track"] == "301", changed
 
 
 class TestUpdateJourneyMetadata:

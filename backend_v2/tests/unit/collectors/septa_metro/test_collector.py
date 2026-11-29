@@ -460,6 +460,11 @@ class TestCrossMidnightCollection:
             "the presence key must be Monday too — under the Tuesday key the "
             "Monday row counts as omitted and is expired mid-journey"
         )
+        now_arg = reconcile.await_args.args[2]
+        assert isinstance(now_arg, datetime) and now_arg.tzinfo is not None, (
+            f"omission expiry completes finished runs against the collection "
+            f"clock (#2001), got {now_arg!r}"
+        )
         assert stats["updated"] == 1
         assert stats["discovered"] == 0, "no second journey may be created"
         assert before_midnight.date() == self._MON

@@ -599,6 +599,10 @@ class TestCollect:
 
         assert reconcile.await_args.args[3] == {("CHW8312", date(2026, 7, 18))}
         assert reconcile.await_args.args[4] == set()
+        # Omission expiry completes a finished run against this clock (#2001),
+        # so it must be the collection time, not a bare service date.
+        now_arg = reconcile.await_args.args[2]
+        assert isinstance(now_arg, datetime) and now_arg.tzinfo is not None, now_arg
 
     @pytest.mark.asyncio
     async def test_locally_skipped_trip_protects_only_its_resolved_service_day(
