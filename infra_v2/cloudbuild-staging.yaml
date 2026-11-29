@@ -37,7 +37,65 @@ steps:
         exit 1
 
   # ============================================
-  # Phase 1: Clone production disk to staging (if production exists)
+  # Phase 1: Build and publish the image and compose files
+  # ============================================
+  # Runs while the current staging instance keeps serving: a build or push
+  # failure fails the deploy without ever scaling staging down (issue #1992).
+  # The running instance only pulls images at boot, so publishing
+  # staging-latest early does not change what it serves.
+
+  # Build Docker image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build'
+    args:
+      - 'build'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-${SHORT_SHA}'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-latest'
+      - '-f'
+      - 'backend_v2/Dockerfile'
+      - 'backend_v2'
+    waitFor: ['wait-for-terraform']
+
+  # Push image with SHA tag
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-sha'
+    args:
+      - 'push'
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-${SHORT_SHA}'
+    waitFor: ['build']
+
+  # Push image with latest tag
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-latest'
+    args:
+      - 'push'
+      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-latest'
+    waitFor: ['build']
+
+  # Upload docker-compose.yml to GCS
+  - name: 'gcr.io/cloud-builders/gsutil'
+    id: 'upload-compose'
+    args:
+      - 'cp'
+      - 'backend_v2/docker-compose.yml'
+      - 'gs://${_DEPLOY_BUCKET}/docker-compose.yml'
+    waitFor: ['push-latest']
+
+  # Upload the isolated Cloudflare Tunnel compose file (issue #1578). The startup
+  # script fetches it only when the tunnel is enabled, but it is always published
+  # so enabling the flag needs no separate deploy.
+  - name: 'gcr.io/cloud-builders/gsutil'
+    id: 'upload-compose-tunnel'
+    args:
+      - 'cp'
+      - 'backend_v2/docker-compose.tunnel.yml'
+      - 'gs://${_DEPLOY_BUCKET}/docker-compose.tunnel.yml'
+    waitFor: ['push-latest']
+
+  # ============================================
+  # Phase 2: Clone production disk to staging (if production exists)
   # ============================================
 
   # Stop staging MIG and optionally clone production disk
@@ -49,7 +107,22 @@ steps:
       - |
         set -e
 
-        echo "=== Phase 1: Prepare staging disk ==="
+        # Staging is scaled to 0 below and only start-staging scales it back.
+        # If this step fails, bring it back now rather than leaving it dark until
+        # the next successful push to main (issue #1992) -- unless the disk is
+        # gone, in which case a new instance could not attach it anyway.
+        trap 'rc=$$?
+        if [ $$rc -ne 0 ]; then
+          if gcloud compute disks describe ${_STAGING_DISK} --zone=${_ZONE} >/dev/null 2>&1; then
+            echo "Disk preparation failed (exit $$rc) - restoring staging MIG to size 1"
+            gcloud compute instance-groups managed resize ${_MIG_NAME} --size=1 --zone=${_ZONE} || true
+          else
+            echo "Disk preparation failed (exit $$rc) and ${_STAGING_DISK} does not exist - staging left at size 0"
+            echo "Manual fix: recreate ${_STAGING_DISK}, then: gcloud compute instance-groups managed resize ${_MIG_NAME} --size=1 --zone=${_ZONE}"
+          fi
+        fi' EXIT
+
+        echo "=== Phase 2: Prepare staging disk ==="
 
         # Stop staging MIG (scale to 0)
         echo "Stopping staging MIG..."
@@ -133,61 +206,7 @@ steps:
           echo "⚠️  Production disk not found - using existing staging disk (first deployment)"
           echo "✅ Proceeding with existing staging disk"
         fi
-    waitFor: ['wait-for-terraform']
-
-  # ============================================
-  # Phase 2: Build and push Docker image
-  # ============================================
-
-  # Build Docker image
-  - name: 'gcr.io/cloud-builders/docker'
-    id: 'build'
-    args:
-      - 'build'
-      - '-t'
-      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-${SHORT_SHA}'
-      - '-t'
-      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-latest'
-      - '-f'
-      - 'backend_v2/Dockerfile'
-      - 'backend_v2'
-    waitFor: ['prepare-staging-disk']
-
-  # Push image with SHA tag
-  - name: 'gcr.io/cloud-builders/docker'
-    id: 'push-sha'
-    args:
-      - 'push'
-      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-${SHORT_SHA}'
-    waitFor: ['build']
-
-  # Push image with latest tag
-  - name: 'gcr.io/cloud-builders/docker'
-    id: 'push-latest'
-    args:
-      - 'push'
-      - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-latest'
-    waitFor: ['build']
-
-  # Upload docker-compose.yml to GCS
-  - name: 'gcr.io/cloud-builders/gsutil'
-    id: 'upload-compose'
-    args:
-      - 'cp'
-      - 'backend_v2/docker-compose.yml'
-      - 'gs://${_DEPLOY_BUCKET}/docker-compose.yml'
-    waitFor: ['push-latest']
-
-  # Upload the isolated Cloudflare Tunnel compose file (issue #1578). The startup
-  # script fetches it only when the tunnel is enabled, but it is always published
-  # so enabling the flag needs no separate deploy.
-  - name: 'gcr.io/cloud-builders/gsutil'
-    id: 'upload-compose-tunnel'
-    args:
-      - 'cp'
-      - 'backend_v2/docker-compose.tunnel.yml'
-      - 'gs://${_DEPLOY_BUCKET}/docker-compose.tunnel.yml'
-    waitFor: ['push-latest']
+    waitFor: ['push-sha', 'upload-compose', 'upload-compose-tunnel']
 
   # ============================================
   # Phase 3: Start staging with new image
@@ -204,7 +223,7 @@ steps:
       - '${_MIG_NAME}'
       - '--size=1'
       - '--zone=${_ZONE}'
-    waitFor: ['upload-compose', 'upload-compose-tunnel']
+    waitFor: ['prepare-staging-disk']
 
 images:
   - '${_REGION}-docker.pkg.dev/${PROJECT_ID}/trackrat/api:${_ENVIRONMENT}-${SHORT_SHA}'
