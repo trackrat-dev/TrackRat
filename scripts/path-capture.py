@@ -197,8 +197,9 @@ def main() -> None:
     parser.add_argument(
         "base_url",
         nargs="?",
-        default="https://staging-api.trackrat.net",
-        help="TrackRat API base URL (default: staging)",
+        # The #2005 failures were all seen by the production health check.
+        default="https://apiv2.trackrat.net",
+        help="TrackRat API base URL (default: production)",
     )
     parser.add_argument(
         "--start",
