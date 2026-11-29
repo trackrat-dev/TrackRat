@@ -17,7 +17,10 @@ from structlog import get_logger
 
 from trackrat.collectors.njt.client import NJTransitClient, TrainNotFoundError
 from trackrat.collectors.njt.journey import JourneyCollector as NJTJourneyCollector
-from trackrat.collectors.njt.journey import normalize_njt_stop_times
+from trackrat.collectors.njt.journey import (
+    njt_row_for_board_item,
+    normalize_njt_stop_times,
+)
 from trackrat.collectors.njt.refresh_outcome import mark_refresh_attempted
 from trackrat.collectors.subway.collector import _generate_train_id
 from trackrat.config.route_topology import find_route_for_segment
@@ -1901,12 +1904,18 @@ class DepartureService:
                     Re-queries fresh state on each attempt since rollback
                     clears the session.
                     """
+                    # Yesterday and tomorrow too: around midnight the board
+                    # lists runs dated by their origin on either side of
+                    # today, and the run's own row is picked per item below
+                    # (issue #2066).
+                    today = now_et().date()
                     stmt = (
                         select(TrainJourney)
                         .where(
                             and_(
                                 TrainJourney.train_id.in_(train_ids),
-                                TrainJourney.journey_date == now_et().date(),
+                                TrainJourney.journey_date >= today - timedelta(days=1),
+                                TrainJourney.journey_date <= today + timedelta(days=1),
                                 TrainJourney.data_source == "NJT",
                             )
                         )
@@ -1914,7 +1923,11 @@ class DepartureService:
                         .order_by(TrainJourney.id)
                     )
                     result = await db.execute(stmt)
-                    journeys_by_id = {j.train_id: j for j in result.scalars().all()}
+                    journeys_by_id: dict[str | None, list[TrainJourney]] = {}
+                    for candidate in result.scalars().all():
+                        journeys_by_id.setdefault(candidate.train_id, []).append(
+                            candidate
+                        )
 
                     count = 0
                     empty_stops_count = 0
@@ -1924,7 +1937,9 @@ class DepartureService:
                         if not train_id:
                             continue
 
-                        journey = journeys_by_id.get(train_id)
+                        journey = njt_row_for_board_item(
+                            journeys_by_id.get(train_id, []), train_data, today
+                        )
                         if not journey:
                             if not is_amtrak_train(train_id):
                                 logger.debug(

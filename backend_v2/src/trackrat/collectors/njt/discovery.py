@@ -14,6 +14,10 @@ from structlog import get_logger
 
 from trackrat.collectors.base import BaseDiscoveryCollector
 from trackrat.collectors.njt.client import NJTransitClient
+from trackrat.collectors.njt.journey import (
+    STALE_PRIOR_RUN_THRESHOLD_SECONDS,
+    njt_run_offset_seconds,
+)
 from trackrat.config.stations import DISCOVERY_STATIONS
 from trackrat.db.engine import get_session
 from trackrat.models.database import DiscoveryRun, JourneyStop, TrainJourney
@@ -491,6 +495,40 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
         result: TrainJourney | None = await session.scalar(stmt)
         return result
 
+    async def _run_journey_date(
+        self, session: AsyncSession, train_id: str, board_departure: datetime
+    ) -> date:
+        """Date a sighting by its run's origin, as schedule generation does.
+
+        A board's SCHED_DEP_DATE is the polled station's, so a run leaving its
+        origin at 23:23 and seen downstream after midnight would be dated the
+        next day, landing on (or creating) the next night's row (issue #2066).
+        Only a sighting within STALE_PRIOR_RUN_THRESHOLD_SECONDS of midnight
+        can belong to a run dated the day before.
+        """
+        sighting_date = board_departure.date()
+        since_midnight = timedelta(
+            hours=board_departure.hour,
+            minutes=board_departure.minute,
+            seconds=board_departure.second,
+        )
+        if since_midnight.total_seconds() > STALE_PRIOR_RUN_THRESHOLD_SECONDS:
+            return sighting_date
+        previous_date = sighting_date - timedelta(days=1)
+        previous_departure = await session.scalar(
+            select(TrainJourney.scheduled_departure).where(
+                TrainJourney.train_id == train_id,
+                TrainJourney.journey_date == previous_date,
+                TrainJourney.data_source == "NJT",
+            )
+        )
+        if (
+            njt_run_offset_seconds(previous_date, previous_departure, board_departure)
+            is not None
+        ):
+            return previous_date
+        return sighting_date
+
     async def process_discovered_trains(
         self,
         session: AsyncSession,
@@ -528,7 +566,9 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                     continue
 
                 scheduled_departure = parse_njt_time(sched_dep_str)
-                journey_date = scheduled_departure.date()
+                journey_date = await self._run_journey_date(
+                    session, train_id, scheduled_departure
+                )
 
                 if not validate_journey_date(journey_date):
                     logger.warning(

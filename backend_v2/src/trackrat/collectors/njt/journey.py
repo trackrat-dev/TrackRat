@@ -4,7 +4,7 @@ Journey collection service for TrackRat V2.
 Collects complete journey details using the getTrainStopList API.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, cast
 
@@ -110,6 +110,52 @@ def is_prior_run_response(
     return (
         stored_departure - api_departure
     ).total_seconds() > STALE_PRIOR_RUN_THRESHOLD_SECONDS
+
+
+def njt_run_offset_seconds(
+    journey_date: date | None,
+    stored_departure: datetime | None,
+    board_departure: datetime,
+) -> float | None:
+    """How far a board sighting is from a row's run, or None if another run's.
+
+    NJT reuses a train number every day, so across midnight a station board
+    can list a run whose row is dated the previous (or next) day: 3888 leaves
+    TR at 23:23 and reaches NY at 01:08, dated by its origin (#1499). A
+    sighting belongs to the row whose own scheduled departure lies within
+    STALE_PRIOR_RUN_THRESHOLD_SECONDS of it, either side, since a row
+    discovered downstream carries a later departure than the origin's. Rows
+    with no scheduled departure fall back to their date (issue #2066).
+    """
+    if stored_departure is None:
+        return 0.0 if journey_date == board_departure.date() else None
+    if stored_departure.tzinfo is None:
+        stored_departure = ET.localize(stored_departure)
+    offset = abs((board_departure - stored_departure).total_seconds())
+    return offset if offset <= STALE_PRIOR_RUN_THRESHOLD_SECONDS else None
+
+
+def njt_row_for_board_item(
+    candidates: list[TrainJourney], board_item: dict[str, Any], today: date
+) -> TrainJourney | None:
+    """The row, among one train number's rows, for the run a board item lists.
+
+    The item's SCHED_DEP_DATE is its departure at the polled station. An item
+    without one can't be placed, so it keeps the old rule: today's row.
+    """
+    sched_dep = board_item.get("SCHED_DEP_DATE")
+    if not sched_dep:
+        return next((j for j in candidates if j.journey_date == today), None)
+    board_departure = parse_njt_time(sched_dep)
+    best: TrainJourney | None = None
+    best_offset = 0.0
+    for candidate in candidates:
+        offset = njt_run_offset_seconds(
+            candidate.journey_date, candidate.scheduled_departure, board_departure
+        )
+        if offset is not None and (best is None or offset < best_offset):
+            best, best_offset = candidate, offset
+    return best
 
 
 # Safety cap on the unobserved-train reconciliation sweep. If a single run would
