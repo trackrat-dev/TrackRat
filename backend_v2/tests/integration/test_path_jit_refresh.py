@@ -90,8 +90,7 @@ async def _discover(
         )
     ).all()
     assert len(journeys) == len(arrivals), (
-        f"expected one journey per sighting, got "
-        f"{[j.train_id for j in journeys]}"
+        f"expected one journey per sighting, got {[j.train_id for j in journeys]}"
     )
     return list(journeys)
 
@@ -214,9 +213,9 @@ class TestPathJitRefreshMatchesCollector:
             f"train ahead {first_at_grove:%H:%M:%S}"
         )
         assert grove.actual_arrival is not None
-        assert abs(_minutes(grove.actual_arrival, second_at_grove)) < 0.01, (
-            "the followed train claimed the train ahead's Grove St arrival"
-        )
+        assert (
+            abs(_minutes(grove.actual_arrival, second_at_grove)) < 0.01
+        ), "the followed train claimed the train ahead's Grove St arrival"
 
     async def test_refresh_without_a_sighting_keeps_the_strikes(
         self, db_session: AsyncSession
