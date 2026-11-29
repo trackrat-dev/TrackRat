@@ -532,6 +532,33 @@ async def get_train_details(
     # source (data still within retention); don't serve it.
     ensure_source_enabled(journey.data_source)
 
+    # An NJT SCHEDULED row keeps its single placeholder stop until
+    # getTrainStopList has data for it, which before the train is live it
+    # usually doesn't (issue #2020) — and since #2011 a prior-run response is
+    # skipped too. GTFS has the full timetable the board already lists. A
+    # cancelled row is kept: GTFS knows nothing of the cancellation.
+    if (
+        not journey.has_complete_journey
+        and not journey.is_cancelled
+        and len(journey.stops) < 2
+    ):
+        gtfs_details = await GTFSService().get_train_details(
+            db,
+            train_id,
+            journey.journey_date or date,
+            data_source=journey.data_source,
+        )
+        if gtfs_details and len(gtfs_details.stops) >= 2:
+            logger.info(
+                "train_details_placeholder_gtfs_fallback",
+                train_id=train_id,
+                data_source=journey.data_source,
+                journey_date=journey.journey_date,
+                db_stops=len(journey.stops),
+                gtfs_stops=len(gtfs_details.stops),
+            )
+            return TrainDetailsResponse(train=gtfs_details)
+
     # Build stop details
     sorted_stops = sorted(journey.stops, key=stop_sequence_sort_key)
     # Terminal stop is exempt from the NJT max() (its DEP_TIME can be a later
