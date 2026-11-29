@@ -313,3 +313,27 @@ async def test_live_line_ignores_out_of_service_headline(db_session):
     board = await _board(db_session, "SH04", "SH15")
 
     assert board == [("H", "19:40", "SCHEDULED"), ("H", "20:10", "SCHEDULED")]
+
+
+@pytest.mark.asyncio
+async def test_completed_trip_does_not_keep_a_line_live(db_session):
+    """The line's last train finishing a minute ago is not live service.
+
+    It keeps the stamp from the cycle that completed it, so without the
+    ``is_completed`` guard the H would count as live and the 19:40 H, not yet
+    started, would survive the bus-replacement alert.
+    """
+    await _seed_bused_h(db_session, _h_alert())
+    finished = _live_journey(
+        "SH-done",
+        "H",
+        [("SH01", _at(18, 50)), ("SH03", _at(18, 56))],
+        NOW - timedelta(minutes=1),
+    )
+    finished.is_completed = True
+    db_session.add(finished)
+    await db_session.commit()
+
+    board = await _board(db_session, "SH04", "SH15")
+
+    assert board == [("H", "20:10", "SCHEDULED")]
