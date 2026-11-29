@@ -385,7 +385,7 @@ The APScheduler runs in-process and handles:
 - **Every 4 min**: MBTA Commuter Rail collection (unified, GTFS-RT)
 - **Every 4 min**: Metra collection (unified, GTFS-RT, requires API token)
 - **Every 3 min**: WMATA/DC Metro collection (REST API, requires API key)
-- **Every 4 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT)
+- **Every 2 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT; 2 min because a delay-only feed drifts a full cycle on a train losing time, #2001)
 - **Every 4 min**: SEPTA Metro collection (unified, route-filtered GTFS-RT, schedule-first)
 - **Every 5 min**: Journey update checks for active trains
 - **Every 15 min**: NJT journey maintenance (silent-cancellation reconcile + old-journey expiry sweeps, re-homed from the dead `JourneyCollector.collect()` pipeline, #1497)

@@ -303,8 +303,10 @@ class SchedulerService:
 
         self.scheduler.add_job(
             self.run_septa_rr_collection,
+            # 2 min, not 4: the feed is delay-only, so a train losing time drifts
+            # from SEPTA by up to a full cycle between collections (issue #2001).
             trigger=IntervalTrigger(
-                minutes=4, start_date=now + timedelta(seconds=240), jitter=30
+                minutes=2, start_date=now + timedelta(seconds=240), jitter=30
             ),
             id="septa_rr_collection",
             name="SEPTA Regional Rail Collection",
@@ -1161,9 +1163,9 @@ class SchedulerService:
             executed = await run_with_freshness_check(
                 db=db,
                 task_name="septa_rr_collection",
-                minimum_interval_seconds=calculate_safe_interval(4),
+                minimum_interval_seconds=calculate_safe_interval(2),
                 task_func=do_septa_rr_collection_work,
-                timeout_seconds=calculate_task_timeout(4),
+                timeout_seconds=calculate_task_timeout(2),
             )
             if not executed:
                 logger.debug("septa_rr_collection_skipped_still_fresh")
