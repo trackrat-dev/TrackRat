@@ -1088,6 +1088,10 @@ class TestSubwayFeedResilience:
         mock_stale_result = MagicMock()
         mock_stale_result.scalars.return_value = [stale_journey]
         mock_session.execute.return_value = mock_stale_result
+        # No recorded live estimate, so expire_unseen_journey expires without
+        # completing (completion-on-expiry is covered against real Postgres in
+        # tests/integration/test_mta_expire_unseen_journey.py).
+        mock_session.scalar = AsyncMock(return_value=None)
 
         result = await collector.collect(mock_session)
 

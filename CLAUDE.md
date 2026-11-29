@@ -436,7 +436,7 @@ bash scripts/create-and-restore-db-then-train-model.sh
 - No real-time API available; times are scheduled only
 
 **Backend Data Collection (SEPTA Regional Rail - Unified GTFS-RT, delay-based):**
-- Single collector runs every 4 minutes over SEPTA's public `septarail-pa-us` GTFS-RT feed (no auth)
+- Single collector runs every 2 minutes over SEPTA's public `septarail-pa-us` GTFS-RT feed (no auth); faster than the other GTFS-RT systems because a delay-only feed drifts a full cycle on a train losing time (#2001)
 - Feed is **delay-based**: each stop_time_update carries a `delay` (seconds) keyed by `stop_sequence`, with no stop_id/absolute times — the collector joins the GTFS static schedule by exact `(trip_id, stop_sequence)` and applies the propagated delay to reconstruct absolute times, then reuses `mta_common` (`collectors/septa_rr/`)
 - Real-time, on-time-first; stable rider-facing train numbers (`trip_short_name`)
 

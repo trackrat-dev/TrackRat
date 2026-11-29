@@ -100,7 +100,7 @@ class TestSchedulerService:
                 ("wmata_collection", IntervalTrigger, {"minutes": 3}),
                 ("bart_collection", IntervalTrigger, {"minutes": 4}),
                 ("mbta_collection", IntervalTrigger, {"minutes": 4}),
-                ("septa_rr_collection", IntervalTrigger, {"minutes": 4}),
+                ("septa_rr_collection", IntervalTrigger, {"minutes": 2}),
                 ("septa_metro_collection", IntervalTrigger, {"minutes": 4}),
                 ("journey_update_check", IntervalTrigger, {"minutes": 5}),
                 ("njt_journey_maintenance", IntervalTrigger, {"minutes": 15}),
@@ -154,7 +154,7 @@ class TestSchedulerService:
 
         # --- 4-minute collector stagger group ---
         # PATH has no start_date offset (fires at T+0)
-        # LIRR, MNR, Subway, MBTA, SEPTA_RR, SEPTA_METRO are staggered from PATH
+        # LIRR, MNR, Subway, MBTA, SEPTA_METRO are staggered from PATH
         four_min_jobs = [
             "path_collection",
             "lirr_collection",
@@ -163,7 +163,6 @@ class TestSchedulerService:
             "metra_collection",
             "bart_collection",
             "mbta_collection",
-            "septa_rr_collection",
             "septa_metro_collection",
         ]
         for job_id in four_min_jobs:
@@ -174,6 +173,14 @@ class TestSchedulerService:
             assert (
                 trigger.jitter == 30
             ), f"{job_id}: expected jitter=30, got {trigger.jitter}"
+
+        # SEPTA RR runs every 2 min: its delay-only feed drifts a full cycle on a
+        # train losing time (issue #2001).
+        septa_rr = jobs["septa_rr_collection"].trigger
+        assert septa_rr.interval == timedelta(
+            minutes=2
+        ), f"septa_rr_collection: expected 2-min interval, got {septa_rr.interval}"
+        assert septa_rr.jitter == 30
 
         # Verify stagger offsets between explicitly staggered collectors.
         # PATH has no explicit start_date (APScheduler auto-assigns), so we

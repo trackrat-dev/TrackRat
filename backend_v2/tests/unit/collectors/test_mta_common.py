@@ -104,6 +104,85 @@ class TestUpdateStopDepartureStatus:
 
         assert stop.has_departed_station is False
 
+    def test_future_live_estimate_beats_passed_schedule(self):
+        """Issue #2001: a late train's live estimate, not its timetable, decides
+        whether a stop is reached. SEPTA 8352 ran ~106 min late; its West
+        Trenton terminal (scheduled 18:54, estimated 20:40) was flagged departed
+        at 18:56 and the journey completed and froze while the train ran on."""
+        now = ET.localize(datetime(2026, 11, 28, 20, 3, 53))
+        passed = JourneyStop(
+            station_code="SEPR90315",  # Noble: estimate 20:03, just passed
+            stop_sequence=18,
+            scheduled_arrival=ET.localize(datetime(2026, 11, 28, 18, 17)),
+            actual_arrival=ET.localize(datetime(2026, 11, 28, 20, 3)),
+            has_departed_station=False,
+        )
+        terminal = JourneyStop(
+            station_code="SEPR90327",  # West Trenton: estimate 20:40
+            stop_sequence=30,
+            scheduled_arrival=ET.localize(datetime(2026, 11, 28, 18, 54)),
+            actual_arrival=ET.localize(datetime(2026, 11, 28, 20, 40)),
+            has_departed_station=False,
+        )
+        journey = TrainJourney(train_id="WTR8352", is_completed=False)
+
+        update_stop_departure_status([passed, terminal], now)
+        check_journey_completed(journey, [passed, terminal])
+
+        print(
+            f"now={now:%H:%M:%S} noble departed={passed.has_departed_station} "
+            f"terminal departed={terminal.has_departed_station} "
+            f"completed={journey.is_completed}"
+        )
+        assert passed.has_departed_station is True
+        assert terminal.has_departed_station is False
+        assert journey.is_completed is False
+
+        # Once the estimate itself has passed, the run completes as before.
+        later = ET.localize(datetime(2026, 11, 28, 20, 41))
+        update_stop_departure_status([passed, terminal], later)
+        check_journey_completed(journey, [passed, terminal])
+        assert terminal.has_departed_station is True
+        assert journey.is_completed is True
+
+    def test_timetable_only_stop_waits_behind_an_unreached_stop(self):
+        """Issue #2001 review: a stop the feed omits (skip-stop / short-turn) is
+        backfilled from static with no live time. It must not read as departed
+        on schedule while an earlier stop's live estimate is still ahead, or a
+        late train whose omitted stop is the terminal still completes early."""
+        now = ET.localize(datetime(2026, 11, 29, 8, 30))
+        last_live = JourneyStop(
+            station_code="S102",  # estimate 08:35, not reached yet
+            stop_sequence=2,
+            scheduled_arrival=ET.localize(datetime(2026, 11, 29, 8, 0)),
+            actual_arrival=ET.localize(datetime(2026, 11, 29, 8, 35)),
+            has_departed_station=False,
+        )
+        omitted_terminal = JourneyStop(
+            station_code="S103",  # timetable only, scheduled 08:10
+            stop_sequence=3,
+            scheduled_arrival=ET.localize(datetime(2026, 11, 29, 8, 10)),
+            has_departed_station=False,
+        )
+        journey = TrainJourney(train_id="LATE", is_completed=False)
+
+        update_stop_departure_status([last_live, omitted_terminal], now)
+        check_journey_completed(journey, [last_live, omitted_terminal])
+        print(
+            f"now={now:%H:%M} terminal departed={omitted_terminal.has_departed_station} "
+            f"completed={journey.is_completed}"
+        )
+        assert omitted_terminal.has_departed_station is False
+        assert journey.is_completed is False
+
+        # Once the train is past the last stop it was seen at, the omitted
+        # terminal's (long-passed) schedule applies again and the run completes.
+        later = ET.localize(datetime(2026, 11, 29, 8, 36))
+        update_stop_departure_status([last_live, omitted_terminal], later)
+        check_journey_completed(journey, [last_live, omitted_terminal])
+        assert omitted_terminal.has_departed_station is True
+        assert journey.is_completed is True
+
     def test_sequential_consistency_fills_earlier_stops(self):
         """Path C: if stop 3 is departed, stops 1 and 2 must be too."""
         now = datetime.now(timezone.utc)

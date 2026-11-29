@@ -18,6 +18,7 @@ from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     origin_actual_departure,
     select_matching_trip,
@@ -198,7 +199,7 @@ class BARTCollector:
             for journey in stale_result.scalars():
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                     logger.info(
                         f"BART journey expired: {journey.train_id} "

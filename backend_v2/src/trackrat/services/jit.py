@@ -408,9 +408,9 @@ class JustInTimeUpdateService:
 
         return journey
 
-    # Data sources with high-frequency background collectors (every 4 min).
+    # Data sources with high-frequency background collectors (every 2-4 min).
     # JIT refresh for these sources creates lock contention with negligible
-    # freshness gain, so we use the collector interval as the staleness baseline.
+    # freshness gain, so the slowest collector interval is the staleness baseline.
     _HIGH_FREQ_COLLECTOR_SOURCES = {
         "PATH",
         "LIRR",
@@ -423,7 +423,7 @@ class JustInTimeUpdateService:
         "SEPTA_RR",
         "SEPTA_METRO",
     }
-    _HIGH_FREQ_STALENESS_SECONDS = 240  # 4 minutes, matches collector interval
+    _HIGH_FREQ_STALENESS_SECONDS = 240  # 4 min; SEPTA RR collects every 2 min
 
     def needs_refresh(self, journey: TrainJourney) -> bool:
         """Determine if a journey needs a data refresh.

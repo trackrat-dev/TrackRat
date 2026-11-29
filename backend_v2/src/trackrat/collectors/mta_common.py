@@ -13,6 +13,8 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from trackrat.models.database import JourneyStop, TrainJourney
@@ -56,6 +58,14 @@ ORIGIN_TRAVEL_BUFFER = timedelta(minutes=10)
 # own origin, while every trip whose origin really was dropped led it by at
 # least 1.5 minutes — a minute of slack sits cleanly between the two.
 NYCT_ORIGIN_LEAD_TOLERANCE = timedelta(minutes=1)
+
+# How far ahead of now a trip's last live estimate may sit, when the feed stops
+# listing it, for the run to count as finished rather than lost. Feeds drop a
+# trip on arrival at its terminal, and SUBWAY expires on the first missed
+# snapshot, so that estimate can be one 4-minute cycle (plus drift) ahead; two
+# cycles covers it. A trip dropped mid-route, or dropped and re-added at its
+# origin (#1982), still has its terminal estimate far ahead and is only expired.
+UNSEEN_COMPLETION_GRACE = timedelta(minutes=10)
 
 
 def infer_missing_origin(
@@ -509,12 +519,32 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
     2. Stop has no actuals but scheduled_arrival + grace period < now -> departed
     3. Sequential consistency: if stop N departed, all stops before N must have too
 
+    A stop whose actual (the collectors' live estimate) is still in the future
+    has not been reached, however late it runs against the timetable, so path 2
+    never overrides it. Otherwise a late train's terminal reads as departed at
+    its *scheduled* time and ``check_journey_completed`` freezes the journey
+    while the train is still running (issue #2001). For the same reason path 2
+    stops at the first stop whose live estimate is still ahead: the train
+    cannot have passed a stop beyond one it has not reached, so a timetable-only
+    stop after it (a skip-stop or short-turn stop backfilled from static) waits
+    for the train too.
+
     Args:
         stops: Journey stops sorted by stop_sequence (or creation order).
         now: Current time (timezone-aware, Eastern).
     """
     now_et_normalized = normalize_to_et(now)
     max_departed_sequence = 0
+    first_unreached_sequence = min(
+        (
+            stop.stop_sequence
+            for stop in stops
+            if stop.stop_sequence is not None
+            and (live := stop.actual_departure or stop.actual_arrival) is not None
+            and normalize_to_et(live) > now_et_normalized
+        ),
+        default=None,
+    )
 
     for stop in stops:
         # Path A: actual times available and in the past
@@ -529,10 +559,19 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
                     max_departed_sequence = max(
                         max_departed_sequence, stop.stop_sequence
                     )
-                continue
+            continue
 
         # Path B: no actual times, but scheduled time + grace period has passed
-        if not stop.has_departed_station and stop.scheduled_arrival:
+        # (only for stops before any the train has not reached yet)
+        before_unreached = first_unreached_sequence is None or (
+            stop.stop_sequence is not None
+            and stop.stop_sequence < first_unreached_sequence
+        )
+        if (
+            not stop.has_departed_station
+            and stop.scheduled_arrival
+            and before_unreached
+        ):
             grace_period = timedelta(minutes=2)
             scheduled_et = normalize_to_et(stop.scheduled_arrival)
             if scheduled_et + grace_period < now_et_normalized:
@@ -654,3 +693,48 @@ def check_journey_completed(journey: TrainJourney, stops: list[JourneyStop]) -> 
                 "actual_arrival": str(journey.actual_arrival),
             },
         )
+
+
+async def expire_unseen_journey(
+    session: AsyncSession, journey: TrainJourney, now: datetime
+) -> bool:
+    """Expire a journey the feed no longer lists, completing it if the run finished.
+
+    ``check_journey_completed`` only sees trips still in the feed, so a train that
+    drops out before its last live estimate passes would otherwise never complete
+    — and the Live Activity end push keys on ``is_completed``, not ``is_expired``.
+    The run counts as finished when its latest live estimate (the latest stop
+    actual) is no more than ``UNSEEN_COMPLETION_GRACE`` ahead of ``now``. The row
+    is still expired either way, so departure boards and congestion, which skip
+    expired rows, are unchanged.
+
+    Returns True when the journey was completed.
+    """
+    journey.is_expired = True
+    last_live = await session.scalar(
+        select(
+            func.max(
+                func.coalesce(JourneyStop.actual_departure, JourneyStop.actual_arrival)
+            )
+        ).where(
+            JourneyStop.journey_id == journey.id,
+            JourneyStop.journey_date == journey.journey_date,
+        )
+    )
+    if (
+        last_live is None
+        or normalize_to_et(last_live) > normalize_to_et(now) + UNSEEN_COMPLETION_GRACE
+    ):
+        return False
+
+    journey.is_completed = True
+    journey.actual_arrival = last_live
+    logger.info(
+        "mta_journey_completed_on_expiry",
+        extra={
+            "train_id": journey.train_id,
+            "data_source": journey.data_source,
+            "actual_arrival": str(last_live),
+        },
+    )
+    return True
