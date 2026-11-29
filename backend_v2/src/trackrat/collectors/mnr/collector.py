@@ -19,6 +19,7 @@ from trackrat.collectors.mta_common import (
     ORIGIN_TRAVEL_BUFFER,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     infer_direction_from_terminals,
     infer_missing_origin,
@@ -213,7 +214,7 @@ class MNRCollector:
             for journey in stale_result.scalars():
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                     logger.info(
                         f"MNR journey expired: {journey.train_id} "

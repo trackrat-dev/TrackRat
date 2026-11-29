@@ -25,6 +25,7 @@ from trackrat.collectors.mta_common import (
     ORIGIN_TRAVEL_BUFFER,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     infer_subway_origin,
     nyct_trip_begins_at_first_stop,
@@ -259,13 +260,13 @@ class SubwayCollector:
                     collection_start - journey.last_updated_at.astimezone(ET)
                     < _REPLACEMENT_WINDOW
                 ):
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                 else:
                     # Old journeys: use standard 3-strike rule
                     journey.api_error_count = (journey.api_error_count or 0) + 1
                     if journey.api_error_count >= 3:
-                        journey.is_expired = True
+                        await expire_unseen_journey(session, journey, collection_start)
                         stats["expired"] += 1
 
             await session.commit()
