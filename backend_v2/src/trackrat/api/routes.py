@@ -352,6 +352,17 @@ async def _calculate_route_stats_sql(
     if line_codes:
         line_filter = "AND tj.line_code = ANY(:line_codes)"
 
+    # journey_stops is RANGE-partitioned by journey_date (issue #1343). Every
+    # reference below repeats the journey window so Postgres prunes to the
+    # partitions it covers; without it each one reads the station's stops
+    # across all retained history (issue #1993). Exact, not an approximation:
+    # journey_stops.journey_date is denormalized from train_journeys.
+    def stop_window(alias: str) -> str:
+        return (
+            f"AND {alias}.journey_date >= :start_date"
+            f" AND {alias}.journey_date <= :end_date"
+        )
+
     # Build the route_journeys CTE SQL (reused by stats and track queries).
     # Require an origin stop within the time window plus either a downstream
     # destination stop (the normal case) or a cancelled journey whose stop
@@ -368,12 +379,16 @@ async def _calculate_route_stats_sql(
           AND EXISTS (
               SELECT 1 FROM journey_stops fs
               WHERE fs.journey_id = tj.id
+                AND fs.journey_date = tj.journey_date
+                {stop_window("fs")}
                 AND fs.station_code = ANY(:from_codes)
                 {origin_time_filter}
                 AND (
                     EXISTS (
                         SELECT 1 FROM journey_stops ts
                         WHERE ts.journey_id = tj.id
+                          AND ts.journey_date = tj.journey_date
+                          {stop_window("ts")}
                           AND ts.station_code = ANY(:to_codes)
                           AND ts.stop_sequence > fs.stop_sequence
                     )
@@ -400,6 +415,7 @@ async def _calculate_route_stats_sql(
             INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
             INNER JOIN train_journeys tj ON tj.id = rj.journey_id
             WHERE js.station_code = ANY(:to_codes)
+              {stop_window("js")}
               AND js.actual_arrival IS NOT NULL
               AND js.scheduled_arrival IS NOT NULL
               -- Exclude scheduled_fallback arrivals — they always show 0 delay
@@ -417,6 +433,7 @@ async def _calculate_route_stats_sql(
             FROM journey_stops js
             INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
             WHERE js.station_code = ANY(:from_codes)
+              {stop_window("js")}
               AND js.actual_departure IS NOT NULL
               AND js.scheduled_departure IS NOT NULL
             ORDER BY js.journey_id, js.stop_sequence ASC
@@ -484,6 +501,7 @@ async def _calculate_route_stats_sql(
             FROM journey_stops js
             INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
             WHERE js.station_code = ANY(:from_codes)
+              {stop_window("js")}
               AND js.track IS NOT NULL
             GROUP BY js.track
         )

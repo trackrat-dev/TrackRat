@@ -1929,3 +1929,89 @@ class TestCheckResourceUsage:
             assert call_kwargs.args[1] == {
                 "table_names": list(SchedulerService.VACUUM_MONITORED_TABLES)
             }
+
+
+class TestRouteHistoryPrecomputeTaskTimeout:
+    """The route-history precompute run is capped as a whole (issue #1993).
+
+    #2031 capped each compute_route_history call at 45s, but a run iterates up
+    to 50 param sets, so a run could last ~37 min while holding its
+    scheduler_task_runs row lock. The run must be bounded by the same 2x-interval
+    task timeout the collectors use.
+    """
+
+    @pytest.mark.asyncio
+    async def test_hung_run_is_cancelled_at_task_timeout(
+        self, test_settings, db_session
+    ):
+        from contextlib import asynccontextmanager
+
+        from sqlalchemy import select
+        from structlog.testing import capture_logs
+
+        from trackrat.models.database import SchedulerTaskRun
+        from trackrat.utils.scheduler_utils import calculate_task_timeout
+
+        with patch("trackrat.services.scheduler.NJTransitClient"):
+            scheduler_service = SchedulerService(
+                settings=test_settings, apns_service=AsyncMock()
+            )
+
+        @asynccontextmanager
+        async def _real_session():
+            yield db_session
+
+        precompute_cancelled = asyncio.Event()
+
+        async def _hang(self, db):
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                precompute_cancelled.set()
+                raise
+
+        requested_intervals: list[int] = []
+
+        def _short_timeout(scheduled_minutes: int) -> float:
+            requested_intervals.append(scheduled_minutes)
+            return 0.2
+
+        with (
+            patch("trackrat.services.scheduler.get_session", _real_session),
+            patch(
+                "trackrat.services.api_cache.ApiCacheService"
+                ".precompute_route_history_responses",
+                _hang,
+            ),
+            patch(
+                "trackrat.services.scheduler.calculate_task_timeout",
+                side_effect=_short_timeout,
+            ),
+            capture_logs() as logs,
+        ):
+            await asyncio.wait_for(
+                scheduler_service.precompute_route_history_cache(), timeout=10
+            )
+
+        timed_out = [e for e in logs if e["event"] == "task_execution_timed_out"]
+        task_run = (
+            await db_session.execute(
+                select(SchedulerTaskRun).where(
+                    SchedulerTaskRun.task_name == "route_history_cache_precompute"
+                )
+            )
+        ).scalar_one_or_none()
+        print(f"requested task-timeout intervals: {requested_intervals}")
+        print(f"timeout logs: {timed_out}")
+        print(f"precompute cancelled: {precompute_cancelled.is_set()}")
+        print(f"task run after timeout: run_count={task_run and task_run.run_count}")
+
+        # The run uses the 5-minute schedule's task timeout (600s in prod).
+        assert requested_intervals == [5]
+        assert calculate_task_timeout(5) == 600
+        assert precompute_cancelled.is_set(), "hung precompute was not cancelled"
+        assert len(timed_out) == 1
+        assert timed_out[0]["task"] == "route_history_cache_precompute"
+        assert timed_out[0]["timeout_seconds"] == 0.2
+        # A timed-out run is not recorded as a success.
+        assert task_run is None or not task_run.run_count

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
@@ -259,28 +259,26 @@ class SummaryService:
             )
         )
 
-        # Subquery: last stop per journey (highest stop_sequence). The join to
-        # TrainJourney and the cutoff/data_source filter must live INSIDE this
-        # subquery so DISTINCT ON only has to sort the recent journeys' stops,
-        # not every journey_stops row ever written — Postgres can't push a join
-        # predicate through a DISTINCT ON. This lets it use
-        # idx_journey_stops_sequence_lookup (journey_id, stop_sequence, ...)
-        # instead of sorting the entire journey_stops history (issues #1365, #1366).
+        # Last stop per journey (highest stop_sequence), as a LATERAL top-1
+        # probe per recent journey. A DISTINCT ON subquery (issues #1365,
+        # #1366) let Postgres satisfy its journey_id ordering by walking all of
+        # train_journeys in primary-key order and probing every journey_stops
+        # partition per row, routinely taking 40-55s (issue #1993). Matching
+        # journey_date — the partition key, denormalized from train_journeys —
+        # prunes each probe to the one partition holding the journey's stops.
         last_stops = (
             select(
-                JourneyStop.journey_id,
                 JourneyStop.actual_arrival,
                 JourneyStop.scheduled_arrival,
                 JourneyStop.arrival_source,
             )
-            .join(TrainJourney, TrainJourney.id == JourneyStop.journey_id)
-            .where(and_(*conditions))
-            .distinct(JourneyStop.journey_id)
-            .order_by(
-                JourneyStop.journey_id,
-                JourneyStop.stop_sequence.desc().nulls_last(),
+            .where(
+                JourneyStop.journey_id == TrainJourney.id,
+                JourneyStop.journey_date == TrainJourney.journey_date,
             )
-            .subquery("last_stops")
+            .order_by(JourneyStop.stop_sequence.desc().nulls_last())
+            .limit(1)
+            .lateral("last_stops")
         )
 
         line_key_expr = func.coalesce(
@@ -324,7 +322,7 @@ class SummaryService:
                     0.0,
                 ).label("total_delay_minutes"),
             )
-            .outerjoin(last_stops, last_stops.c.journey_id == TrainJourney.id)
+            .outerjoin(last_stops, true())
             .where(and_(*conditions))
             .group_by(
                 line_key_expr,
