@@ -3,7 +3,7 @@
 Covers issue #1050: when train_ids collide across transit systems, the Live
 Activity must carry data_source so backend push updates target the right
 journey. Also issue #1928: GTFS-scheduled subway train ids exceed 30 chars,
-and issue #1979: trips the push job can't serve are refused.
+and issue #1979: trips arriving after the registration expires are refused.
 """
 
 from datetime import datetime, timedelta
@@ -14,7 +14,16 @@ from sqlalchemy.orm import sessionmaker
 from starlette.testclient import TestClient
 
 from trackrat.api.live_activities import LIVE_ACTIVITY_TTL
-from trackrat.models.database import JourneyStop, LiveActivityToken, TrainJourney
+from trackrat.models.database import (
+    GTFSCalendar,
+    GTFSRoute,
+    GTFSStopTime,
+    GTFSTrip,
+    JourneyStop,
+    LiveActivityToken,
+    TrainJourney,
+)
+from trackrat.services.gtfs import GTFSService
 from trackrat.utils.time import now_et
 
 
@@ -247,33 +256,119 @@ def test_register_accepts_trip_arriving_inside_ttl(e2e_client: TestClient, sync_
     assert _stored_token(sync_engine, "tok-1979-ok") is not None
 
 
-@pytest.mark.parametrize(
-    ("arrival_offset", "flags", "expected_reason"),
-    [
-        (LIVE_ACTIVITY_TTL + timedelta(minutes=10), {}, "arrives_after_expiry"),
-        (timedelta(hours=1), {"is_cancelled": True}, "cancelled"),
-        (timedelta(hours=-1), {"is_completed": True}, "completed"),
-    ],
-)
-def test_register_refuses_untrackable_journey(
-    e2e_client: TestClient,
-    sync_engine,
-    arrival_offset: timedelta,
-    flags: dict[str, bool],
-    expected_reason: str,
-):
+def test_register_refuses_trip_arriving_after_ttl(e2e_client: TestClient, sync_engine):
     """Issue #1979: the WS -> NY A106 feedback case. Pushes for a trip arriving
-    after the registration expires stop mid-ride, and a cancelled or completed
-    run has nothing to push, so all three are a 422 with nothing stored."""
-    _add_journey(sync_engine, now_et() + arrival_offset, **flags)
-    push_token = f"tok-1979-{expected_reason}"
+    after the registration expires stop mid-ride, so it is a 422 with nothing
+    stored."""
+    _add_journey(sync_engine, now_et() + LIVE_ACTIVITY_TTL + timedelta(minutes=10))
+    resp = e2e_client.post(
+        "/api/v2/live-activities/register", json=_register_payload("tok-1979-late")
+    )
+    print(f"status={resp.status_code} body={resp.text}")
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"] == "arrives_after_expiry"
+    assert _stored_token(sync_engine, "tok-1979-late") is None
+
+
+@pytest.mark.parametrize("flag", ["is_cancelled", "is_completed"])
+def test_register_accepts_cancelled_or_completed_journey(
+    e2e_client: TestClient, sync_engine, flag: str
+):
+    """A start from stale cached data can register after the backend already
+    knows the run is over. The token must be stored so the push job sends the
+    end push with its reason instead of leaving the activity stale."""
+    _add_journey(sync_engine, now_et() + timedelta(hours=1), **{flag: True})
+    push_token = f"tok-1979-{flag}"
     resp = e2e_client.post(
         "/api/v2/live-activities/register", json=_register_payload(push_token)
     )
-    print(f"flags={flags} status={resp.status_code} body={resp.text}")
+    print(f"{flag} status={resp.status_code} body={resp.text}")
+    assert resp.status_code == 200, resp.text
+    token = _stored_token(sync_engine, push_token)
+    assert token is not None and token.is_active
+
+
+def test_register_refuses_gtfs_only_trip_arriving_after_ttl(
+    e2e_client: TestClient, sync_engine
+):
+    """A GTFS-only NJT train has no journey row until registration materializes
+    one, so the arrival check must run on the materialized row. GTFS clock times
+    are offsets from the service day's midnight and may pass 24:00, which keeps
+    the trip 7h-8h out whatever hour the test runs."""
+    GTFSService._service_id_cache.clear()
+    now = now_et()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def gtfs_clock(at: datetime) -> str:
+        seconds = int((at - midnight).total_seconds())
+        return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:00"
+
+    with sessionmaker(bind=sync_engine)() as session:
+        route = GTFSRoute(data_source="NJT", route_id="NEC", route_short_name="NEC")
+        session.add(route)
+        session.flush()
+        session.add(
+            GTFSCalendar(
+                data_source="NJT",
+                service_id="DAILY",
+                monday=True,
+                tuesday=True,
+                wednesday=True,
+                thursday=True,
+                friday=True,
+                saturday=True,
+                sunday=True,
+                start_date=now.date() - timedelta(days=1),
+                end_date=now.date() + timedelta(days=1),
+            )
+        )
+        trip = GTFSTrip(
+            data_source="NJT",
+            trip_id="trip-3096",
+            route_id=route.id,
+            service_id="DAILY",
+            trip_headsign="Trenton",
+            train_id="3096",
+            direction_id=0,
+        )
+        session.add(trip)
+        session.flush()
+        for code, seq, at in [
+            ("NY", 1, now + timedelta(hours=7)),
+            ("TR", 2, now + timedelta(hours=8)),
+        ]:
+            session.add(
+                GTFSStopTime(
+                    trip_id=trip.id,
+                    stop_sequence=seq,
+                    gtfs_stop_id=code,
+                    station_code=code,
+                    arrival_time=gtfs_clock(at),
+                    departure_time=gtfs_clock(at),
+                )
+            )
+        session.commit()
+
+    resp = e2e_client.post(
+        "/api/v2/live-activities/register",
+        json={
+            "push_token": "tok-1979-gtfs-only",
+            "activity_id": "act-1979-gtfs-only",
+            "train_number": "3096",
+            "origin_code": "NY",
+            "destination_code": "TR",
+            "data_source": "NJT",
+        },
+    )
+    print(f"status={resp.status_code} body={resp.text}")
     assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"] == expected_reason
-    assert _stored_token(sync_engine, push_token) is None
+    assert resp.json()["detail"] == "arrives_after_expiry"
+    assert _stored_token(sync_engine, "tok-1979-gtfs-only") is None
+    with sessionmaker(bind=sync_engine)() as session:
+        materialized = session.scalar(
+            select(TrainJourney).where(TrainJourney.train_id == "3096")
+        )
+        assert materialized is not None, "check must have run on a materialized row"
 
 
 def test_register_allows_destination_missing_from_journey(

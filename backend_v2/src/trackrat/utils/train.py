@@ -655,21 +655,17 @@ def live_activity_journey_query(
     )
 
 
-def live_activity_rejection_reason(
-    journey: "TrainJourney", destination_code: str, expires_at: datetime
-) -> str | None:
-    """Why a Live Activity can't follow ``journey``, or None when it can.
+def journey_arrives_after(
+    journey: "TrainJourney", destination_code: str, deadline: datetime
+) -> bool:
+    """True when ``journey`` is scheduled to reach ``destination_code`` after ``deadline``.
 
-    Backstop for the iOS gate (issue #1979), which also covers clients that
-    predate it: a cancelled or completed run gets no useful pushes, and a trip
-    arriving after the registration expires loses its pushes mid-ride. Uses the
-    scheduled arrival, so it never refuses a trip the delay-aware iOS gate
-    allowed. ``journey.stops`` must be loaded; an unknown arrival is allowed.
+    Backstop for the iOS Live Activity gate (issue #1979), which also covers
+    clients that predate it: a trip arriving after its registration expires
+    loses its pushes mid-ride. Uses the scheduled arrival, so it never refuses
+    a trip the delay-aware iOS gate allowed. ``journey.stops`` must be loaded;
+    a destination missing from the journey is not judged (False).
     """
-    if journey.is_cancelled:
-        return "cancelled"
-    if journey.is_completed:
-        return "completed"
     arrival = next(
         (
             stop.scheduled_arrival
@@ -678,6 +674,4 @@ def live_activity_rejection_reason(
         ),
         None,
     )
-    if arrival is not None and normalize_to_et(arrival) > expires_at:
-        return "arrives_after_expiry"
-    return None
+    return arrival is not None and normalize_to_et(arrival) > deadline

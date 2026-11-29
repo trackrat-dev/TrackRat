@@ -23,10 +23,7 @@ from trackrat.models.database import (
 )
 from trackrat.services.gtfs import GTFSService
 from trackrat.utils.time import now_et
-from trackrat.utils.train import (
-    live_activity_journey_query,
-    live_activity_rejection_reason,
-)
+from trackrat.utils.train import journey_arrives_after, live_activity_journey_query
 
 logger = get_logger(__name__)
 
@@ -65,29 +62,53 @@ async def register_live_activity(
     """Register or update an iOS Live Activity for push notifications.
 
     If a token already exists, updates the associated train and stations.
-    Registrations expire after LIVE_ACTIVITY_TTL. A journey that is cancelled,
-    completed, or arrives after expiry is refused with 422.
+    Registrations expire after LIVE_ACTIVITY_TTL; a trip arriving after that is
+    refused with 422 (issue #1979). Cancelled and completed trips are accepted
+    so the push job ends their activity with the reason.
     """
     expires_at = now_et() + LIVE_ACTIVITY_TTL
+
+    # Ensure the push job has a train_journeys row to update. SCHEDULED trains
+    # that exist only in GTFS static data (not yet discovered) have no row, so
+    # the push job would log journey_not_found_for_live_activity every cycle and
+    # never push — the on-device countdown goes static (issue #1298). Materialize
+    # a SCHEDULED row from GTFS so updates flow until discovery upgrades it to
+    # OBSERVED in place. Done before the arrival check below so GTFS-only trips
+    # are judged too. Best-effort: never fail registration on error.
+    try:
+        materialized = await GTFSService().materialize_scheduled_journey(
+            db,
+            request.train_number,
+            now_et().date(),
+            data_source=request.data_source,
+        )
+        if materialized is not None:
+            await db.commit()
+    except Exception as e:
+        await db.rollback()
+        logger.warning(
+            "live_activity_journey_materialize_failed",
+            train_number=request.train_number,
+            data_source=request.data_source,
+            error=str(e),
+            error_type=type(e).__name__,
+        )
 
     journey = await db.scalar(
         live_activity_journey_query(request.train_number, request.data_source).options(
             selectinload(TrainJourney.stops)
         )
     )
-    if journey is not None:
-        reason = live_activity_rejection_reason(
-            journey, request.destination_code, expires_at
+    if journey is not None and journey_arrives_after(
+        journey, request.destination_code, expires_at
+    ):
+        logger.info(
+            "live_activity_registration_refused",
+            train_number=request.train_number,
+            destination=request.destination_code,
+            data_source=request.data_source,
         )
-        if reason is not None:
-            logger.info(
-                "live_activity_registration_refused",
-                train_number=request.train_number,
-                destination=request.destination_code,
-                data_source=request.data_source,
-                reason=reason,
-            )
-            raise HTTPException(status_code=422, detail=reason)
+        raise HTTPException(status_code=422, detail="arrives_after_expiry")
 
     # Check if token already exists
     existing = await db.execute(
@@ -128,31 +149,6 @@ async def register_live_activity(
         destination=request.destination_code,
         data_source=request.data_source,
     )
-
-    # Ensure the push job has a train_journeys row to update. SCHEDULED trains
-    # that exist only in GTFS static data (not yet discovered) have no row, so
-    # the push job would log journey_not_found_for_live_activity every cycle and
-    # never push — the on-device countdown goes static (issue #1298). Materialize
-    # a SCHEDULED row from GTFS so updates flow until discovery upgrades it to
-    # OBSERVED in place. Best-effort: never fail registration on error.
-    try:
-        materialized = await GTFSService().materialize_scheduled_journey(
-            db,
-            request.train_number,
-            now_et().date(),
-            data_source=request.data_source,
-        )
-        if materialized is not None:
-            await db.commit()
-    except Exception as e:
-        await db.rollback()
-        logger.warning(
-            "live_activity_journey_materialize_failed",
-            train_number=request.train_number,
-            data_source=request.data_source,
-            error=str(e),
-            error_type=type(e).__name__,
-        )
 
     return RegisterResponse(expires_at=expires_at)
 
