@@ -3722,12 +3722,20 @@ class SchedulerService:
                     # whichever journey the unfiltered query happens to return.
                     # data_source is None for tokens registered by older iOS
                     # clients that never sent it; those keep the legacy
-                    # unfiltered behavior.
-                    trains_to_update: dict[tuple[str, str | None], list[Any]] = {}
+                    # unfiltered behavior. journey_date splits same-numbered
+                    # runs (this morning's and tonight's overnight run, issue
+                    # #2046); None for older clients, which keep the window.
+                    trains_to_update: dict[
+                        tuple[str, str | None, date | None], list[Any]
+                    ] = {}
                     for token in active_tokens:
                         if not token.train_number:
                             continue
-                        key = (token.train_number, token.data_source)
+                        key = (
+                            token.train_number,
+                            token.data_source,
+                            token.journey_date,
+                        )
                         trains_to_update.setdefault(key, []).append(token)
 
                     logger.info(
@@ -3745,9 +3753,13 @@ class SchedulerService:
                         return
 
                     # Update each train's Live Activities
-                    for (train_number, data_source), tokens in trains_to_update.items():
+                    for (
+                        train_number,
+                        data_source,
+                        journey_date,
+                    ), tokens in trains_to_update.items():
                         journey_stmt = live_activity_journey_query(
-                            train_number, data_source
+                            train_number, data_source, journey_date
                         ).options(
                             selectinload(TrainJourney.stops),
                             selectinload(TrainJourney.segment_times),
@@ -3763,6 +3775,9 @@ class SchedulerService:
                                 "journey_not_found_for_live_activity",
                                 train_number=train_number,
                                 data_source=data_source,
+                                journey_date=(
+                                    str(journey_date) if journey_date else None
+                                ),
                             )
                             continue
 

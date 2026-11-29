@@ -485,12 +485,13 @@ class LiveActivityService: ObservableObject {
                 print("📤 Making HTTP request to register Live Activity token...")
                 do {
                     try await APIService.shared.registerLiveActivityToken(
-                        pushToken: tokenString,
-                        activityId: activity.id,
-                        trainNumber: train.trainId,
-                        originCode: originCode,
-                        destinationCode: destinationCode,
-                        dataSource: train.dataSource
+                        APIService.LiveActivityRegisterRequest(
+                            pushToken: tokenString,
+                            activityId: activity.id,
+                            train: train,
+                            originCode: originCode,
+                            destinationCode: destinationCode
+                        )
                     )
                     print("✅ Live Activity token registration successful")
                 } catch {

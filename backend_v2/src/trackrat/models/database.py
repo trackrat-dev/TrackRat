@@ -396,6 +396,11 @@ class LiveActivityToken(Base):
     # Nullable so older clients that never sent it still receive updates
     # (with the legacy "first-match wins" behavior).
     data_source = Column(String(20), nullable=True)
+    # The run being followed (``train_journeys.journey_date``). Overnight runs
+    # are dated by their own departure, so one train number can have a
+    # completed run today and tonight's run tomorrow (issue #2046). Nullable:
+    # older clients don't send it and keep the 2-day window lookup.
+    journey_date = Column(Date, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     expires_at = Column(DateTime(timezone=True))  # Auto-expire after journey
     is_active = Column(Boolean, default=True, nullable=False)

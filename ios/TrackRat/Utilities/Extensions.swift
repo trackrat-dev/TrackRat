@@ -135,6 +135,16 @@ extension DateFormatter {
         return formatter
     }()
 
+    /// Cached "yyyy-MM-dd" formatter for an Eastern Time service day, the format
+    /// the backend expects for `journey_date`.
+    static let easternDay: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "America/New_York")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
     static func easternTime(date dateStyle: DateFormatter.Style? = nil, time timeStyle: DateFormatter.Style? = nil) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.timeZone = TimeZone(identifier: "America/New_York")

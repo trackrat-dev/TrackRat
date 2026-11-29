@@ -661,6 +661,9 @@ class TestSchedulerService:
                     origin_code="PNK",
                     destination_code="PWC",
                     data_source="PATH",
+                    # Registered without a run date (pre-#2046 client), so the
+                    # lookup uses the 2-day window this test pins.
+                    journey_date=None,
                     expires_at=datetime.now(UTC) + timedelta(hours=4),
                     is_active=True,
                     track_notified_at=None,
