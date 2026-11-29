@@ -9,7 +9,7 @@ updates:
       # SQLAlchemy 2.1 removed sqlalchemy.ext.mypy.plugin; without it mypy reports
       # ~725 errors on the legacy Column() models. Unblock after the Mapped[] migration.
       - dependency-name: "sqlalchemy"
-        versions: ["2.1.x"]
+        versions: [">=2.1.0, <2.2.0"]
 
   - package-ecosystem: "npm"
     directory: "/webpage_v2"
