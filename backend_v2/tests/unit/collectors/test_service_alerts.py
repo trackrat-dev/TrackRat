@@ -497,6 +497,7 @@ class TestUpsertServiceAlerts:
         alert_type: str = "planned_work",
         route_ids: list[str] | None = None,
         header: str = "G train: Service change",
+        stop_ids: list[str] | None = None,
     ) -> ParsedAlert:
         return ParsedAlert(
             alert_id=alert_id,
@@ -505,6 +506,7 @@ class TestUpsertServiceAlerts:
             header_text=header,
             description_text="Details here",
             active_periods=[{"start": 1710100000, "end": 1710200000}],
+            affected_stop_ids=stop_ids or [],
         )
 
     async def test_inserts_new_alerts(self, db_session: AsyncSession):
@@ -552,6 +554,40 @@ class TestUpsertServiceAlerts:
         )
         row = result.scalar_one()
         assert row.header_text == "UPDATED: G train service change"
+
+    async def test_persists_and_updates_affected_stop_ids(
+        self, db_session: AsyncSession
+    ):
+        """Stop ids are stored on insert and rewritten when the feed changes them.
+
+        The E2E suite reads them back through /alerts/service to tell a closure
+        of a trip pair's own endpoint from one elsewhere (issue #2008).
+        """
+        alert_id = "lmm:planned_work:36507"
+        first = self._make_parsed_alert(
+            alert_id=alert_id,
+            route_ids=["7"],
+            header="In Queens, no [7] at Flushing-Main St",
+            stop_ids=["701"],
+        )
+        await upsert_service_alerts(db_session, [first], "SUBWAY")
+        await db_session.flush()
+
+        query = select(ServiceAlert.affected_stop_ids).where(
+            ServiceAlert.alert_id == alert_id
+        )
+        stored = (await db_session.execute(query)).scalar_one()
+        print(f"  stored after insert: {stored}")
+        assert stored == ["701"]
+
+        moved = first.model_copy(update={"affected_stop_ids": ["701", "702"]})
+        stats = await upsert_service_alerts(db_session, [moved], "SUBWAY")
+        await db_session.flush()
+
+        stored = (await db_session.execute(query)).scalar_one()
+        print(f"  stored after update: {stored}, stats: {stats}")
+        assert stats["updated"] == 1
+        assert stored == ["701", "702"]
 
     async def test_deactivates_missing_alerts(self, db_session: AsyncSession):
         """Alerts no longer in the feed are deactivated."""

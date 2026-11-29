@@ -32,6 +32,7 @@ from trackrat.config.route_topology import (
 from trackrat.config.stations import STATION_NAMES
 from trackrat.config.stations.lirr import LIRR_ROUTES
 from trackrat.config.stations.mnr import MNR_ROUTES
+from trackrat.config.stations.subway import SUBWAY_GTFS_STOP_TO_INTERNAL_MAP
 
 E2E_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "e2e-api-test.sh"
 
@@ -339,8 +340,8 @@ def _shell_function(name: str) -> str:
     return match.group(0)
 
 
-def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], str]:
-    """Run the indexer on `alerts`; return {(route_id, headline): suspended}."""
+def _index_rows(tmp_path: Path, alerts: list[dict]) -> list[list[str]]:
+    """Run the indexer on `alerts`; return its TSV rows, split into columns."""
     alerts_file, tsv = tmp_path / "alerts.json", tmp_path / "planned_work.tsv"
     alerts_file.write_text(json.dumps({"alerts": alerts}))
     script = tmp_path / "indexer.py"
@@ -350,18 +351,31 @@ def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], st
     )
     rows = [line.split("\t") for line in tsv.read_text().splitlines()]
     print("indexed rows:", *rows, sep="\n  ")
-    assert all(len(r) == 4 for r in rows), f"expected 4 TSV columns: {rows}"
-    return {(route, headline): suspended for _, route, headline, suspended in rows}
+    assert all(len(r) == 5 for r in rows), f"expected 5 TSV columns: {rows}"
+    return rows
 
 
-def _subway_alert(header_text: str, *routes: str) -> dict:
-    # No active_periods: the indexer treats the alert as in force now.
+def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], str]:
+    """Run the indexer on `alerts`; return {(route_id, headline): suspended}."""
     return {
+        (route, headline): suspended
+        for _, route, headline, suspended, _ in _index_rows(tmp_path, alerts)
+    }
+
+
+def _subway_alert(
+    header_text: str, *routes: str, stop_ids: list[str] | None = None
+) -> dict:
+    # No active_periods: the indexer treats the alert as in force now.
+    alert = {
         "alert_type": "planned_work",
         "data_source": "SUBWAY",
         "header_text": header_text,
         "affected_route_ids": list(routes),
     }
+    if stop_ids is not None:
+        alert["affected_stop_ids"] = stop_ids
+    return alert
 
 
 # Two clauses, each suspending a different line; the [6] one starts past the
@@ -426,7 +440,81 @@ def test_indexer_classifies_each_line_of_a_multi_clause_alert(tmp_path: Path) ->
     )
 
 
-def _legs_note(tmp_path: Path, rows: list[tuple[str, str, str, str]], *args: str):
+@pytest.mark.parametrize(
+    "alert,expected",
+    [
+        # The #1978 alert, as MTA publishes it: the stop entity is the parent id.
+        (
+            _subway_alert(
+                "In Queens, no [7] at Flushing-Main St", "7", stop_ids=["701"]
+            ),
+            {"7": "S701"},
+        ),
+        # Only the row whose own line is closed at the stop gets the stops.
+        (
+            _subway_alert(
+                "In Manhattan, no [4] at 86 St. [5] runs local",
+                "4",
+                "5",
+                stop_ids=["626"],
+            ),
+            {"4": "S626", "5": ""},
+        ),
+        # Two lines closed at different stations in one alert: the stop list
+        # does not say whose stop is whose, so neither row claims one.
+        (
+            _subway_alert(
+                "In Manhattan, no [4] at 86 St and no [6] at 125 St",
+                "4",
+                "6",
+                stop_ids=["626", "621"],
+            ),
+            {"4": "", "6": ""},
+        ),
+        # A segment suspension lists every stop it covers; those are not
+        # station closures, and suspension is already marked in its own column.
+        (
+            _subway_alert(
+                "No [L] between Lorimer St and 8 Av", "L", stop_ids=["L10", "L01"]
+            ),
+            {"L": ""},
+        ),
+        # An API that predates affected_stop_ids leaves the column empty.
+        (_subway_alert("In Queens, no [7] at Flushing-Main St", "7"), {"7": ""}),
+        # Outside the subway the "S" + stop id station-code rule does not hold.
+        (
+            {
+                **_subway_alert("No [9] at Port Washington", "9", stop_ids=["141"]),
+                "data_source": "LIRR",
+            },
+            {"9": ""},
+        ),
+    ],
+)
+def test_indexer_lists_stations_closed_to_the_rows_own_line(
+    tmp_path: Path, alert: dict, expected: dict[str, str]
+) -> None:
+    rows = _index_rows(tmp_path, [alert])
+    closed = {route: closed_stops for _, route, _, _, closed_stops in rows}
+    assert closed == expected, f"{alert['header_text']!r}: closed_stops {closed}"
+
+
+def test_subway_station_codes_are_s_plus_gtfs_parent_stop_id() -> None:
+    """The indexer turns an alert's stop ids into station codes by prefixing "S".
+
+    That only matches trip-search pair codes while every subway station code is
+    exactly "S" + its GTFS parent stop id.
+    """
+    mismatched = {
+        stop_id: code
+        for stop_id, code in SUBWAY_GTFS_STOP_TO_INTERNAL_MAP.items()
+        if code != f"S{stop_id}"
+    }
+    print(f"{len(SUBWAY_GTFS_STOP_TO_INTERNAL_MAP)} subway stops checked")
+    assert not mismatched, f"station codes not 'S' + stop id: {mismatched}"
+
+
+def _legs_note(tmp_path: Path, rows: list[tuple[str, ...]], *args: str):
     """Call a note function from the script with a fixture planned_work.tsv.
 
     `args` is the function name followed by its arguments. Returns (exit code,
@@ -499,6 +587,80 @@ def test_required_legs_match_only_the_given_source(tmp_path: Path) -> None:
 def test_required_legs_empty_never_excuses(tmp_path: Path) -> None:
     rc, _ = _legs_note(tmp_path, [L_SUSPENDED], "required_legs_note", "SUBWAY", "")
     assert rc == 1
+
+
+# "no [X] at <stop>" rows, as the indexer writes them (issue #2008).
+SEVEN_AT_FLUSHING = (
+    "SUBWAY",
+    "7",
+    "In Queens, no [7] at Flushing-Main St",
+    "0",
+    "S701",
+)
+SEVEN_AT_WILLETS = (
+    "SUBWAY",
+    "7",
+    "In Queens, no [7] at Mets-Willets Point",
+    "0",
+    "S702",
+)
+N_AT_CONEY_ISLAND = (
+    "SUBWAY",
+    "N",
+    "In Brooklyn, no [N] at Coney Island-Stillwell Av",
+    "0",
+    "SD43",
+)
+
+
+@pytest.mark.parametrize("endpoints", ["S701 SR01", "SR01 S701"])
+def test_required_legs_excused_when_the_pairs_own_endpoint_is_closed(
+    tmp_path: Path, endpoints: str
+) -> None:
+    """#1978: only the 7 reaches Flushing, so closing it there empties the pair.
+
+    Both search directions pass the same leg groups, so the endpoint may be
+    either the origin or the destination.
+    """
+    rc, out = _legs_note(
+        tmp_path,
+        [SEVEN_AT_FLUSHING],
+        "required_legs_note",
+        "SUBWAY",
+        "7;N,W",
+        endpoints,
+    )
+    assert (rc, out) == (0, SEVEN_AT_FLUSHING[2])
+
+
+def test_required_legs_not_excused_when_another_station_is_closed(
+    tmp_path: Path,
+) -> None:
+    """Willets Point closed leaves Flushing↔Astoria a ridable trip."""
+    rc, out = _legs_note(
+        tmp_path,
+        [SEVEN_AT_WILLETS],
+        "required_legs_note",
+        "SUBWAY",
+        "7;N,W",
+        "S701 SR01",
+    )
+    assert (rc, out) == (1, "")
+
+
+def test_required_legs_not_excused_while_other_lines_serve_the_closed_endpoint(
+    tmp_path: Path,
+) -> None:
+    """The N closed at Coney Island leaves the D, F and Q to reach it."""
+    rc, out = _legs_note(
+        tmp_path,
+        [N_AT_CONEY_ISLAND],
+        "required_legs_note",
+        "SUBWAY",
+        "A;D,F,N,Q",
+        "SA02 SD43",
+    )
+    assert (rc, out) == (1, "")
 
 
 def test_lines_rule_still_accepts_any_planned_work(tmp_path: Path) -> None:

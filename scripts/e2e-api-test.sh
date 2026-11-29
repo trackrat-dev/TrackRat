@@ -199,7 +199,7 @@ station_system() {
 # empty board can be checked against the agency's own explanation rather than
 # guessed at from the clock.
 #
-# Indexed once here as `SOURCE<TAB>ROUTE_ID<TAB>headline<TAB>suspended`,
+# Indexed once here as `SOURCE<TAB>ROUTE_ID<TAB>headline<TAB>suspended<TAB>closed_stops`,
 # filtered to planned_work active at this moment. Alerts are advisory for this
 # suite — if the endpoint is unreachable the file is empty and every check keeps
 # its original strictness.
@@ -214,6 +214,18 @@ station_system() {
 # ("No [4] between … No [6] between …"), and later clauses fall past the cut.
 # The bracketed id must be the row's own, so the [6] row is judged by its own
 # clause, not the [4] one (issue #1884).
+#
+# `closed_stops` lists the stations a subway "no [7] at <stop>" alert closes to
+# that row's own line, as space-separated TrackRat codes, and is empty for every
+# other row. It comes from the alert's `affected_stop_ids`, never from the
+# station name in the text. TrackRat subway codes are "S" + the GTFS parent
+# stop id (config/stations/subway.py), and MTA names stations by parent id.
+# The API lists an alert's stops without saying which line each belongs to, so
+# an alert closing stations to two lines fills neither row: a miss keeps the
+# check strict, while a wrong attribution would hide a real empty search.
+# One station closure never excuses a line. It only lets a transfer pair whose
+# own origin or destination is closed count that line as down for the pair
+# (required_legs_note, issue #2008).
 echo -e "${BOLD}Service alerts...${NC}"
 : > "$TMPDIR/planned_work.tsv"
 if curl -s -f --max-time 20 -o "$TMPDIR/alerts.json" "$API/alerts/service" 2>/dev/null; then
@@ -243,13 +255,20 @@ for alert in alerts:
     if alert.get("alert_type") != "planned_work" or not active(alert):
         continue
     text = " ".join((alert.get("header_text") or "").split())
+    closure_lines = set(re.findall(r"\bno \[(\w+)\] at\b", text, re.IGNORECASE))
     for route_id in alert.get("affected_route_ids") or []:
         line = re.escape(f"[{route_id}]")
         suspended = re.search(
             rf"\bno {line} between|{line} (?:is|are) suspended", text, re.IGNORECASE
         )
+        closed_stops = ""
+        if alert.get("data_source") == "SUBWAY" and closure_lines == {route_id}:
+            closed_stops = " ".join(
+                f"S{stop_id}" for stop_id in alert.get("affected_stop_ids") or []
+            )
         rows.append(
-            f"{alert.get('data_source', '')}\t{route_id}\t{text[:120]}\t{int(bool(suspended))}"
+            f"{alert.get('data_source', '')}\t{route_id}\t{text[:120]}"
+            f"\t{int(bool(suspended))}\t{closed_stops}"
         )
 
 with open(sys.argv[2], "w") as out:
@@ -290,15 +309,23 @@ CLOSURE_HEADLINE_RE='suspend|no (rail |train )?service|bus(es)? (will )?(replace
 # many-line pairs deliberately leave the field empty.
 #
 # Pass `suspended` as a third argument to count only rows the indexer
-# classified as a suspension of that line (see required_legs_note).
+# classified as a suspension of that line (see required_legs_note). A fourth
+# argument, the pair's space-separated endpoint codes, also counts a row that
+# closes one of those stations to that line.
 planned_work_note() {
-  local source="$1" lines="$2" only_suspended="${3:-}" line note first=""
+  local source="$1" lines="$2" only_suspended="${3:-}" endpoints="${4:-}" line note first=""
   [[ -z "$lines" || ! -s "$TMPDIR/planned_work.tsv" ]] && return 1
   local IFS=,
   for line in $lines; do
     note=$(awk -F'\t' -v s="$source" -v l="$line" -v gated="$CLOSURE_GATED_SOURCES" \
-      -v closure_re="$CLOSURE_HEADLINE_RE" -v susp="$only_suspended" \
-      '$1 == s && $2 == l && (s !~ gated || tolower($3) ~ closure_re) && (susp == "" || $4 == "1") { print $3; exit }' \
+      -v closure_re="$CLOSURE_HEADLINE_RE" -v susp="$only_suspended" -v ends="$endpoints" '
+      function closes_endpoint(   n, i, e) {
+        n = split(ends, e, " ")
+        for (i = 1; i <= n; i++) if (index(" " $5 " ", " " e[i] " ")) return 1
+        return 0
+      }
+      $1 == s && $2 == l && (s !~ gated || tolower($3) ~ closure_re) &&
+        (susp == "" || $4 == "1" || closes_endpoint()) { print $3; exit }' \
       "$TMPDIR/planned_work.tsv")
     [[ -z "$note" ]] && return 1
     [[ -z "$first" ]] && first="$note"
@@ -308,26 +335,32 @@ planned_work_note() {
 
 # Echo a suspension headline when ANY required leg of a transfer itinerary has
 # EVERY one of its lines suspended.
-# Usage: required_legs_note <data_source> <leg groups>
+# Usage: required_legs_note <data_source> <leg groups> [endpoints]
 #   leg groups: ';'-separated legs, each the ','-separated lines that can serve
 #               it — "L;4,5" is "the L, then the 4 or the 5".
+#   endpoints:  the pair's origin and destination codes ("S701 SR01").
 #
 # A transfer trip is legitimately empty when one leg it cannot avoid is closed,
 # so legs are any-of. Within a leg, every alternative must be down: Coney Island
 # is reached by the D, F, N and Q, and a Q suspension alone still leaves three
 # ways in. Only suspensions count (planned_work_note's `suspended` mode) — an
 # any-planned-work rule would have excused nearly every transfer pair on
-# 2026-10-11 (issue #1884). Two deliberate limits:
+# 2026-10-11 (issue #1884). One exception: a line closed at the pair's own
+# origin or destination counts as down for that leg ("no [7] at Flushing-Main
+# St" empties Flushing↔Astoria, since only the 7 reaches Flushing). A closure
+# of any other station never does. Legs are not tied to a particular endpoint,
+# since the reverse search reuses the same groups (issue #2008). Two deliberate
+# limits:
 #   - Segment-blind, like the `lines` rule: a suspension anywhere on the L
 #     excuses every L leg. `--coverage --fail-empty` is the backstop.
 #   - Groups describe the lines trip search routes the pair over today, read
 #     from live responses. If it gains transfer points, they can go stale.
 required_legs_note() {
-  local source="$1" legs="$2" leg
+  local source="$1" legs="$2" endpoints="${3:-}" leg
   [[ -z "$legs" ]] && return 1
   local IFS=';'
   for leg in $legs; do
-    planned_work_note "$source" "$leg" suspended && return 0
+    planned_work_note "$source" "$leg" suspended "$endpoints" && return 0
   done
   return 1
 }
@@ -1104,7 +1137,7 @@ trip_test() {
     # search returning nothing is correct. Checked before the 24/7 assumption
     # below, which is exactly the assumption planned work suspends.
     if pw_note=$(planned_work_note "$source" "$lines") ||
-       pw_note=$(required_legs_note "$source" "$legs"); then
+       pw_note=$(required_legs_note "$source" "$legs" "$from $to"); then
       warn "$label: 0 trips ($search_type) — planned work: $pw_note"
       # Distinct from an ordinary miss so the caller can tell an excused
       # direction from a failing one when checking for asymmetry.
