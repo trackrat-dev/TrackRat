@@ -1373,6 +1373,9 @@ class TestPathCollectorUpdate:
     ):
         """Test that collect_journey_details updates stop arrival times."""
         mock_client.get_all_arrivals.return_value = sample_arrivals
+        # The rival-journey lookup is covered against a real database in
+        # tests/integration/test_path_jit_refresh.py.
+        collector._find_updatable_journeys = AsyncMock(return_value=[])
 
         mock_scalars_result = MagicMock()
         mock_scalars_result.all.return_value = sample_stops
@@ -2879,8 +2882,22 @@ class TestCollectJourneyDetailsFlushHandling:
     def _make_collector(self):
         """Create a PathCollector with a mocked client."""
         client = AsyncMock()
-        client.get_all_arrivals = AsyncMock(return_value=[])
+        # Non-empty: an empty response is a no-data cycle the refresh skips.
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                PathArrival(
+                    station_code="P33",
+                    headsign="33rd Street",
+                    direction="ToNY",
+                    minutes_away=3,
+                    arrival_time=now_et() + timedelta(minutes=3),
+                    line_color="4D92FB",
+                    last_updated=None,
+                )
+            ]
+        )
         collector = PathCollector(client=client)
+        collector._find_updatable_journeys = AsyncMock(return_value=[])
         return collector
 
     def _make_journey(self, api_error_count=0):
