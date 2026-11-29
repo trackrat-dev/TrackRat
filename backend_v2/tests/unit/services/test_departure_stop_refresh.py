@@ -794,3 +794,80 @@ class TestStationBoardStopSequence:
             f"stored order {[code for code, _ in rows]} != board order {self.BOARD}"
         )
         assert sequences == list(range(len(self.BOARD)))
+
+    @pytest.mark.asyncio
+    async def test_board_missing_a_stored_stop_keeps_stored_sequence(self, db_session):
+        """A board that omits a stored stop must not renumber around it.
+
+        The board path never deletes stops, so renumbering only the stops it
+        lists would leave the omitted one on its old number: stored HB0 LN1 DL2
+        PS3 with a board of HB, LN, PS would move PS to 2 and tie DL. The
+        stored numbering is kept instead.
+        """
+        from sqlalchemy import select
+
+        from trackrat.services.departure import _NJT_REFRESH_LOAD_OPTIONS
+        from trackrat.utils.time import parse_njt_time
+
+        stored = ["HB", "LN", "DL", "PS"]
+        board = ["HB", "LN", "PS"]
+        all_stops = _make_stops_data(stored)
+        sched_by_code = {
+            s["STATION_2CHAR"]: parse_njt_time(s["SCHED_DEP_DATE"]) for s in all_stops
+        }
+        stops_data = [s for s in all_stops if s["STATION_2CHAR"] in board]
+
+        journey = TrainJourney(
+            train_id="1111",
+            journey_date=now_et().date(),
+            line_code="MA",
+            line_name="Main/Bergen County",
+            destination="Suffern",
+            origin_station_code="HB",
+            terminal_station_code="PS",
+            data_source="NJT",
+            observation_type="OBSERVED",
+            scheduled_departure=sched_by_code["HB"],
+            has_complete_journey=True,
+            is_cancelled=False,
+            is_completed=False,
+        )
+        for seq, code in enumerate(stored):
+            journey.stops.append(
+                JourneyStop(
+                    station_code=code,
+                    station_name=f"Station {code}",
+                    stop_sequence=seq,
+                    scheduled_departure=sched_by_code[code],
+                )
+            )
+        db_session.add(journey)
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(TrainJourney)
+            .where(TrainJourney.id == journey.id)
+            .options(*_NJT_REFRESH_LOAD_OPTIONS)
+        )
+        loaded = result.scalar_one()
+
+        await DepartureService()._update_stops_from_embedded_data(
+            db_session, loaded, stops_data
+        )
+        await db_session.commit()
+
+        rows = (
+            await db_session.execute(
+                select(JourneyStop.station_code, JourneyStop.stop_sequence)
+                .where(JourneyStop.journey_id == journey.id)
+                .order_by(JourneyStop.stop_sequence, JourneyStop.id)
+            )
+        ).all()
+        print(f"\nstored order after a board omitting DL: {rows}")
+
+        sequences = [seq for _, seq in rows]
+        duplicates = sorted({s for s in sequences if sequences.count(s) > 1})
+        assert not duplicates, f"duplicate stop_sequence values: {duplicates}"
+        assert [(code, seq) for code, seq in rows] == list(
+            zip(stored, range(len(stored)))
+        ), f"stored numbering changed: {rows}"

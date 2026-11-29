@@ -2108,6 +2108,13 @@ class DepartureService:
         # comparisons share one reference point (matches collect_journey_details).
         now = now_et()
 
+        # Board order can renumber stored stops only when the board lists every
+        # one of them (issue #2006). This path never deletes stops, so a stored
+        # stop the board omits would keep its old number and could tie a
+        # renumbered stop.
+        board_codes = {sd.get("STATION_2CHAR") for sd in stops_data}
+        renumber_by_board = stops_by_code.keys() <= board_codes
+
         for i, stop_data in enumerate(stops_data):
             station_code = stop_data.get("STATION_2CHAR")
             if not station_code:
@@ -2151,7 +2158,8 @@ class DepartureService:
             # Board order rather than _resequence_stops: inserted stops can lack
             # scheduled times, and a time sort keys those on live estimates,
             # which misplaces them later on a delayed train.
-            stop.stop_sequence = i
+            if renumber_by_board:
+                stop.stop_sequence = i
 
             # Update scheduled times from immutable SCHED_*_DATE fields.
             # Only set if not already populated (preserves schedule-collector values).
