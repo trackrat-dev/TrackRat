@@ -17,6 +17,7 @@ fraction of a second; the process-global state is reset by the autouse
 ``reset_njt_upstream_cooldown`` fixture.
 """
 
+import asyncio
 import time
 from unittest.mock import AsyncMock, Mock
 
@@ -67,12 +68,19 @@ async def test_sweep_waits_out_an_active_cooldown_instead_of_skipping(
     deadline = time.monotonic() + COOLDOWN_SECONDS
     client_module._njt_cooldown_until = deadline
 
+    async def _in_transaction_mid_wait() -> bool:
+        # Runs while the sweep sleeps out the cooldown before the first train.
+        await asyncio.sleep(COOLDOWN_SECONDS / 2)
+        return sqlite_session.in_transaction()
+
     with capture_logs() as entries:
+        probe = asyncio.create_task(_in_transaction_mid_wait())
         stats = await NJTScheduleCollector(
             client
         )._collect_stop_lists_for_scheduled_trains(sqlite_session)
+        in_transaction_mid_wait = await probe
 
-    print(f"stats={stats}")
+    print(f"stats={stats} in_transaction_mid_wait={in_transaction_mid_wait}")
     print(f"deadline={deadline:.3f} post_times={[f'{t:.3f}' for t in post_times]}")
     print(f"events={[e.get('event') for e in entries]}")
 
@@ -97,9 +105,10 @@ async def test_sweep_waits_out_an_active_cooldown_instead_of_skipping(
     ]
     assert len(waits) == 1, f"only the first train sees an active cooldown: {waits}"
     assert 0 < waits[0]["wait_seconds"] <= COOLDOWN_SECONDS
-    assert (
-        not sqlite_session.in_transaction()
-    ), "the sweep must not hold a transaction open across the wait"
+    assert not in_transaction_mid_wait, (
+        "the snapshot query's transaction was still open during the wait, "
+        "pinning a pool connection for the whole cooldown"
+    )
 
 
 @pytest.mark.asyncio

@@ -483,6 +483,10 @@ class NJTScheduleCollector:
         # instance in the session — reading an expired attribute from the
         # async session raises MissingGreenlet.
         journey_ids = [journey.id for journey in result.scalars().all()]
+        # End the snapshot's transaction so a cooldown wait before the first
+        # train doesn't pin a pool connection. Commit, not rollback: it must
+        # not discard anything a caller left pending in this session.
+        await session.commit()
 
         logger.info(
             "collecting_stop_lists_for_scheduled_trains",
@@ -496,8 +500,9 @@ class NJTScheduleCollector:
             try:
                 # Wait out an upstream-5xx cooldown rather than being skipped
                 # through it: at one train per ~0.25s the sweep would otherwise
-                # spend a 60s cooldown failing ~240 trains. Before session.get
-                # so no transaction sits open across the wait.
+                # spend a 60s cooldown failing ~240 trains. Before session.get,
+                # with the previous transaction ended, so no connection is held
+                # across the wait.
                 cooldown = njt_upstream_cooldown_remaining_seconds()
                 if cooldown > 0:
                     logger.info(
