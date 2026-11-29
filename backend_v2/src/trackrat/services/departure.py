@@ -1571,6 +1571,9 @@ class DepartureService:
                 # A completed trip keeps its last stamp, so without this a
                 # line's final train would keep it "live" for the stale window.
                 TrainJourney.is_completed.is_not(True),
+                # Expiry likewise keeps the stamp, but means the latest
+                # snapshot no longer lists the trip, so it tracks nothing.
+                TrainJourney.is_expired.is_not(True),
                 TrainJourney.journey_date >= current_time.date() - timedelta(days=1),
                 TrainJourney.last_updated_at
                 >= current_time - SUBWAY_REALTIME_STALE_AFTER,

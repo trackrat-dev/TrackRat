@@ -14,6 +14,7 @@ from datetime import date, datetime, time, timedelta
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.subway.collector import _generate_train_id
@@ -403,6 +404,36 @@ async def test_stale_feed_keeps_listed_trips_timetable_rows(db_session):
 
     assert [row for row in board if row[2] == "SCHEDULED"] == [
         ("D", "19:30", "SCHEDULED"),
+        ("D", "19:40", "SCHEDULED"),
+        ("D", "19:50", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_expired_listing_no_longer_replaces_its_timetable_row(db_session):
+    """A trip dropped from the latest snapshot is no longer being tracked.
+
+    The collector expires it without touching ``last_updated_at``, so inside
+    the stale window it would still match its timetable row. Without the
+    ``is_expired`` guard the 19:40 row stayed hidden although the feed had
+    stopped listing its trip.
+    """
+    await _seed_skipping_d(db_session, feed_updated=NOW - timedelta(minutes=1))
+    dropped = (
+        await db_session.execute(
+            select(TrainJourney).where(
+                TrainJourney.train_id == _generate_train_id("118000_D..S", "D")
+            )
+        )
+    ).scalar_one()
+    dropped.is_expired = True
+    await db_session.commit()
+
+    board = await _board(db_session, "SD01", "SB13")
+
+    print(f"board with 118000 expired: {board}")
+    assert board == [
+        ("D", "19:33", "OBSERVED"),
         ("D", "19:40", "SCHEDULED"),
         ("D", "19:50", "SCHEDULED"),
     ]
