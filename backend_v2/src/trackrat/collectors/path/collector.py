@@ -84,6 +84,21 @@ MATCH_TOLERANCE_MINUTES = 5
 SAME_TRAIN_TOLERANCE_MINUTES = 2
 
 
+def _projected_pass_time(stop: JourneyStop) -> datetime | None:
+    """When the train is projected to pass ``stop``, for inferring a passed stop.
+
+    Every stop but the origin is projected by its ``scheduled_arrival``. The
+    origin has no arrival side — the train starts there — so its projection is
+    the departure: the averaged estimate ``_recompute_stop_times`` keeps in
+    ``updated_departure`` until the stop departs, else the discovery anchor.
+    Reading ``scheduled_arrival`` alone left the origin with nothing, so the
+    departed-stop fallbacks stamped it with ``now`` and the ordering repair then
+    dragged it onto the next stop's time — every departed PATH train showed its
+    origin departure one segment late and lost its first segment (#2043).
+    """
+    return stop.scheduled_arrival or stop.updated_departure or stop.scheduled_departure
+
+
 def _minutes_apart(first: datetime, second: datetime) -> float:
     """Absolute difference between two datetimes in minutes, timezone-safe."""
     return abs(safe_datetime_subtract(first, second).total_seconds()) / 60
@@ -1327,44 +1342,7 @@ class PathCollector:
         Returns:
             Update statistics
         """
-        today = now_et().date()
-
-        # Yesterday is in the window because a PATH trip that departs before
-        # midnight is dated to the day it departed, so after the rollover it is
-        # still in flight and still needs updating (issue #1752). Filtering to
-        # `== today` orphaned those rows permanently: never updated, never
-        # completed, never expired, because this is the *only* sweep that
-        # touches a PATH journey — _expire_old_journeys and
-        # schedule_periodic_updates are both NJT-only, and retention_cleanup
-        # does not delete anything for 60 days. The Live Activity push job
-        # already widens to [today-1, today] for the same reason
-        # (services/scheduler.py), and kept pushing "EN ROUTE" for orphans that
-        # had arrived hours earlier.
-        #
-        # Nothing PATH runs is long enough to need a wider window: the longest
-        # route is well under an hour, so a journey dated before yesterday
-        # cannot still be moving, and including it would only re-open rows that
-        # the 3-dry-cycle expiry below has already finished with.
-        #
-        # Tomorrow is in the window for the mirror case: a train whose origin
-        # departs just after midnight is dated tomorrow, and RidePATH lists it
-        # ~40 minutes ahead, so it is discovered before midnight and would
-        # otherwise get no arrival updates until the rollover (issue #1918).
-        oldest_active_date = today - timedelta(days=1)
-        newest_active_date = today + timedelta(days=1)
-
-        # Get all active PATH journeys
-        result = await session.scalars(
-            select(TrainJourney).where(
-                TrainJourney.data_source == "PATH",
-                TrainJourney.journey_date >= oldest_active_date,
-                TrainJourney.journey_date <= newest_active_date,
-                TrainJourney.is_completed == False,  # noqa: E712
-                TrainJourney.is_expired == False,  # noqa: E712
-                TrainJourney.is_cancelled == False,  # noqa: E712
-            )
-        )
-        journeys = list(result.all())
+        journeys = await self._find_updatable_journeys(session)
 
         if not journeys:
             return {"updated": 0, "completed": 0, "errors": 0}
@@ -1428,6 +1406,56 @@ class PathCollector:
                 errors += 1
 
         return {"updated": updated, "completed": completed, "errors": errors}
+
+    async def _find_updatable_journeys(
+        self, session: AsyncSession
+    ) -> list[TrainJourney]:
+        """Load every PATH journey the update pass refreshes.
+
+        Args:
+            session: Database session
+
+        Returns:
+            Active (not completed, expired or cancelled) PATH journeys dated
+            yesterday through tomorrow
+        """
+        today = now_et().date()
+
+        # Yesterday is in the window because a PATH trip that departs before
+        # midnight is dated to the day it departed, so after the rollover it is
+        # still in flight and still needs updating (issue #1752). Filtering to
+        # `== today` orphaned those rows permanently: never updated, never
+        # completed, never expired, because this is the *only* sweep that
+        # touches a PATH journey — _expire_old_journeys and
+        # schedule_periodic_updates are both NJT-only, and retention_cleanup
+        # does not delete anything for 60 days. The Live Activity push job
+        # already widens to [today-1, today] for the same reason
+        # (services/scheduler.py), and kept pushing "EN ROUTE" for orphans that
+        # had arrived hours earlier.
+        #
+        # Nothing PATH runs is long enough to need a wider window: the longest
+        # route is well under an hour, so a journey dated before yesterday
+        # cannot still be moving, and including it would only re-open rows that
+        # the 3-dry-cycle expiry below has already finished with.
+        #
+        # Tomorrow is in the window for the mirror case: a train whose origin
+        # departs just after midnight is dated tomorrow, and RidePATH lists it
+        # ~40 minutes ahead, so it is discovered before midnight and would
+        # otherwise get no arrival updates until the rollover (issue #1918).
+        oldest_active_date = today - timedelta(days=1)
+        newest_active_date = today + timedelta(days=1)
+
+        result = await session.scalars(
+            select(TrainJourney).where(
+                TrainJourney.data_source == "PATH",
+                TrainJourney.journey_date >= oldest_active_date,
+                TrainJourney.journey_date <= newest_active_date,
+                TrainJourney.is_completed == False,  # noqa: E712
+                TrainJourney.is_expired == False,  # noqa: E712
+                TrainJourney.is_cancelled == False,  # noqa: E712
+            )
+        )
+        return list(result.all())
 
     async def _get_journey_stops(
         self, session: AsyncSession, journey: TrainJourney
@@ -1502,8 +1530,9 @@ class PathCollector:
 
         This method ensures all departed stops have times in ascending order.
         If a stop has an arrival time LATER than a subsequent stop's arrival,
-        it's corrected to use the scheduled time — or, when that schedule is
-        itself in the future, the following stop's time (#1701).
+        it's corrected to its projected pass time — or, when that projection is
+        itself in the future (#1701) or still later than the following stop,
+        the following stop's time.
 
         Args:
             stops: List of journey stops (will be modified in place)
@@ -1540,13 +1569,18 @@ class PathCollector:
                 and normalize_to_et(current_time) > normalize_to_et(next_time)
             ):
                 # Current stop has a later time than next stop - impossible!
-                # Fix by using scheduled time for current stop. On mid-route
-                # discoveries the schedule is back-computed from a future
-                # prediction, so it can itself be in the future (#1701); fall
-                # back to the following stop's time, which is both known to be
-                # past and the bound this ordering fix exists to restore.
-                corrected = departed_stop_time(current.scheduled_arrival, now) or (
-                    next_time
+                # Fix by using the projected pass time for current stop. On
+                # mid-route discoveries it is back-computed from a future
+                # prediction, so it can itself be in the future (#1701), and a
+                # past projection can still be later than the following stop;
+                # either way fall back to the following stop's time, which is
+                # both known to be past and the bound this fix exists to restore.
+                projected = departed_stop_time(_projected_pass_time(current), now)
+                corrected = (
+                    projected
+                    if projected
+                    and normalize_to_et(projected) <= normalize_to_et(next_time)
+                    else next_time
                 )
                 logger.warning(
                     "path_fixing_out_of_order_time",
@@ -1650,7 +1684,9 @@ class PathCollector:
                     # prediction (#1701), and a future stamp would resurrect the
                     # row as boardable. Fall back to now, the tightest bound we
                     # know to be in the past.
-                    passed_at = departed_stop_time(stop.scheduled_arrival, now) or now
+                    passed_at = (
+                        departed_stop_time(_projected_pass_time(stop), now) or now
+                    )
                     stop.actual_arrival = passed_at
                     stop.actual_departure = passed_at
                     stop.departure_source = "sequential_inference"
@@ -1707,13 +1743,15 @@ class PathCollector:
                     and not stop.has_departed_station
                 ):
                     stop.has_departed_station = True
-                    # Use scheduled_arrival, not actual_arrival which may be wrong
-                    # (API can return future times for stations already passed).
-                    # scheduled_arrival is itself back-computed from a future
+                    # Use the projected pass time, not actual_arrival which may be
+                    # wrong (API can return future times for stations already
+                    # passed). The projection is itself back-computed from a future
                     # prediction on mid-route discoveries, so it can be future
                     # too — fall back to now rather than write a stamp the
                     # hide_departed upcoming branch would resurrect (#1701).
-                    passed_at = departed_stop_time(stop.scheduled_arrival, now) or now
+                    passed_at = (
+                        departed_stop_time(_projected_pass_time(stop), now) or now
+                    )
                     stop.actual_arrival = passed_at
                     stop.actual_departure = passed_at
                     stop.departure_source = "sequential_consistency"
@@ -1923,18 +1961,58 @@ class PathCollector:
             # Fetch all arrivals
             all_arrivals = await self.client.get_all_arrivals()
 
-            # Claim the arrivals that belong to this journey (headsign, line
-            # color and proximity), at most one per station
+            # The Live Activity job force-refreshes a followed train through
+            # here about once a minute, so for a followed train this path, not
+            # the 4-minute collector, decides what the rider sees. It has to
+            # update the journey exactly as the collector's update pass would
+            # (#1930). Hence the same guards:
+            #
+            # - An empty response is a no-data cycle (see ``collect``): running
+            #   on it would mark every stop departed on the clock.
+            if not all_arrivals:
+                logger.warning(
+                    "path_journey_refresh_skipped_no_arrivals",
+                    train_id=journey.train_id,
+                )
+                return
+
+            # - GTFS segment times. Without them every hop is the flat
+            #   3-minute default, so each refresh re-derived the origin and
+            #   every ETA from different travel times than the collector, and
+            #   a followed train's predictions flipped between the two.
+            segment_times = await get_segment_times(session)
+
+            # - One-to-one claiming against every journey that could compete
+            #   for the same arrivals. Only journeys sharing the normalized
+            #   destination share a run key in ``_assign_arrivals_to_journeys``,
+            #   so loading just those gives this journey the same claims the
+            #   full update pass would. Matched alone, it took whichever train
+            #   was closest — on a 4-minute headway, often the one ahead (#1723).
             stops = await self._get_journey_stops(session, journey)
+            destination = _normalize_headsign(journey.destination or "")
+            journeys_with_stops = [(journey, stops)] + [
+                (rival, await self._get_journey_stops(session, rival))
+                for rival in await self._find_updatable_journeys(session)
+                if rival.id != journey.id
+                and _normalize_headsign(rival.destination or "") == destination
+            ]
             matching = _assign_arrivals_to_journeys(
-                [(journey, stops)], all_arrivals
+                journeys_with_stops, all_arrivals
             ).get(0, [])
 
-            await self._update_stops_from_arrivals(session, journey, stops, matching)
+            had_matching_arrivals = await self._update_stops_from_arrivals(
+                session, journey, stops, matching, segment_times
+            )
 
             journey.last_updated_at = now_et()
             journey.update_count = (journey.update_count or 0) + 1
-            journey.api_error_count = 0
+            # - Strikes. Only a sighting clears them; resetting on every
+            #   refresh meant a followed train that left the feed never
+            #   reached the collector's three-strike expiry and lingered as
+            #   OBSERVED. Strikes are added only by the collector, whose
+            #   4-minute cadence the three-strike threshold is sized for.
+            if had_matching_arrivals:
+                journey.api_error_count = 0
 
             logger.debug(
                 "path_journey_updated",

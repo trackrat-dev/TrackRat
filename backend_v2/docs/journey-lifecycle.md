@@ -172,6 +172,13 @@ the date any code happened to run:
 - Queries over active NJT trains must use a yesterday-inclusive window
   (`journey_date >= today - 1`), never `== today`: after-midnight legs of a
   cross-midnight run carry the prior service date.
+- A train number alone does not name a run. Late in the evening an
+  overnight run is already dated tomorrow while today's row for the same
+  number is this morning's run, often completed. A consumer that knows which
+  run it means must carry its `journey_date` and match it exactly: Live
+  Activity tokens store the client's `journey_date`, and
+  `live_activity_journey_query` uses the date window only for tokens from
+  clients that predate it (#2046).
 
 ## 4. Amtrak feed semantics
 

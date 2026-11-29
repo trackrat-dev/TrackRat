@@ -19,6 +19,7 @@ from trackrat.collectors.njt.client import NJTransitClient, TrainNotFoundError
 from trackrat.collectors.njt.journey import JourneyCollector as NJTJourneyCollector
 from trackrat.collectors.njt.journey import normalize_njt_stop_times
 from trackrat.collectors.njt.refresh_outcome import mark_refresh_attempted
+from trackrat.collectors.subway.collector import _generate_train_id
 from trackrat.config.route_topology import find_route_for_segment
 from trackrat.config.stations import (
     SEPTA_METRO_SCHEDULE_ONLY_LINE_CODES,
@@ -35,7 +36,13 @@ from trackrat.models.api import (
     TrainDeparture,
     TrainPosition,
 )
-from trackrat.models.database import JourneyStop, ServiceAlert, TrainJourney
+from trackrat.models.database import (
+    GTFSStopTime,
+    GTFSTrip,
+    JourneyStop,
+    ServiceAlert,
+    TrainJourney,
+)
 from trackrat.services.gtfs import _subway_realtime_trip_id
 from trackrat.settings import get_settings
 from trackrat.utils.locks import acquire_njt_journey_lock
@@ -103,10 +110,16 @@ NEXT_SERVICE_DAY_OVERLAP = timedelta(hours=2)
 # A planned-work headline taking a whole subway line out of service: "[M] is
 # suspended - Take the [J] ..." or "[H] Rockaway Park Shuttle is replaced by
 # free shuttle buses". ``[^\[]*`` binds the verb to the nearest preceding line,
-# so the [J] in M's headline is not read as suspended.
+# so the [J] in M's headline is not read as suspended. The first group is the
+# text before the line since the previous one, read by _SUBWAY_DIRECTION_RE.
 _SUBWAY_LINE_OUT_OF_SERVICE_RE = re.compile(
-    r"\[(\w+)\][^\[]*?\b(?:is|are) (?:suspended|replaced by [^\[]*shuttle buses)"
+    r"(?:^|\])([^\[]*)\[(\w+)\][^\[]*?\b(?:is|are) "
+    r"(?:suspended|replaced by [^\[]*shuttle buses)"
 )
+
+# A direction qualifying a line ("Southbound [Q]", "Manhattan-bound [J]",
+# "Downtown [1]"): the other direction still runs.
+_SUBWAY_DIRECTION_RE = re.compile(r"bound\b|\b(?:up|down)town\b", re.IGNORECASE)
 
 
 def subway_trip_origin_time(train_id: str, journey_date: date) -> datetime | None:
@@ -125,11 +138,42 @@ def subway_trip_origin_time(train_id: str, journey_date: date) -> datetime | Non
     return ET.localize(datetime.combine(journey_date, datetime.min.time()) + offset)
 
 
+# The path suffix after a NYCT trip key's direction ("..N35R" -> "..N"). The
+# feed drops it on some lines and planned-work days while keeping the trip's
+# origin time, route and direction (#2000).
+_NYCT_PATH_SUFFIX_RE = re.compile(r"^(-?\d+_\w+?\.\.[NS])\w+$")
+
+# A live journey and a GTFS row with the same trip key are the same trip only
+# if their origin times are this close; the same key recurs every service day.
+SUBWAY_SAME_TRIP_MAX_DRIFT = timedelta(hours=12)
+
+
+def subway_feed_train_ids(
+    train_id: str, line_code: str
+) -> tuple[str | None, str | None]:
+    """Collector train_ids the feed may list a GTFS subway row's trip under.
+
+    The first is for the full NYCT key, the second for the key without its
+    path suffix (None when it has none). Only the full key names one trip: two
+    of a day's trips can share an origin time, route and direction from
+    different terminals, so a short-key match also needs the origin to agree.
+    """
+    key = _subway_realtime_trip_id(train_id.split("-", 1)[-1])
+    if key is None:
+        return None, None
+    short = _NYCT_PATH_SUFFIX_RE.match(key)
+    return (
+        _generate_train_id(key, line_code),
+        _generate_train_id(short.group(1), line_code) if short else None,
+    )
+
+
 def subway_lines_out_of_service(alert: ServiceAlert) -> set[str]:
     """Line codes a planned-work headline takes wholly out of service.
 
-    A line counts only if the alert also tags it, and a headline naming a
-    segment ("... between X and Y") never counts as whole-line.
+    A line counts only if the alert also tags it. A headline naming a segment
+    ("... between X and Y") or a direction ("Southbound [Q] is suspended")
+    never counts as whole-line.
     """
     header = alert.header_text or ""
     if " between " in header:
@@ -137,8 +181,8 @@ def subway_lines_out_of_service(alert: ServiceAlert) -> set[str]:
     tagged = set(alert.affected_route_ids or [])
     return {
         (get_subway_route_info(route) or (route,))[0]
-        for route in _SUBWAY_LINE_OUT_OF_SERVICE_RE.findall(header)
-        if route in tagged
+        for prefix, route in _SUBWAY_LINE_OUT_OF_SERVICE_RE.findall(header)
+        if route in tagged and not _SUBWAY_DIRECTION_RE.search(prefix)
     }
 
 
@@ -1492,14 +1536,18 @@ class DepartureService:
     ) -> list[TrainDeparture]:
         """Drop subway timetable rows for trips that are not running (#2000).
 
-        During planned work MTA runs replacement trips under ids absent from
-        the static bundle, and those omit the stops they skip; the static trips
-        they replace never enter the real-time feed. So:
+        During planned work MTA runs service either as replacement trips under
+        ids absent from the static bundle, or as the static trips themselves
+        listed without the stops they skip (under the key minus its path
+        suffix). The timetable keeps rows for both. So:
 
-        - On a live line (a fresh OBSERVED journey on it), a row whose trip has
-          already left its origin is dropped. The feed lists trips 20-60 min
-          before they start, so a running trip is in it — on this board as its
-          own OBSERVED row if it stops here, absent if it does not.
+        - On a live line (a fresh OBSERVED journey on it):
+          - a row whose trip the feed is tracking is dropped. That journey is
+            the train: on this board as its own OBSERVED row if it stops here,
+            absent if it does not. This acts only on trips the feed lists, so
+            it needs no lead time; a trip not listed yet keeps its row.
+          - a row whose trip has already left its origin is dropped. The feed
+            lists trips 20-60 min before they start, so a running trip is in it.
         - On a line with no live journey, a row inside an active planned-work
           alert whose headline takes the whole line out of service is dropped
           (see ``subway_lines_out_of_service``). Both are required: the
@@ -1512,20 +1560,80 @@ class DepartureService:
             return gtfs
 
         live = await db.execute(
-            select(TrainJourney.line_code)
-            .where(
+            select(
+                TrainJourney.line_code,
+                TrainJourney.train_id,
+                TrainJourney.origin_station_code,
+                TrainJourney.scheduled_departure,
+            ).where(
                 TrainJourney.data_source == "SUBWAY",
                 TrainJourney.observation_type == "OBSERVED",
                 # A completed trip keeps its last stamp, so without this a
                 # line's final train would keep it "live" for the stale window.
                 TrainJourney.is_completed.is_not(True),
+                # Expiry likewise keeps the stamp, but means the latest
+                # snapshot no longer lists the trip, so it tracks nothing.
+                TrainJourney.is_expired.is_not(True),
                 TrainJourney.journey_date >= current_time.date() - timedelta(days=1),
                 TrainJourney.last_updated_at
                 >= current_time - SUBWAY_REALTIME_STALE_AFTER,
             )
-            .distinct()
         )
-        live_lines: set[str] = {code for code in live.scalars() if code}
+        live_trips = {row.train_id: row for row in live}
+        live_lines: set[str] = {
+            row.line_code for row in live_trips.values() if row.line_code
+        }
+
+        def same_trip(journey: Any, dep: TrainDeparture) -> bool:
+            origin = subway_trip_origin_time(dep.train_id, dep.journey_date)
+            return (
+                origin is not None
+                and journey.scheduled_departure is not None
+                and abs(journey.scheduled_departure - origin)
+                < SUBWAY_SAME_TRIP_MAX_DRIFT
+            )
+
+        tracked: set[str] = set()
+        # GTFS row train_id -> origin of the live journey sharing its short key
+        short_key_origins: dict[str, str] = {}
+        for dep in gtfs:
+            if dep.data_source != "SUBWAY" or dep.line.code not in live_lines:
+                continue
+            full_id, short_id = subway_feed_train_ids(dep.train_id, dep.line.code)
+            journey = live_trips.get(full_id) if full_id else None
+            if journey is not None and same_trip(journey, dep):
+                tracked.add(dep.train_id)
+                continue
+            journey = live_trips.get(short_id) if short_id else None
+            if (
+                journey is not None
+                and journey.origin_station_code
+                and same_trip(journey, dep)
+            ):
+                short_key_origins[dep.train_id] = journey.origin_station_code
+        if short_key_origins:
+            # GTFS rows carry the static trip id behind an "S{route}-" prefix
+            # unless the id itself starts with "S".
+            static_ids = {tid: tid for tid in short_key_origins} | {
+                tid.split("-", 1)[-1]: tid for tid in short_key_origins
+            }
+            stops = await db.execute(
+                select(GTFSTrip.trip_id, GTFSStopTime.station_code)
+                .join(GTFSStopTime, GTFSStopTime.trip_id == GTFSTrip.id)
+                .where(
+                    GTFSTrip.data_source == "SUBWAY",
+                    GTFSTrip.trip_id.in_(static_ids),
+                )
+                .order_by(GTFSTrip.trip_id, GTFSStopTime.stop_sequence)
+            )
+            static_origins: dict[str, str | None] = {}
+            for static_id, station_code in stops:
+                static_origins.setdefault(static_ids[static_id], station_code)
+            tracked.update(
+                tid
+                for tid, origin in short_key_origins.items()
+                if static_origins.get(tid) == origin
+            )
 
         out_of_service: dict[str, list[ServiceAlert]] = {}
         if any(
@@ -1547,6 +1655,8 @@ class DepartureService:
             if dep.data_source != "SUBWAY":
                 return False
             if dep.line.code in live_lines:
+                if dep.train_id in tracked:
+                    return True
                 origin = subway_trip_origin_time(dep.train_id, dep.journey_date)
                 return origin is not None and origin <= current_time
             scheduled = dep.departure.scheduled_time
@@ -1560,6 +1670,7 @@ class DepartureService:
             logger.info(
                 "subway_phantoms_dropped",
                 dropped=len(gtfs) - len(kept),
+                tracked=len(tracked),
                 live_lines=sorted(live_lines),
                 out_of_service_lines=sorted(out_of_service),
             )

@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.path.collector import PathCollector
 from trackrat.collectors.path.ridepath_client import PathArrival
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, SegmentTransitTime, TrainJourney
 from trackrat.services.departure import DepartureService
 from trackrat.utils.time import normalize_to_et, now_et
 
@@ -381,3 +381,135 @@ class TestPathUpdatePathAgainstRealDatabase:
         assert normalize_to_et(repaired["PHR"].actual_arrival) <= normalize_to_et(
             repaired["PJS"].actual_arrival
         ), "the repair must restore ascending order, which is its whole purpose"
+
+
+def _newark_departure(minutes_away: int) -> PathArrival:
+    """A RidePATH countdown for a WTC-bound train at its Newark origin."""
+    return PathArrival(
+        station_code="PNK",
+        headsign="World Trade Center",
+        direction="ToNY",
+        minutes_away=minutes_away,
+        arrival_time=now_et() + timedelta(minutes=minutes_away),
+        line_color=NWK_WTC_COLOR,
+        last_updated=None,
+    )
+
+
+@pytest.mark.asyncio
+class TestPathOriginDepartureStamp:
+    """A departed train's origin is stamped with its own departure (#2043).
+
+    The origin stop has no ``scheduled_arrival``, so it never matches a RidePATH
+    arrival and is only ever marked departed by the sequential-consistency
+    latch once a later stop departs. That latch fell back to ``now``; the
+    ordering repair then saw the origin later than the next stop and moved it
+    onto the next stop's time. Boards and train details showed the departure
+    one segment late, and the first segment measured 0 s and was dropped from
+    ``segment_transit_times``.
+    """
+
+    async def test_origin_departure_is_one_segment_before_the_next_stop(
+        self, db_session: AsyncSession
+    ):
+        """Seen leaving Newark, then at Harrison: Newark departed 3 min earlier.
+
+        The default segment time is 3 minutes (no GTFS in the test database).
+        The train was listed at PNK 6 minutes ago and RidePATH now has it at
+        Harrison 2 minutes ago, so it left Newark at now-5 — Harrison's
+        observation minus one segment — not at Harrison's own now-2.
+        """
+        journey = await _discover(db_session, _newark_departure(minutes_away=-6))
+        assert journey.origin_station_code == "PNK"
+
+        harrison_seen = now_et() - timedelta(minutes=2)
+        collector = PathCollector()
+        stops = await collector._get_journey_stops(db_session, journey)
+        await collector._update_stops_from_arrivals(
+            db_session,
+            journey,
+            stops,
+            [
+                PathArrival(
+                    station_code="PHR",
+                    headsign="World Trade Center",
+                    direction="ToNY",
+                    minutes_away=0,
+                    arrival_time=harrison_seen,
+                    line_color=NWK_WTC_COLOR,
+                    last_updated=None,
+                )
+            ],
+        )
+        await db_session.commit()
+
+        persisted = await _persisted_stops(db_session, journey.train_id)
+        origin, harrison = persisted["PNK"], persisted["PHR"]
+        print(
+            f"PNK departed={origin.has_departed_station} "
+            f"actual_departure={origin.actual_departure} "
+            f"source={origin.departure_source}; "
+            f"PHR actual_arrival={harrison.actual_arrival}"
+        )
+
+        assert harrison.arrival_source == "api_observed"
+        assert origin.has_departed_station is True
+        assert origin.departure_source == "sequential_consistency"
+        gap_minutes = (
+            normalize_to_et(harrison.actual_arrival)
+            - normalize_to_et(origin.actual_departure)
+        ).total_seconds() / 60
+        assert abs(gap_minutes - 3) < 0.05, (
+            f"Newark departure is {gap_minutes:.2f} min before the Harrison "
+            f"observation; one 3-minute segment was expected. 0 means the origin "
+            f"was stamped with the next stop's time (#2043)."
+        )
+
+        segments = (
+            await db_session.scalars(
+                select(SegmentTransitTime).where(
+                    SegmentTransitTime.journey_id == journey.id
+                )
+            )
+        ).all()
+        by_pair = {(s.from_station_code, s.to_station_code): s for s in segments}
+        print(f"segments recorded: {sorted(by_pair)}")
+        assert ("PNK", "PHR") in by_pair, (
+            "the first segment must reach segment_transit_times instead of being "
+            "rejected as a 0-second hop"
+        )
+        assert by_pair[("PNK", "PHR")].actual_minutes == 3
+
+    async def test_out_of_order_repair_never_leaves_the_stop_later_than_the_next(
+        self, db_session: AsyncSession
+    ):
+        """A past projection that is still later than the next stop is not used.
+
+        PHR is departed with a stamp after PJS's, and its own projection is in
+        the past but also after PJS. Writing that projection would keep the two
+        out of order; the repair must fall back to PJS's time.
+        """
+        journey = await _discover(db_session, _grove_street_arrival(minutes_away=0))
+        now = now_et()
+
+        stops = await _persisted_stops(db_session, journey.train_id)
+        pjs_time = normalize_to_et(stops["PJS"].actual_arrival)
+        stops["PHR"].actual_arrival = now
+        stops["PHR"].actual_departure = now
+        stops["PHR"].scheduled_arrival = pjs_time + timedelta(minutes=1)
+        assert stops["PHR"].scheduled_arrival <= now, "precondition: past projection"
+        await db_session.commit()
+
+        collector = PathCollector()
+        ordered = await collector._get_journey_stops(db_session, journey)
+        collector._validate_and_fix_stop_times(ordered, journey.train_id)
+        await db_session.commit()
+
+        repaired = await _persisted_stops(db_session, journey.train_id)
+        print(
+            f"PHR repaired to {repaired['PHR'].actual_arrival}, "
+            f"PJS at {repaired['PJS'].actual_arrival}"
+        )
+        assert normalize_to_et(repaired["PHR"].actual_arrival) <= normalize_to_et(
+            repaired["PJS"].actual_arrival
+        ), "the repair must restore ascending order"

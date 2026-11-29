@@ -4,10 +4,10 @@ Train-related utility functions for TrackRat V2.
 
 import re
 from collections.abc import Container
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import ColumnElement, Select, and_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm.base import NO_VALUE
 from structlog import get_logger
@@ -606,7 +606,7 @@ def parse_njt_line_code(line: str) -> str:
 
 
 def live_activity_journey_query(
-    train_number: str, data_source: str | None
+    train_number: str, data_source: str | None, journey_date: date | None = None
 ) -> Select[tuple[TrainJourney]]:
     """The journey a Live Activity for ``train_number`` follows.
 
@@ -616,12 +616,20 @@ def live_activity_journey_query(
     Filter by data_source when the token has one to avoid picking the wrong
     journey on cross-system train_id collisions.
 
-    Don't anchor to today's date alone: PATH (and any late-night service)
-    stamps ``journey_date`` from the origin departure, which for trains that
-    begin late in the ET evening sits on the *previous* calendar day once the
-    user pulls into a midnight-or-later stop. An equality filter on today's
-    date would miss those rows and silently stop push updates while the trip
-    is still in progress (issue #1211). Search a 2-day window (yesterday +
+    When the client sent the run's ``journey_date``, match that run exactly.
+    The window below cannot tell same-numbered runs apart: NJT and Amtrak date
+    an overnight run by its own departure, so at 23:45 tonight's 00:30 train is
+    dated tomorrow, while today's row for that number is this morning's
+    completed run, which the window picks and the push job ends at once
+    (issue #2046). No fallback to the window: a missing row means "not yet
+    materialized or discovered", and the window's answer is the wrong run.
+
+    Older clients send no date. For them, don't anchor to today's date alone:
+    PATH (and any late-night service) stamps ``journey_date`` from the origin
+    departure, which for trains that begin late in the ET evening sits on the
+    *previous* calendar day once the user pulls into a midnight-or-later stop.
+    An equality filter on today's date would miss those rows and silently stop
+    push updates while the trip is still in progress (issue #1211). Search a 2-day window (yesterday +
     today) and take the most recently updated journey — token ``expires_at``
     is only 6 h so we can't pick up something genuinely stale, and
     ``ORDER BY journey_date DESC`` keeps tomorrow's pre-generated SCHEDULED
@@ -630,18 +638,21 @@ def live_activity_journey_query(
     is dated tomorrow while it is already listed tonight (issue #1918), and
     PATH ids embed the origin epoch, so no other trip can share the id.
     """
-    today = now_et().date()
-    filters = [
-        TrainJourney.train_id == train_number,
-        TrainJourney.journey_date >= today - timedelta(days=1),
-        or_(
-            TrainJourney.journey_date <= today,
-            and_(
-                TrainJourney.data_source == "PATH",
-                TrainJourney.journey_date <= today + timedelta(days=1),
+    filters: list[ColumnElement[bool]] = [TrainJourney.train_id == train_number]
+    if journey_date is not None:
+        filters.append(TrainJourney.journey_date == journey_date)
+    else:
+        today = now_et().date()
+        filters += [
+            TrainJourney.journey_date >= today - timedelta(days=1),
+            or_(
+                TrainJourney.journey_date <= today,
+                and_(
+                    TrainJourney.data_source == "PATH",
+                    TrainJourney.journey_date <= today + timedelta(days=1),
+                ),
             ),
-        ),
-    ]
+        ]
     if data_source:
         filters.append(TrainJourney.data_source == data_source)
     return (

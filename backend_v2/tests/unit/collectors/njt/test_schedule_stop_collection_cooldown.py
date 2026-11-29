@@ -33,6 +33,7 @@ from tests.unit.collectors.njt.test_schedule_null_data_accounting import (  # no
     sqlite_session,
 )
 from trackrat.collectors.njt import client as client_module
+from trackrat.collectors.njt import schedule as schedule_module
 from trackrat.collectors.njt.client import NJT_REQUIRED_TRAIN_FIELDS
 from trackrat.collectors.njt.schedule import NJTScheduleCollector
 
@@ -131,3 +132,94 @@ async def test_sweep_does_not_wait_without_a_cooldown(
     print(f"stats={stats} events={events}")
     assert stats["stop_collections_no_upstream_data"] == 1, stats
     assert "stop_collection_waiting_for_njt_cooldown" not in events
+
+
+@pytest.mark.asyncio
+async def test_sweep_abandons_once_cooldown_waits_exceed_budget(
+    sqlite_session: AsyncSession,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A cooldown longer than the remaining wait budget ends the sweep.
+
+    In a sustained outage NJT re-arms the cooldown every few trains; waiting
+    through each one stretched the sweep to hours while every train still
+    failed. Past the budget the remaining trains are counted as abandoned and
+    NJT is not called at all.
+    """
+    for train_id in ("1000", "2000"):
+        _create_scheduled_journey(sqlite_session, train_id=train_id)
+    await sqlite_session.commit()
+
+    monkeypatch.setattr(
+        schedule_module,
+        "STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS",
+        COOLDOWN_SECONDS / 2,
+    )
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=_null_data_response())
+    client_module._njt_cooldown_until = time.monotonic() + COOLDOWN_SECONDS
+
+    began = time.monotonic()
+    with capture_logs() as entries:
+        stats = await NJTScheduleCollector(
+            client
+        )._collect_stop_lists_for_scheduled_trains(sqlite_session)
+    elapsed = time.monotonic() - began
+
+    events = [e.get("event") for e in entries]
+    print(f"stats={stats} elapsed={elapsed:.3f}s events={events}")
+    assert stats["stop_collections_abandoned"] == 2, stats
+    assert stats["stop_collections_attempted"] == 0, stats
+    assert stats["stop_collections_failed"] == 0, stats
+    assert client._client.post.await_count == 0
+    assert "stop_collection_waiting_for_njt_cooldown" not in events
+    abandoned = [
+        e for e in entries if e.get("event") == "stop_collection_abandoned_njt_cooldown"
+    ]
+    assert len(abandoned) == 1, abandoned
+    assert abandoned[0]["remaining_trains"] == 2
+    assert elapsed < COOLDOWN_SECONDS, "the sweep waited instead of abandoning"
+
+
+@pytest.mark.asyncio
+async def test_cooldown_wait_budget_resets_after_a_train_reaches_njt(
+    sqlite_session: AsyncSession,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The budget bounds consecutive waiting, not the whole night's.
+
+    Two cooldowns, each within the budget but together over it, are separated
+    by a train that reached NJT: a blip recovered from, so both trains are
+    collected rather than the second being abandoned.
+    """
+    for train_id in ("1000", "2000"):
+        _create_scheduled_journey(sqlite_session, train_id=train_id)
+    await sqlite_session.commit()
+
+    monkeypatch.setattr(
+        schedule_module,
+        "STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS",
+        COOLDOWN_SECONDS * 1.5,
+    )
+    client = await _stubbed_client()
+
+    async def _post_then_rearm(*args, **kwargs):
+        # The first train reaches NJT; another job then trips the cooldown.
+        client_module._njt_cooldown_until = time.monotonic() + COOLDOWN_SECONDS
+        return _null_data_response()
+
+    client._client.post = AsyncMock(side_effect=_post_then_rearm)
+    client_module._njt_cooldown_until = time.monotonic() + COOLDOWN_SECONDS
+
+    with capture_logs() as entries:
+        stats = await NJTScheduleCollector(
+            client
+        )._collect_stop_lists_for_scheduled_trains(sqlite_session)
+
+    events = [e.get("event") for e in entries]
+    print(f"stats={stats} events={events}")
+    assert (
+        stats["stop_collections_abandoned"] == 0
+    ), f"waits before the first train counted against the second: {stats}"
+    assert stats["stop_collections_no_upstream_data"] == 2, stats
+    assert events.count("stop_collection_waiting_for_njt_cooldown") == 2, events

@@ -31,6 +31,12 @@ from trackrat.utils.train import parse_njt_line_code
 
 logger = get_logger(__name__)
 
+# The longest the stop-list sweep spends waiting out NJT's upstream-5xx cooldown
+# between trains that reach NJT. A blip costs one or two 60s cooldowns; a
+# sustained outage trips a fresh one every few trains, and waiting through all
+# of them stretched the ~3-minute sweep to hours while every train still failed.
+STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS = 600.0
+
 
 class NJTScheduleCollector:
     """Collects NJ Transit schedule data once daily."""
@@ -457,6 +463,7 @@ class NJTScheduleCollector:
             "stop_collections_successful": 0,
             "stop_collections_failed": 0,
             "stop_collections_no_upstream_data": 0,
+            "stop_collections_abandoned": 0,
         }
 
         # Get all NJT scheduled trains from tonight's run that need stop
@@ -493,17 +500,29 @@ class NJTScheduleCollector:
             journey_count=len(journey_ids),
         )
 
-        for journey_id in journey_ids:
+        cooldown_waited = 0.0
+        for index, journey_id in enumerate(journey_ids):
+            # Wait out an upstream-5xx cooldown rather than being skipped
+            # through it: at one train per ~0.25s the sweep would otherwise
+            # spend a 60s cooldown failing ~240 trains. Before session.get,
+            # with the previous transaction ended, so no connection is held
+            # across the wait. Once the waits since the last train that reached
+            # NJT exceed the budget, NJT is down rather than blipping: stop.
+            cooldown = njt_upstream_cooldown_remaining_seconds()
+            budget = STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS
+            if cooldown > 0 and cooldown_waited + cooldown > budget:
+                stats["stop_collections_abandoned"] = len(journey_ids) - index
+                logger.warning(
+                    "stop_collection_abandoned_njt_cooldown",
+                    waited_seconds=round(cooldown_waited, 1),
+                    remaining_trains=stats["stop_collections_abandoned"],
+                )
+                break
+
             stats["stop_collections_attempted"] += 1
             train_id: str | None = None
 
             try:
-                # Wait out an upstream-5xx cooldown rather than being skipped
-                # through it: at one train per ~0.25s the sweep would otherwise
-                # spend a 60s cooldown failing ~240 trains. Before session.get,
-                # with the previous transaction ended, so no connection is held
-                # across the wait.
-                cooldown = njt_upstream_cooldown_remaining_seconds()
                 if cooldown > 0:
                     logger.info(
                         "stop_collection_waiting_for_njt_cooldown",
@@ -511,6 +530,7 @@ class NJTScheduleCollector:
                         wait_seconds=round(cooldown, 1),
                     )
                     await asyncio.sleep(cooldown)
+                    cooldown_waited += cooldown
 
                 journey = await session.get(TrainJourney, journey_id)
                 if journey is None:
@@ -540,6 +560,7 @@ class NJTScheduleCollector:
                 await session.commit()
 
                 stats["stop_collections_successful"] += 1
+                cooldown_waited = 0.0
 
                 logger.debug(
                     "collected_stops_for_scheduled_train",
@@ -561,6 +582,7 @@ class NJTScheduleCollector:
                 # next train so every iteration starts with a clean boundary.
                 await session.rollback()
                 stats["stop_collections_no_upstream_data"] += 1
+                cooldown_waited = 0.0
                 logger.info(
                     "no_upstream_stop_list_for_scheduled_train",
                     train_id=train_id,

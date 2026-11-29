@@ -24,6 +24,7 @@ from trackrat.collectors.path.collector import (
     _infer_origin_station,
     _normalize_headsign,
     _normalize_line_color,
+    _projected_pass_time,
 )
 from trackrat.config.stations.path import get_path_route_and_stops
 from trackrat.collectors.path.ridepath_client import PathArrival
@@ -1373,6 +1374,9 @@ class TestPathCollectorUpdate:
     ):
         """Test that collect_journey_details updates stop arrival times."""
         mock_client.get_all_arrivals.return_value = sample_arrivals
+        # The rival-journey lookup is covered against a real database in
+        # tests/integration/test_path_jit_refresh.py.
+        collector._find_updatable_journeys = AsyncMock(return_value=[])
 
         mock_scalars_result = MagicMock()
         mock_scalars_result.all.return_value = sample_stops
@@ -2879,8 +2883,22 @@ class TestCollectJourneyDetailsFlushHandling:
     def _make_collector(self):
         """Create a PathCollector with a mocked client."""
         client = AsyncMock()
-        client.get_all_arrivals = AsyncMock(return_value=[])
+        # Non-empty: an empty response is a no-data cycle the refresh skips.
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                PathArrival(
+                    station_code="P33",
+                    headsign="33rd Street",
+                    direction="ToNY",
+                    minutes_away=3,
+                    arrival_time=now_et() + timedelta(minutes=3),
+                    line_color="4D92FB",
+                    last_updated=None,
+                )
+            ]
+        )
         collector = PathCollector(client=client)
+        collector._find_updatable_journeys = AsyncMock(return_value=[])
         return collector
 
     def _make_journey(self, api_error_count=0):
@@ -3649,3 +3667,53 @@ class TestAssignArrivalsToJourneys:
         )
 
         assert assigned == {}
+
+
+class TestProjectedPassTime:
+    """The time a passed stop is inferred at, origin included (#2043)."""
+
+    def test_intermediate_stop_uses_its_scheduled_arrival(self):
+        """A stop with an arrival side is projected by its scheduled arrival."""
+        arrival = now_et() - timedelta(minutes=3)
+        stop = JourneyStop(
+            station_code="PHR",
+            stop_sequence=2,
+            scheduled_arrival=arrival,
+            scheduled_departure=arrival,
+            updated_departure=arrival + timedelta(minutes=1),
+        )
+        assert _projected_pass_time(stop) == arrival
+
+    def test_origin_uses_its_departure_estimate(self):
+        """The origin has no scheduled_arrival; its live departure estimate wins.
+
+        Returning None here is what made every departed-stop fallback stamp
+        the origin with ``now``, which the ordering repair then moved onto the
+        next stop's time.
+        """
+        anchor = now_et() - timedelta(minutes=6)
+        estimate = anchor + timedelta(minutes=1)
+        origin = JourneyStop(
+            station_code="PNK",
+            stop_sequence=1,
+            scheduled_arrival=None,
+            scheduled_departure=anchor,
+            updated_departure=estimate,
+        )
+        result = _projected_pass_time(origin)
+        print(f"origin anchor={anchor} estimate={estimate} projected={result}")
+        assert result == estimate
+
+    def test_origin_without_estimate_falls_back_to_anchor(self):
+        """With no averaged estimate the discovery anchor is the projection."""
+        anchor = now_et() - timedelta(minutes=6)
+        origin = JourneyStop(
+            station_code="PNK",
+            stop_sequence=1,
+            scheduled_departure=anchor,
+        )
+        assert _projected_pass_time(origin) == anchor
+
+    def test_stop_with_no_times_projects_nothing(self):
+        """No time at all leaves callers to choose their own fallback."""
+        assert _projected_pass_time(JourneyStop(station_code="PNK")) is None
