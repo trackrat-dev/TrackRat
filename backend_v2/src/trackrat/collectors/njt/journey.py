@@ -27,6 +27,7 @@ from trackrat.collectors.njt.refresh_outcome import (
 from trackrat.config.stations import get_station_name
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
 from trackrat.utils.locks import acquire_njt_journey_lock
 from trackrat.utils.sanitize import sanitize_track
@@ -144,7 +145,10 @@ def normalize_njt_stop_times(
     NJT API field semantics differ between origin and intermediate stops:
 
     At ORIGIN station:
-    - TIME = Original scheduled departure time (immutable)
+    - TIME = an earlier fixed time, NOT reliably the scheduled departure: when
+      SCHED_DEP_DATE is absent it runs 11-26 min ahead of the timetable for
+      some trains (issue #2041). Resolve the origin's schedule with
+      ``JourneyCollector._origin_scheduled_departure``, not from this value.
     - DEP_TIME = Actual/updated departure time (changes with delays)
 
     At INTERMEDIATE stops:
@@ -200,6 +204,45 @@ class JourneyCollector:
             njt_client: NJ Transit API client
         """
         self.njt_client = njt_client
+        self._gtfs_service = GTFSService()
+
+    async def _origin_scheduled_departure(
+        self,
+        session: AsyncSession,
+        journey: TrainJourney,
+        origin_stop: NJTransitStopData,
+    ) -> datetime | None:
+        """Scheduled departure at the train's origin (issue #2041).
+
+        SCHED_DEP_DATE is authoritative when present. getTrainStopList often
+        omits it at the origin, and the origin's TIME is then not the
+        schedule: it runs a fixed 11-26 minutes early for a given train
+        (5719 NP 09:41 vs 10:02, 3855 NY 15:04 vs 15:30). Storing it made every
+        later collection fail ``_is_same_journey`` against the true DEP_TIME.
+        The NJT GTFS static schedule is used instead, and TIME only when GTFS
+        has no trip for this train number stopping at the origin.
+        """
+        if origin_stop.SCHED_DEP_DATE:
+            return parse_njt_time(origin_stop.SCHED_DEP_DATE)
+        if origin_stop.STATION_2CHAR and journey.train_id and journey.journey_date:
+            gtfs_departure = (
+                await self._gtfs_service.get_scheduled_departure_at_station(
+                    session,
+                    "NJT",
+                    journey.train_id,
+                    journey.journey_date,
+                    origin_stop.STATION_2CHAR,
+                )
+            )
+            if gtfs_departure:
+                return gtfs_departure
+        logger.debug(
+            "origin_schedule_not_in_gtfs",
+            train_id=journey.train_id,
+            journey_date=str(journey.journey_date),
+            origin=origin_stop.STATION_2CHAR,
+        )
+        return parse_njt_time(origin_stop.TIME) if origin_stop.TIME else None
 
     async def _expire_old_journeys(self, session: AsyncSession) -> None:
         """Expire stale incomplete NJT journeys to clean up the database.
@@ -944,15 +987,11 @@ class JourneyCollector:
                 # Reset complete journey flag so future validations are more lenient
                 journey.has_complete_journey = False
 
-            # Update scheduled departure from immutable schedule fields.
-            # At origin: TIME = original schedule, DEP_TIME = actual departure.
-            # SCHED_DEP_DATE is the most reliable source; TIME is the fallback.
-            # DEP_TIME is the actual departure and should NOT be used here.
-            sched_dep_candidate = None
-            if first_stop.SCHED_DEP_DATE:
-                sched_dep_candidate = parse_njt_time(first_stop.SCHED_DEP_DATE)
-            elif first_stop.TIME:
-                sched_dep_candidate = parse_njt_time(first_stop.TIME)
+            # Update scheduled departure from the immutable schedule. DEP_TIME
+            # is the live departure at the origin and must NOT be used here.
+            sched_dep_candidate = await self._origin_scheduled_departure(
+                session, journey, first_stop
+            )
 
             if sched_dep_candidate:
                 old_departure = journey.scheduled_departure
@@ -1162,7 +1201,16 @@ class JourneyCollector:
             # normalized values are live estimates at intermediate stops,
             # which drift as NJT revises predictions.
             best_scheduled_arrival = sched_arr or normalized["scheduled_arrival"]
-            best_scheduled_departure = sched_dep or normalized["scheduled_departure"]
+            if is_origin:
+                # The origin's normalized value is TIME, which is not the
+                # schedule there when SCHED_DEP_DATE is absent (issue #2041).
+                best_scheduled_departure = await self._origin_scheduled_departure(
+                    session, journey, stop_data
+                )
+            else:
+                best_scheduled_departure = (
+                    sched_dep or normalized["scheduled_departure"]
+                )
 
             # Find existing stop or create new
             stmt = select(JourneyStop).where(
@@ -1218,13 +1266,13 @@ class JourneyCollector:
                         station=stop_data.STATION_2CHAR,
                         is_origin=is_origin,
                         scheduled_arrival=(
-                            normalized["scheduled_arrival"].isoformat()
-                            if normalized["scheduled_arrival"]
+                            best_scheduled_arrival.isoformat()
+                            if best_scheduled_arrival
                             else None
                         ),
                         scheduled_departure=(
-                            normalized["scheduled_departure"].isoformat()
-                            if normalized["scheduled_departure"]
+                            best_scheduled_departure.isoformat()
+                            if best_scheduled_departure
                             else None
                         ),
                     )

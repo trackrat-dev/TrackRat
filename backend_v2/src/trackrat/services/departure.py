@@ -413,6 +413,44 @@ async def _stamp_refresh_after_rollback(
         )
 
 
+def apply_njt_board_endpoints(
+    journey: TrainJourney, stops_data: list[dict[str, Any]]
+) -> None:
+    """Set origin, terminal and their scheduled times from a board's STOPS.
+
+    Uses the immutable SCHED_*_DATE fields over TIME/DEP_TIME, which have
+    inverted semantics and live-updating behavior at intermediate stops.
+
+    The origin's TIME is not its schedule either (issue #2041): for some trains
+    it runs a fixed 11-26 minutes early. The collector resolves the origin from
+    GTFS, so writing TIME here on every refresh would fight it — each reversal
+    resets has_complete_journey. TIME is used only when the board moves the
+    origin, i.e. when the stored departure belongs to a placeholder station
+    (discovery's), so it is no worse than what it replaces.
+    """
+    first_stop = stops_data[0]
+    last_stop = stops_data[-1]
+
+    first_station = first_stop.get("STATION_2CHAR")
+    origin_moved = bool(first_station) and first_station != journey.origin_station_code
+    if first_station:
+        journey.origin_station_code = first_station
+    if last_station := last_stop.get("STATION_2CHAR"):
+        journey.terminal_station_code = last_station
+
+    sched_dep = first_stop.get("SCHED_DEP_DATE") or (
+        first_stop.get("TIME") if origin_moved else None
+    )
+    if sched_dep:
+        journey.scheduled_departure = parse_njt_time(sched_dep)
+
+    # At terminal: SCHED_DEP_DATE (immutable), only if not already set
+    if journey.scheduled_arrival is None:
+        sched_arr = last_stop.get("SCHED_DEP_DATE") or last_stop.get("SCHED_ARR_DATE")
+        if sched_arr:
+            journey.scheduled_arrival = parse_njt_time(sched_arr)
+
+
 class DepartureService:
     """Service for handling departure queries and processing."""
 
@@ -1824,34 +1862,7 @@ class DepartureService:
                                     )
                                 promoted_count += 1
 
-                            # Update origin/terminal/scheduled times from stops.
-                            # Use immutable schedule fields (SCHED_*_DATE) over
-                            # TIME/DEP_TIME which have inverted semantics and
-                            # live-updating behavior at intermediate stops.
-                            first_stop = stops_data[0]
-                            last_stop = stops_data[-1]
-
-                            if first_station := first_stop.get("STATION_2CHAR"):
-                                journey.origin_station_code = first_station
-                            if last_station := last_stop.get("STATION_2CHAR"):
-                                journey.terminal_station_code = last_station
-
-                            # At origin: SCHED_DEP_DATE or TIME (schedule)
-                            sched_dep = first_stop.get(
-                                "SCHED_DEP_DATE"
-                            ) or first_stop.get("TIME")
-                            if sched_dep:
-                                journey.scheduled_departure = parse_njt_time(sched_dep)
-
-                            # At terminal: SCHED_DEP_DATE (immutable), only if not already set
-                            if journey.scheduled_arrival is None:
-                                sched_arr = last_stop.get(
-                                    "SCHED_DEP_DATE"
-                                ) or last_stop.get("SCHED_ARR_DATE")
-                                if sched_arr:
-                                    journey.scheduled_arrival = parse_njt_time(
-                                        sched_arr
-                                    )
+                            apply_njt_board_endpoints(journey, stops_data)
 
                         if not stops_data:
                             empty_stops_count += 1

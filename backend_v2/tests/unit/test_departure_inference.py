@@ -57,6 +57,9 @@ class TestDepartureInference:
         mock_result.scalar_one_or_none.return_value = None
         mock_result.fetchone.return_value = None
         mock_result.fetchall.return_value = []
+        # Direct .all() calls: no GTFS services, so an origin without
+        # SCHED_DEP_DATE falls back to TIME (issue #2041).
+        mock_result.all.return_value = []
 
         session.execute = AsyncMock(return_value=mock_result)
 

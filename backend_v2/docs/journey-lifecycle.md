@@ -65,9 +65,17 @@ of NJT's `TIME` / `DEP_TIME` fields, whose meaning depends on stop position
 
 | Stop position | `TIME` → `updated_arrival` | `DEP_TIME` → `updated_departure` |
 |---|---|---|
-| **Origin** | original schedule (immutable) | **live departure estimate — moves with delays** |
+| **Origin** | an earlier fixed time — **not** reliably the schedule (#2041) | **live departure estimate — moves with delays** |
 | **Intermediate** | **live arrival estimate — moves with delays** | original schedule (immutable) |
 | **Terminal** | **live arrival estimate** | usually absent; when present it can be a **later turnaround departure** (#1492) |
+
+`getTrainStopList` often omits `SCHED_DEP_DATE` at the origin. The origin's
+`TIME` is then not its scheduled departure — it runs a fixed 11–26 minutes
+ahead of the timetable for a given train (5719 NP 09:41 vs 10:02, 3855 NY 15:04
+vs 15:30). Storing it made every later collection fail `_is_same_journey`
+against the true `DEP_TIME` and locked ~160 trains a week out of collection
+(#2041). `JourneyCollector._origin_scheduled_departure` resolves the origin from
+`SCHED_DEP_DATE`, then the NJT GTFS static schedule, and only then `TIME`.
 
 `SCHED_DEP_DATE` / `SCHED_ARR_DATE` are the immutable schedule everywhere —
 always prefer them for schedule-to-schedule comparisons (#1496: comparing

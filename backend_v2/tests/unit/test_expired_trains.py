@@ -114,6 +114,8 @@ async def test_api_error_count_reset_on_success():
     mock_result_generic.fetchall = Mock(
         return_value=[]
     )  # fetchall should return empty list
+    # No GTFS services: an origin without SCHED_DEP_DATE falls back to TIME (#2041)
+    mock_result_generic.all = Mock(return_value=[])
 
     # For scalars(), return a mock that directly returns an empty list (not awaitable)
     scalars_mock = Mock()
