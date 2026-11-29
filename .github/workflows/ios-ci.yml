@@ -85,28 +85,41 @@ jobs:
           echo "Selected simulator: $NAME ($UDID)"
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
 
-      # Boot the chosen device up front, in its own time box, and test on it alone
-      # (issue #2042). Left to itself, xcodebuild clones the device per parallel
-      # test runner and cold-boots each clone mid-test; on a clone that is still
-      # settling, UNUserNotificationCenter.notificationSettings() did not return for
-      # 8-17 minutes (NotificationPermissionServiceTests), which pushed the job past
-      # its timeout. bootstatus -b boots the device and waits until it has finished.
+      # Compile before the simulator is up: a freshly booted simulator keeps the
+      # CPU busy for a while, and booting it first more than doubled compile time
+      # (9 -> 23 min) on the first attempt at #2042.
+      - name: Build for testing
+        working-directory: ios
+        run: |
+          xcodebuild build-for-testing \
+            -scheme TrackRat \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      # Boot the chosen device in its own time box and test on it alone (issue
+      # #2042). Left to itself, xcodebuild clones the device per parallel test
+      # runner and cold-boots each clone mid-test; on a clone still settling,
+      # UNUserNotificationCenter.notificationSettings() took 8-17 minutes to return
+      # (NotificationPermissionServiceTests), pushing the job past its timeout.
+      # bootstatus -b boots the device and waits until it has finished.
       - name: Boot simulator
         timeout-minutes: 15
         run: time xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
 
-      - name: Build and test
+      # The simulator is shut down afterwards so it doesn't slow the device build.
+      - name: Test
         working-directory: ios
         run: |
-          xcodebuild test \
+          xcodebuild test-without-building \
             -scheme TrackRat \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -parallel-testing-enabled NO \
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 300 \
             -derivedDataPath DerivedData \
-            -resultBundlePath TestResults.xcresult \
-            CODE_SIGNING_ALLOWED=NO
+            -resultBundlePath TestResults.xcresult
+          xcrun simctl shutdown "${{ steps.sim.outputs.udid }}"
 
       # The app's Info.plist deliberately carries no MinimumOSVersion so the shipped
       # value can only come from IPHONEOS_DEPLOYMENT_TARGET (issue #389). Assert the
