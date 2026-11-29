@@ -460,6 +460,17 @@ def test_indexer_classifies_each_line_of_a_multi_clause_alert(tmp_path: Path) ->
             ),
             {"4": "S626", "5": ""},
         ),
+        # Two lines closed at different stations in one alert: the stop list
+        # does not say whose stop is whose, so neither row claims one.
+        (
+            _subway_alert(
+                "In Manhattan, no [4] at 86 St and no [6] at 125 St",
+                "4",
+                "6",
+                stop_ids=["626", "621"],
+            ),
+            {"4": "", "6": ""},
+        ),
         # A segment suspension lists every stop it covers; those are not
         # station closures, and suspension is already marked in its own column.
         (

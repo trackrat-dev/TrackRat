@@ -220,6 +220,9 @@ station_system() {
 # other row. It comes from the alert's `affected_stop_ids`, never from the
 # station name in the text. TrackRat subway codes are "S" + the GTFS parent
 # stop id (config/stations/subway.py), and MTA names stations by parent id.
+# The API lists an alert's stops without saying which line each belongs to, so
+# an alert closing stations to two lines fills neither row: a miss keeps the
+# check strict, while a wrong attribution would hide a real empty search.
 # One station closure never excuses a line. It only lets a transfer pair whose
 # own origin or destination is closed count that line as down for the pair
 # (required_legs_note, issue #2008).
@@ -252,15 +255,14 @@ for alert in alerts:
     if alert.get("alert_type") != "planned_work" or not active(alert):
         continue
     text = " ".join((alert.get("header_text") or "").split())
+    closure_lines = set(re.findall(r"\bno \[(\w+)\] at\b", text, re.IGNORECASE))
     for route_id in alert.get("affected_route_ids") or []:
         line = re.escape(f"[{route_id}]")
         suspended = re.search(
             rf"\bno {line} between|{line} (?:is|are) suspended", text, re.IGNORECASE
         )
         closed_stops = ""
-        if alert.get("data_source") == "SUBWAY" and re.search(
-            rf"\bno {line} at\b", text, re.IGNORECASE
-        ):
+        if alert.get("data_source") == "SUBWAY" and closure_lines == {route_id}:
             closed_stops = " ".join(
                 f"S{stop_id}" for stop_id in alert.get("affected_stop_ids") or []
             )
