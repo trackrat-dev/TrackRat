@@ -84,6 +84,21 @@ MATCH_TOLERANCE_MINUTES = 5
 SAME_TRAIN_TOLERANCE_MINUTES = 2
 
 
+def _projected_pass_time(stop: JourneyStop) -> datetime | None:
+    """When the train is projected to pass ``stop``, for inferring a passed stop.
+
+    Every stop but the origin is projected by its ``scheduled_arrival``. The
+    origin has no arrival side — the train starts there — so its projection is
+    the departure: the averaged estimate ``_recompute_stop_times`` keeps in
+    ``updated_departure`` until the stop departs, else the discovery anchor.
+    Reading ``scheduled_arrival`` alone left the origin with nothing, so the
+    departed-stop fallbacks stamped it with ``now`` and the ordering repair then
+    dragged it onto the next stop's time — every departed PATH train showed its
+    origin departure one segment late and lost its first segment (#2043).
+    """
+    return stop.scheduled_arrival or stop.updated_departure or stop.scheduled_departure
+
+
 def _minutes_apart(first: datetime, second: datetime) -> float:
     """Absolute difference between two datetimes in minutes, timezone-safe."""
     return abs(safe_datetime_subtract(first, second).total_seconds()) / 60
@@ -1502,8 +1517,9 @@ class PathCollector:
 
         This method ensures all departed stops have times in ascending order.
         If a stop has an arrival time LATER than a subsequent stop's arrival,
-        it's corrected to use the scheduled time — or, when that schedule is
-        itself in the future, the following stop's time (#1701).
+        it's corrected to its projected pass time — or, when that projection is
+        itself in the future (#1701) or still later than the following stop,
+        the following stop's time.
 
         Args:
             stops: List of journey stops (will be modified in place)
@@ -1540,13 +1556,18 @@ class PathCollector:
                 and normalize_to_et(current_time) > normalize_to_et(next_time)
             ):
                 # Current stop has a later time than next stop - impossible!
-                # Fix by using scheduled time for current stop. On mid-route
-                # discoveries the schedule is back-computed from a future
-                # prediction, so it can itself be in the future (#1701); fall
-                # back to the following stop's time, which is both known to be
-                # past and the bound this ordering fix exists to restore.
-                corrected = departed_stop_time(current.scheduled_arrival, now) or (
-                    next_time
+                # Fix by using the projected pass time for current stop. On
+                # mid-route discoveries it is back-computed from a future
+                # prediction, so it can itself be in the future (#1701), and a
+                # past projection can still be later than the following stop;
+                # either way fall back to the following stop's time, which is
+                # both known to be past and the bound this fix exists to restore.
+                projected = departed_stop_time(_projected_pass_time(current), now)
+                corrected = (
+                    projected
+                    if projected
+                    and normalize_to_et(projected) <= normalize_to_et(next_time)
+                    else next_time
                 )
                 logger.warning(
                     "path_fixing_out_of_order_time",
@@ -1650,7 +1671,9 @@ class PathCollector:
                     # prediction (#1701), and a future stamp would resurrect the
                     # row as boardable. Fall back to now, the tightest bound we
                     # know to be in the past.
-                    passed_at = departed_stop_time(stop.scheduled_arrival, now) or now
+                    passed_at = (
+                        departed_stop_time(_projected_pass_time(stop), now) or now
+                    )
                     stop.actual_arrival = passed_at
                     stop.actual_departure = passed_at
                     stop.departure_source = "sequential_inference"
@@ -1707,13 +1730,15 @@ class PathCollector:
                     and not stop.has_departed_station
                 ):
                     stop.has_departed_station = True
-                    # Use scheduled_arrival, not actual_arrival which may be wrong
-                    # (API can return future times for stations already passed).
-                    # scheduled_arrival is itself back-computed from a future
+                    # Use the projected pass time, not actual_arrival which may be
+                    # wrong (API can return future times for stations already
+                    # passed). The projection is itself back-computed from a future
                     # prediction on mid-route discoveries, so it can be future
                     # too — fall back to now rather than write a stamp the
                     # hide_departed upcoming branch would resurrect (#1701).
-                    passed_at = departed_stop_time(stop.scheduled_arrival, now) or now
+                    passed_at = (
+                        departed_stop_time(_projected_pass_time(stop), now) or now
+                    )
                     stop.actual_arrival = passed_at
                     stop.actual_departure = passed_at
                     stop.departure_source = "sequential_consistency"
