@@ -106,6 +106,13 @@ async def get_departures(
         ),
     ),
     limit: int = Query(50, le=1000, description="Maximum results"),
+    schedule_only: bool = Query(
+        False,
+        description=(
+            "Serve the GTFS static timetable for the date (including trains "
+            "already departed) instead of live data, as future dates always are"
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> DeparturesResponse:
     """Get upcoming train departures from a station, optionally filtered by destination.
@@ -143,7 +150,11 @@ async def get_departures(
     # departures cache — and its data_sources superset fallback — never serves
     # unfiltered rows for a line query (issue #1567 / PR #1585 review).
     use_cache = (
-        date is None and time_from is None and time_to is None and not line_codes
+        date is None
+        and time_from is None
+        and time_to is None
+        and not line_codes
+        and not schedule_only
     )
 
     if use_cache:
@@ -226,6 +237,7 @@ async def get_departures(
         hide_departed,
         source_list,
         line_codes=line_codes,
+        schedule_only=schedule_only,
     )
 
     if use_cache:
