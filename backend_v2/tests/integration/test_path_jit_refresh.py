@@ -89,9 +89,9 @@ async def _discover(
             .order_by(TrainJourney.scheduled_departure)
         )
     ).all()
-    assert len(journeys) == len(arrivals), (
-        f"expected one journey per sighting, got {[j.train_id for j in journeys]}"
-    )
+    assert len(journeys) == len(
+        arrivals
+    ), f"expected one journey per sighting, got {[j.train_id for j in journeys]}"
     return list(journeys)
 
 
