@@ -83,6 +83,29 @@ _NJT_REFRESH_LOAD_OPTIONS = (
     selectinload(TrainJourney.progress_snapshots),
 )
 
+
+def _stale_njt_station_conditions(
+    station_code: str, target_date: date, cutoff_time: datetime
+) -> list[Any]:
+    """Filter for active stale NJT journeys stopping at ``station_code``.
+
+    Includes ``target_date - 1`` alongside ``target_date`` because
+    cross-midnight runs carry their origin's service date and are still in
+    progress after midnight (issue #2066, docs/journey-lifecycle.md §3).
+    Bounded to those two dates so historical rows are never scanned.
+    """
+    return [
+        JourneyStop.station_code.in_(expand_station_codes(station_code)),
+        TrainJourney.data_source == "NJT",
+        TrainJourney.journey_date >= target_date - timedelta(days=1),
+        TrainJourney.journey_date <= target_date,
+        TrainJourney.last_updated_at < cutoff_time,
+        TrainJourney.is_expired.is_not(True),
+        TrainJourney.is_completed.is_not(True),
+        TrainJourney.is_cancelled.is_not(True),
+    ]
+
+
 # How far past the last real-time PATH departure GTFS rows stay suppressed.
 # Absorbs the origin back-calculation jitter in PATH train IDs (the origin
 # departure is derived from an integer-minute RidePATH arrival minus GTFS
@@ -1793,13 +1816,9 @@ class DepartureService:
             .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
             .where(
                 and_(
-                    JourneyStop.station_code.in_(expand_station_codes(station_code)),
-                    TrainJourney.data_source == "NJT",
-                    TrainJourney.journey_date == target_date,
-                    TrainJourney.last_updated_at < cutoff_time,
-                    TrainJourney.is_expired.is_not(True),
-                    TrainJourney.is_completed.is_not(True),
-                    TrainJourney.is_cancelled.is_not(True),
+                    *_stale_njt_station_conditions(
+                        station_code, target_date, cutoff_time
+                    )
                 )
             )
             .limit(1)
@@ -1852,13 +1871,9 @@ class DepartureService:
             .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
             .where(
                 and_(
-                    JourneyStop.station_code.in_(expand_station_codes(station_code)),
-                    TrainJourney.data_source == "NJT",
-                    TrainJourney.journey_date == target_date,
-                    TrainJourney.last_updated_at < cutoff_time,
-                    TrainJourney.is_expired.is_not(True),
-                    TrainJourney.is_completed.is_not(True),
-                    TrainJourney.is_cancelled.is_not(True),
+                    *_stale_njt_station_conditions(
+                        station_code, target_date, cutoff_time
+                    )
                 )
             )
             .limit(1)
@@ -1938,7 +1953,10 @@ class DepartureService:
                             continue
 
                         journey = njt_row_for_board_item(
-                            journeys_by_id.get(train_id, []), train_data, today
+                            journeys_by_id.get(train_id, []),
+                            train_data,
+                            today,
+                            station_code=station_code,
                         )
                         if not journey:
                             if not is_amtrak_train(train_id):
@@ -2046,23 +2064,18 @@ class DepartureService:
             # scheduled departure time won't be refreshed by the bulk update above.
             # For these, we use getTrainStopList which works for any train.
             #
-            # CRITICAL: Filter by target_date to avoid loading historical data.
-            # Without this, we'd load all stale journeys going back days/weeks,
-            # causing OOM at busy stations like NY Penn.
+            # CRITICAL: Bound to {target_date - 1, target_date} via
+            # _stale_njt_station_conditions so yesterday-dated cross-midnight
+            # runs still in progress after midnight are refreshed without
+            # scanning historical weeks (issue #2066).
             remaining_stale_result = await db.execute(
                 select(TrainJourney)
                 .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
                 .where(
                     and_(
-                        JourneyStop.station_code.in_(
-                            expand_station_codes(station_code)
-                        ),
-                        TrainJourney.data_source == "NJT",
-                        TrainJourney.journey_date == target_date,
-                        TrainJourney.last_updated_at < cutoff_time,
-                        TrainJourney.is_expired.is_not(True),
-                        TrainJourney.is_completed.is_not(True),
-                        TrainJourney.is_cancelled.is_not(True),
+                        *_stale_njt_station_conditions(
+                            station_code, target_date, cutoff_time
+                        )
                     )
                 )
                 .options(*_NJT_REFRESH_LOAD_OPTIONS)
