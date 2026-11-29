@@ -509,6 +509,12 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
     2. Stop has no actuals but scheduled_arrival + grace period < now -> departed
     3. Sequential consistency: if stop N departed, all stops before N must have too
 
+    A stop whose actual (the collectors' live estimate) is still in the future
+    has not been reached, however late it runs against the timetable, so path 2
+    never overrides it. Otherwise a late train's terminal reads as departed at
+    its *scheduled* time and ``check_journey_completed`` freezes the journey
+    while the train is still running (issue #2001).
+
     Args:
         stops: Journey stops sorted by stop_sequence (or creation order).
         now: Current time (timezone-aware, Eastern).
@@ -529,7 +535,7 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
                     max_departed_sequence = max(
                         max_departed_sequence, stop.stop_sequence
                     )
-                continue
+            continue
 
         # Path B: no actual times, but scheduled time + grace period has passed
         if not stop.has_departed_station and stop.scheduled_arrival:
