@@ -2142,6 +2142,17 @@ class DepartureService:
 
             assert stop is not None
 
+            # Number every stop by its position in the board's STOPS list, not
+            # just the ones inserted above (issue #2006). The board is NJT's
+            # complete, ordered stop list (the caller takes origin, terminal and
+            # stops_count from it). Numbering only the inserted stops mixed board
+            # positions with an older, shorter getTrainStopList's numbering, so
+            # each inserted stop tied an existing one and sorted after it.
+            # Board order rather than _resequence_stops: inserted stops can lack
+            # scheduled times, and a time sort keys those on live estimates,
+            # which misplaces them later on a delayed train.
+            stop.stop_sequence = i
+
             # Update scheduled times from immutable SCHED_*_DATE fields.
             # Only set if not already populated (preserves schedule-collector values).
             # TIME/DEP_TIME have inverted semantics at origin vs intermediate and
