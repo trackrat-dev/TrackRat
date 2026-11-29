@@ -100,6 +100,38 @@ async def _seed_gtfs_5719(db) -> None:
     await db.flush()
 
 
+async def _seed_extra_5719_trip(db, trip_id: str, stops: list[tuple[str, str]]):
+    """Another active trip carrying train number 5719 (train_id isn't unique)."""
+    route_id = await db.scalar(
+        GTFSRoute.__table__.select()
+        .where(GTFSRoute.route_id == "RARV")
+        .with_only_columns(GTFSRoute.id)
+    )
+    trip = GTFSTrip(
+        data_source="NJT",
+        trip_id=trip_id,
+        route_id=route_id,
+        service_id="ALL",
+        trip_headsign="High Bridge",
+        train_id="5719",
+        direction_id=1,
+    )
+    db.add(trip)
+    await db.flush()
+    for seq, (code, clock) in enumerate(stops, start=1):
+        db.add(
+            GTFSStopTime(
+                trip_id=trip.id,
+                stop_sequence=seq,
+                gtfs_stop_id=code,
+                station_code=code,
+                arrival_time=clock,
+                departure_time=clock,
+            )
+        )
+    await db.flush()
+
+
 def _stop_list(origin_sched_dep_date: str | None = None) -> NJTransitTrainData:
     """getTrainStopList for 5719 as production returned it (no SCHED_DEP_DATE).
 
@@ -219,6 +251,51 @@ class TestGetScheduledDepartureAtStation:
         )
         assert result is None, f"calendar does not cover {outside}, got {result}"
 
+    @pytest.mark.asyncio
+    async def test_duplicate_train_number_trip_off_station_is_ignored(self, db_session):
+        """A same-numbered trip that skips NP must not hide the one that calls there.
+
+        Picking a trip by train number before filtering by station depends on
+        unordered row order; filtering inside the trip match does not.
+        """
+        GTFSService._service_id_cache.clear()
+        await _seed_gtfs_5719(db_session)
+        await _seed_extra_5719_trip(
+            db_session, "trip-5719-short", [("RL", "10:30:00"), ("HG", "11:40:00")]
+        )
+        result = await GTFSService().get_scheduled_departure_at_station(
+            db_session, "NJT", "5719", SERVICE_DATE, "NP"
+        )
+        print(f"\nGTFS 5719 @ NP with an off-station duplicate trip: {result}")
+        assert result == _et("10:02:00")
+
+    @pytest.mark.asyncio
+    async def test_conflicting_trips_at_station_return_none(self, db_session):
+        """Two active 5719 trips disagreeing at NP: no time is trusted."""
+        GTFSService._service_id_cache.clear()
+        await _seed_gtfs_5719(db_session)
+        await _seed_extra_5719_trip(
+            db_session, "trip-5719-alt", [("NP", "10:20:00"), ("HG", "11:58:00")]
+        )
+        result = await GTFSService().get_scheduled_departure_at_station(
+            db_session, "NJT", "5719", SERVICE_DATE, "NP"
+        )
+        print(f"\nGTFS 5719 @ NP with conflicting trips: {result}")
+        assert result is None, f"10:02 vs 10:20 is ambiguous, got {result}"
+
+    @pytest.mark.asyncio
+    async def test_identical_duplicate_trips_resolve(self, db_session):
+        """Duplicate trips that agree at NP (e.g. split service ids) still resolve."""
+        GTFSService._service_id_cache.clear()
+        await _seed_gtfs_5719(db_session)
+        await _seed_extra_5719_trip(
+            db_session, "trip-5719-dup", [("NP", "10:02:00"), ("HG", "11:40:00")]
+        )
+        result = await GTFSService().get_scheduled_departure_at_station(
+            db_session, "NJT", "5719", SERVICE_DATE, "NP"
+        )
+        assert result == _et("10:02:00")
+
 
 class TestOriginScheduleFromGtfs:
     @pytest.mark.asyncio
@@ -268,6 +345,35 @@ class TestOriginScheduleFromGtfs:
         result = await collector._is_same_journey(db_session, journey, _stop_list())
         print(f"daytime identity check without GTFS: {result}")
         assert result is JourneyMatchResult.DEPARTURE_TIME_MISMATCH
+
+    @pytest.mark.asyncio
+    async def test_gtfs_from_wrong_service_day_falls_back_to_origin_time(
+        self, db_session, collector
+    ):
+        """A GTFS time a day off TIME is rejected rather than stored.
+
+        Models an after-midnight departure resolved against the wrong service
+        day: the only active 5719 trip calls at NP at 34:02 (10:02 the next
+        day). Storing it would put the schedule 24h from DEP_TIME and lock the
+        train out, so TIME is kept as before the GTFS lookup existed.
+        """
+        GTFSService._service_id_cache.clear()
+        await _seed_gtfs_5719(db_session)
+        await db_session.execute(
+            GTFSStopTime.__table__.update()
+            .where(GTFSStopTime.station_code == "NP")
+            .values(departure_time="34:02:00", arrival_time="34:02:00")
+        )
+        journey = await _seed_journey(db_session)
+
+        origin_sched = await _overnight_collection(
+            db_session, collector, journey, _stop_list()
+        )
+
+        assert journey.scheduled_departure == _et(
+            "09:41:15"
+        ), "a GTFS time 24h from TIME must not be stored as the schedule"
+        assert origin_sched == _et("09:41:15")
 
     @pytest.mark.asyncio
     async def test_sched_dep_date_takes_precedence_over_gtfs(

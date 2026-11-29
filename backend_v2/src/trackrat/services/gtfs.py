@@ -3291,28 +3291,39 @@ class GTFSService:
 
         Returns:
             The scheduled departure, or None when no active trip for that train
-            number on ``target_date`` stops at ``station_code``.
+            number on ``target_date`` stops at ``station_code``, or when active
+            trips disagree on the time there. ``GTFSTrip.train_id`` is not
+            unique, so the station filter runs in the same query as the trip
+            match rather than after picking an arbitrary trip.
         """
         service_ids = await self.get_active_service_ids(db, data_source, target_date)
         if not service_ids:
             return None
-        trip_row = await self._find_trip_in_source(
-            db, train_id, data_source, service_ids, "train_id"
-        )
-        if not trip_row:
-            return None
-        departure_time = await db.scalar(
+        result = await db.execute(
             select(GTFSStopTime.departure_time)
+            .join(GTFSTrip, GTFSStopTime.trip_id == GTFSTrip.id)
             .where(
-                GTFSStopTime.trip_id == trip_row.id,
+                GTFSTrip.data_source == data_source,
+                GTFSTrip.service_id.in_(service_ids),
+                GTFSTrip.train_id == train_id,
                 GTFSStopTime.station_code == station_code,
+                GTFSStopTime.departure_time.is_not(None),
             )
-            .order_by(GTFSStopTime.stop_sequence)
-            .limit(1)
+            .distinct()
         )
-        if not departure_time:
+        departure_times = list(result.scalars().all())
+        if len(departure_times) != 1:
+            if departure_times:
+                logger.warning(
+                    "gtfs_station_departure_ambiguous",
+                    data_source=data_source,
+                    train_id=train_id,
+                    target_date=str(target_date),
+                    station_code=station_code,
+                    departure_times=sorted(departure_times),
+                )
             return None
-        return self._parse_gtfs_time(departure_time, target_date, data_source)
+        return self._parse_gtfs_time(departure_times[0], target_date, data_source)
 
     async def _resolve_subway_static_trip_id(
         self,

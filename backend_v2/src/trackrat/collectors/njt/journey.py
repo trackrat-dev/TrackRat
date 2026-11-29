@@ -50,6 +50,12 @@ from trackrat.utils.train import (
 
 logger = get_logger(__name__)
 
+# Furthest a GTFS origin departure may sit from the origin's TIME and still be
+# trusted as this run's schedule (issue #2041). TIME runs up to ~26 min ahead of
+# the timetable and moves later with a delay; a trip from the wrong service day
+# is ~24h off.
+ORIGIN_GTFS_MAX_OFFSET = timedelta(hours=3)
+
 
 class JourneyMatchResult(Enum):
     """Outcome of validating an NJT API response against a stored journey row.
@@ -220,10 +226,15 @@ class JourneyCollector:
         (5719 NP 09:41 vs 10:02, 3855 NY 15:04 vs 15:30). Storing it made every
         later collection fail ``_is_same_journey`` against the true DEP_TIME.
         The NJT GTFS static schedule is used instead, and TIME only when GTFS
-        has no trip for this train number stopping at the origin.
+        has no trip for this train number stopping at the origin, or when the
+        GTFS time is more than ORIGIN_GTFS_MAX_OFFSET from TIME. That bound
+        rejects a trip from the wrong service day (an after-midnight departure
+        filed as 24:xx under the previous day resolves a day off), which would
+        lock the train out exactly as the early TIME does.
         """
         if origin_stop.SCHED_DEP_DATE:
             return parse_njt_time(origin_stop.SCHED_DEP_DATE)
+        live_time = parse_njt_time(origin_stop.TIME) if origin_stop.TIME else None
         if origin_stop.STATION_2CHAR and journey.train_id and journey.journey_date:
             gtfs_departure = (
                 await self._gtfs_service.get_scheduled_departure_at_station(
@@ -234,15 +245,28 @@ class JourneyCollector:
                     origin_stop.STATION_2CHAR,
                 )
             )
-            if gtfs_departure:
+            if gtfs_departure and (
+                live_time is None
+                or abs(gtfs_departure - live_time) <= ORIGIN_GTFS_MAX_OFFSET
+            ):
                 return gtfs_departure
+            if gtfs_departure:
+                logger.warning(
+                    "origin_schedule_gtfs_implausible",
+                    train_id=journey.train_id,
+                    journey_date=str(journey.journey_date),
+                    origin=origin_stop.STATION_2CHAR,
+                    gtfs_departure=gtfs_departure.isoformat(),
+                    origin_time=live_time.isoformat() if live_time else None,
+                )
+                return live_time
         logger.debug(
             "origin_schedule_not_in_gtfs",
             train_id=journey.train_id,
             journey_date=str(journey.journey_date),
             origin=origin_stop.STATION_2CHAR,
         )
-        return parse_njt_time(origin_stop.TIME) if origin_stop.TIME else None
+        return live_time
 
     async def _expire_old_journeys(self, session: AsyncSession) -> None:
         """Expire stale incomplete NJT journeys to clean up the database.
