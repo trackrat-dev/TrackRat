@@ -78,6 +78,24 @@ def clear_implausible_track_memo():
     sanitize_module._implausible_track_warned.clear()
 
 
+@pytest.fixture(autouse=True)
+def reset_njt_upstream_cooldown():
+    """Reset the NJT client's process-global upstream-5xx cooldown around each test.
+
+    ``collectors.njt.client`` counts 5xx responses module-wide (issue #2007), so
+    any test that drives a few 5xx through ``_make_request`` would otherwise
+    leave the cooldown armed or open, and an unrelated later test calling the
+    client would be short-circuited depending on test order.
+    """
+    from trackrat.collectors.njt import client as njt_client_module
+
+    njt_client_module._njt_recent_5xx_times.clear()
+    njt_client_module._njt_cooldown_until = None
+    yield
+    njt_client_module._njt_recent_5xx_times.clear()
+    njt_client_module._njt_cooldown_until = None
+
+
 # Remove custom event_loop fixture to avoid deprecation warning
 # pytest-asyncio will provide the default one
 
