@@ -3675,6 +3675,9 @@ class SchedulerService:
                 task_name="route_history_cache_precompute",
                 minimum_interval_seconds=safe_interval,
                 task_func=do_cache_work,
+                # Up to 50 param sets x the 45s per-call cap (#2031) is ~37 min,
+                # all while holding this task's row lock (issue #1993).
+                timeout_seconds=calculate_task_timeout(5),
             )
 
             if not executed:

@@ -33,11 +33,12 @@ async def _create_journey(
     data_source: str = "NJT",
     line_code: str = "NE",
     line_name: str = "Northeast Corridor",
+    journey_date: date = BASE_DATE,
 ) -> TrainJourney:
     """Create a real TrainJourney with JourneyStop records in the database."""
     journey = TrainJourney(
         train_id=train_id,
-        journey_date=BASE_DATE,
+        journey_date=journey_date,
         line_code=line_code,
         line_name=line_name,
         destination="Trenton",
@@ -2110,3 +2111,108 @@ class TestCancelledTrainsWithSubDayWindow:
 
         assert result["total_journeys"] == 1
         assert result["cancellation_rate"] == 100.0
+
+
+async def _create_month_partitions(db: AsyncSession, *months: tuple[int, int]) -> None:
+    """Give journey_stops real month partitions for the dates under test
+    (BASE_DATE is outside the rolling window, so it would land in DEFAULT)."""
+    from sqlalchemy import text
+
+    from trackrat.db.partitioning import create_partition_sql, get_partitioned_table
+
+    pt = get_partitioned_table("journey_stops")
+    for year, month in months:
+        await db.execute(text(create_partition_sql(pt, year, month)))
+    await db.commit()
+
+
+def _route_stops(day: date, depart_delay_min: int, arrive_delay_min: int) -> list[dict]:
+    depart = datetime(day.year, day.month, day.day, 8, 0, tzinfo=timezone.utc)
+    return [
+        {
+            "station_code": "NY",
+            "stop_sequence": 0,
+            "scheduled_departure": depart,
+            "actual_departure": depart + timedelta(minutes=depart_delay_min),
+            "track": "5",
+        },
+        {
+            "station_code": "TR",
+            "stop_sequence": 1,
+            "scheduled_arrival": depart + timedelta(hours=1),
+            "actual_arrival": depart + timedelta(hours=1, minutes=arrive_delay_min),
+        },
+    ]
+
+
+@pytest.mark.asyncio
+class TestJourneyStopsPartitionBounds:
+    """journey_stops is partitioned by journey_date; every stop lookup in the
+    route-stats query is bounded by the journey window (issue #1993)."""
+
+    async def test_window_spanning_month_boundary_reads_both_partitions(
+        self, db_session: AsyncSession
+    ):
+        """Journeys on both sides of a partition boundary contribute their
+        origin, destination and track stops; one just outside is excluded."""
+        await _create_month_partitions(db_session, (2025, 5), (2025, 6))
+        may_31, jun_1, jun_2 = date(2025, 5, 31), date(2025, 6, 1), date(2025, 6, 2)
+        await _create_journey(
+            db_session, "may", _route_stops(may_31, 0, 2), journey_date=may_31
+        )
+        await _create_journey(
+            db_session, "jun", _route_stops(jun_1, 10, 20), journey_date=jun_1
+        )
+        await _create_journey(
+            db_session, "out", _route_stops(jun_2, 60, 60), journey_date=jun_2
+        )
+        await db_session.commit()
+
+        result = await _calculate_route_stats_sql(
+            db=db_session,
+            data_source="NJT",
+            start_date=may_31,
+            end_date=jun_1,
+            from_codes=["NY"],
+            to_codes=["TR"],
+            cutoff_time=None,
+            now=datetime(2025, 6, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        print(f"stats across May/June boundary: {result}")
+
+        assert result["total_journeys"] == 2
+        # Destination stops from both partitions: one on time, one 20 min late.
+        assert result["on_time_percentage"] == 50.0
+        assert result["average_delay_minutes"] == 11.0
+        # Origin stops from both partitions: 0 and 10 min late departures.
+        assert result["average_departure_delay_minutes"] == 5.0
+        assert result["track_usage"] == {"5": 100}
+
+    async def test_reads_only_the_partitions_the_window_covers(
+        self, db_session: AsyncSession
+    ):
+        """The query must not touch partitions outside its journey window.
+
+        Before #1993 the origin EXISTS became a hash semi-join over every
+        partition's NY stops (all retained history) and each correlated
+        lookup probed every partition, DEFAULT included.
+        """
+        from tests.fixtures.partition_scans import journey_stops_partitions_read
+
+        await _create_month_partitions(db_session, (2025, 5), (2025, 6), (2025, 7))
+        for train_id, day in (
+            ("may", date(2025, 5, 20)),
+            ("jun", BASE_DATE),
+            ("jul", date(2025, 7, 10)),
+        ):
+            await _create_journey(
+                db_session, train_id, _route_stops(day, 1, 1), journey_date=day
+            )
+        await db_session.commit()
+
+        read, plan = await journey_stops_partitions_read(
+            db_session, lambda: _run_stats(db_session)
+        )
+        print(f"partitions read: {sorted(read)}\n{plan}")
+
+        assert read == {"journey_stops_y2025_m06"}
