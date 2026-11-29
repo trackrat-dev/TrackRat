@@ -40,6 +40,7 @@ from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.api_cache import (
     CONGESTION_PROVIDERS,
     ROUTE_HISTORY_CACHE_TTL_SECONDS,
+    ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS,
     ApiCacheService,
 )
 from trackrat.services.congestion import CongestionAnalyzer
@@ -163,8 +164,9 @@ async def get_route_history(
     # the resulting transaction corruption doesn't poison the request's
     # main session (which caused HTTP 500 via "Can't reconnect until
     # invalid transaction is rolled back" for BART/MBTA).
-    # The 45s timeout fires before the 60s command_timeout in engine.py,
-    # giving clean cancellation instead of DB-level abort.
+    # ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS fires before the engine's
+    # statement/command timeouts, giving clean cancellation instead of a
+    # DB-level abort.
     async with get_session() as history_db:
         response = await asyncio.wait_for(
             compute_route_history(
@@ -177,7 +179,7 @@ async def get_route_history(
                 lines,
                 highlight_train=highlight_train,
             ),
-            timeout=45.0,
+            timeout=ROUTE_HISTORY_COMPUTE_TIMEOUT_SECONDS,
         )
 
     # Store in cache (skip when highlight_train is provided)
