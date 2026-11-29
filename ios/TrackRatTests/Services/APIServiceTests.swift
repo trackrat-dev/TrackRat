@@ -174,6 +174,10 @@ class APIServiceTests: XCTestCase {
     /// whatever the device's time zone: 00:30 ET is still the previous evening
     /// in California, where a local-time formatter would name today's run.
     func testRegisterBodySendsTrainsJourneyDateAsEasternDay() throws {
+        let deviceTimeZone = NSTimeZone.default
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        defer { NSTimeZone.default = deviceTimeZone }
+
         let departure = try XCTUnwrap(Date.fromISO8601("2026-12-01T00:30:00"))
         let train = MockDataFactory.createMockTrainV2(trainId: "3830", departureTime: departure)
         XCTAssertEqual(train.journeyDate, departure)
