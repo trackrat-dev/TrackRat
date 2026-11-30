@@ -3394,6 +3394,21 @@ class TestMatchInOrder:
 
         assert _match_in_order(self._times(base, 0), self._times(base, 20), 5) == {}
 
+    def test_per_entry_tolerance_narrows_only_that_entry(self):
+        """A precisely known time cannot borrow the wide window.
+
+        Sightings at 4 and 8 against journeys at 0 and 4: under one 5-minute
+        window both pair, sliding 4 onto 0 and 8 onto 4. With 2 minutes for
+        the second sighting (a countdown at the origin), 8 has nothing within
+        reach, and 4 takes its own journey at zero separation.
+        """
+        base = now_et()
+        sightings = self._times(base, 4, 8)
+        journeys = self._times(base, 0, 4)
+
+        assert _match_in_order(sightings, journeys, 5) == {0: 0, 1: 1}
+        assert _match_in_order(sightings, journeys, [5, 2]) == {0: 1}
+
     def test_empty_inputs_pair_nothing(self):
         base = now_et()
 

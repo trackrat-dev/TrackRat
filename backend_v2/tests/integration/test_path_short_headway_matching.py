@@ -204,9 +204,15 @@ class TestDiscoveryDoesNotSwallowConsecutiveTrains:
         """Both trains slipping keeps them both matched, not one duplicated.
 
         Journeys on record leave PJS at base and base+4; next cycle the same two
-        trains are listed at base+3 and base+8. The single closest pair is
-        base+3 to the base+4 journey, and taking it strands base+8 outside the
-        window of the base journey — a duplicate for a train already tracked.
+        trains are seen at Grove St, three minutes on, implying PJS departures of
+        base+3 and base+8. The single closest pair is base+3 to the base+4
+        journey, and taking it strands base+8 outside the window of the base
+        journey — a duplicate for a train already tracked.
+
+        The sightings are downstream on purpose: there the origin is
+        back-calculated and scatters by minutes, which is what the full window
+        is for. A countdown at the origin itself does not slip like this (see
+        ``TestOriginSightingsDoNotSlideOntoTheTrainAhead``).
         """
         base = now_et()
         collector = PathCollector()
@@ -219,7 +225,7 @@ class TestDiscoveryDoesNotSwallowConsecutiveTrains:
         assert len(first_cycle) == 2
 
         stats = await collector._discover_trains(
-            db_session, [_arrival("PJS", minutes, base) for minutes in (3, 8)], {}
+            db_session, [_arrival("PGR", minutes, base) for minutes in (6, 11)], {}
         )
         await db_session.commit()
 
@@ -227,6 +233,75 @@ class TestDiscoveryDoesNotSwallowConsecutiveTrains:
         assert [journey.train_id for journey in await _path_journeys(db_session)] == [
             journey.train_id for journey in first_cycle
         ]
+
+
+def _jsq_bound(station_code: str, minutes_away: int, base: datetime) -> PathArrival:
+    """A RidePATH prediction for a Journal Square-bound JSQ-33 train."""
+    return PathArrival(
+        station_code=station_code,
+        headsign="Journal Square",
+        direction="ToNJ",
+        minutes_away=minutes_away,
+        arrival_time=base + timedelta(minutes=minutes_away),
+        line_color=JSQ_33_COLOR,
+        last_updated=None,
+    )
+
+
+@pytest.mark.asyncio
+class TestOriginSightingsDoNotSlideOntoTheTrainAhead:
+    """A train listed at its own origin must not be absorbed by the one ahead (#2005)."""
+
+    async def test_the_next_train_out_of_33rd_street_is_created(
+        self, db_session: AsyncSession
+    ):
+        """The 2026-11-30 08:18/08:22 production cycles, on a 4-minute headway.
+
+        Cycle 1: a train that left 33rd St four minutes ago is seen at 23rd St,
+        and the next three are listed at 33rd St at base, base+4 and base+8.
+        Cycle 2: the base train is now seen at 23rd St, and 33rd St lists
+        base+4, base+8 and a new base+12 train.
+
+        Pairing for the most pairs under the full window slid every sighting
+        onto the journey 4 minutes earlier (base -> base-4, base+4 -> base, ...),
+        four pairs where the identity gives three, so base+12 was never created.
+        """
+        base = now_et()
+        collector = PathCollector()
+
+        await collector._discover_trains(
+            db_session,
+            [_jsq_bound("P23", -1, base)]
+            + [_jsq_bound("P33", minutes, base) for minutes in (0, 4, 8)],
+            {},
+        )
+        await db_session.commit()
+        first_cycle = await _path_journeys(db_session)
+        print(
+            "cycle 1 journeys (min from base):",
+            [
+                round((j.scheduled_departure - base).total_seconds() / 60, 1)
+                for j in first_cycle
+            ],
+        )
+        assert len(first_cycle) == 4
+
+        stats = await collector._discover_trains(
+            db_session,
+            [_jsq_bound("P23", 3, base)]
+            + [_jsq_bound("P33", minutes, base) for minutes in (4, 8, 12)],
+            {},
+        )
+        await db_session.commit()
+
+        journeys = await _path_journeys(db_session)
+        offsets = [
+            round((j.scheduled_departure - base).total_seconds() / 60, 1)
+            for j in journeys
+        ]
+        print(f"cycle 2 new_journeys={stats['new_journeys']} journeys: {offsets}")
+        assert stats["new_journeys"] == 1, "only the base+12 train is new"
+        assert offsets == [-4.0, 0.0, 4.0, 8.0, 12.0]
 
 
 @pytest.mark.asyncio
