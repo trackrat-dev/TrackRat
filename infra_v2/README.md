@@ -323,11 +323,12 @@ gcloud compute instance-groups managed rolling-action replace \
 
 ### cloudbuild-staging.yaml
 1. Waits for any Terraform builds to complete
-2. Stops staging MIG (scale to 0)
-3. Clones production disk to staging (if production exists)
-4. Builds and pushes Docker image
-5. Uploads docker-compose.yml and docker-compose.tunnel.yml to GCS
-6. Starts staging MIG (scale to 1)
+2. Builds and pushes Docker image
+3. Uploads docker-compose.yml and docker-compose.tunnel.yml to GCS
+4. Stops staging MIG (scale to 0) and clones production disk to staging (if production exists)
+5. Starts staging MIG (scale to 1)
+
+Steps 2–3 run while the current instance keeps serving (it only pulls images at boot), so a build/push/upload failure no longer leaves staging dark (#1992). The disk step traps its own failure and restores the MIG to size 1 while the staging disk exists; if the disk is gone it stays at 0 and prints the manual fix.
 
 ### cloudbuild.yaml (Production)
 1. Waits for any Terraform builds to complete

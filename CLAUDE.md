@@ -364,6 +364,10 @@ python3 scripts/generate_subway_data.py
 # (writes config/stations/septa_rr.py and septa_metro.py; --only rr|metro for one)
 python3 scripts/generate_septa_data.py
 
+# Capture RidePATH vs TrackRat PATH departures side by side, polled across a window (#2005;
+# defaults to the weekday 08:10-08:35 ET ground-truth failure window, JSON lines out)
+cd backend_v2 && poetry run python3 ../scripts/path-capture.py [base_url] [--start 08:10] [--end 08:35] [--interval 30] [--output FILE]
+
 # Generate route shape coordinates from GTFS for iOS map rendering
 cd backend_v2 && poetry run python3 ../scripts/generate_route_shapes.py
 
@@ -588,7 +592,7 @@ terraform apply -var="environment=production"
 
 **Deployment Triggers**: Push to `main` → staging, push to `production` → production.
 
-**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests, terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, or `webpage_v2/` changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime).
+**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests, terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, or `webpage_v2/` changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime by UDID, then `build-for-testing`, pre-boots the simulator, and runs `test-without-building` with parallel testing off so no clones are booted, #2042).
 
 ## GCP Log Viewing (Cloud Environment)
 
@@ -670,6 +674,7 @@ PYTHONPATH=/tmp/pylibs:$PYTHONPATH python3 .claude/scripts/gcp-logs.py --raw
 ### Tips
 
 - **Use the helper script first** — it handles hostname discovery and formats structured logs cleanly.
+- Discovery picks the newest instance whose hostname logged in the last 30 days and warns when it has not logged for over an hour (likely stopped — the logs shown are its last). "No instance has logged in the last 30 days" means the instance is missing, not that the query failed (#1994).
 - **Use file-analyzer sub-agent** for large result sets — save with `--output` then pass to file-analyzer.
 - `gcloud` CLI cannot be installed (blocked). grpc transport fails (SSL cert issues). Always use REST API.
 - Staging and production logs share the same GCP project — always filter by instance.
