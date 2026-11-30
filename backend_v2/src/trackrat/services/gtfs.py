@@ -2213,6 +2213,7 @@ class GTFSService:
         time_from: datetime | None = None,
         line_codes: list[str] | None = None,
         label_matched_stop: bool = False,
+        time_to: datetime | None = None,
     ) -> DeparturesResponse:
         """Get scheduled departures from GTFS data for a future date.
 
@@ -2227,6 +2228,10 @@ class GTFSService:
                 Applied after sort, before limit — critical for high-frequency
                 providers (e.g. SUBWAY) whose first `limit` trains would
                 otherwise all fall inside the overnight window.
+            time_to: If provided, only return departures before this time,
+                filtered in SQL so a caller wanting a narrow slice (the
+                departures merge's next-service-day overlap, issue #2070)
+                does not build the day's first 250 rows to discard them.
             line_codes: If provided, only return these canonical line codes.
                 Applied in SQL before the per-source result cap.
             label_matched_stop: Label boarding and alighting with the concrete
@@ -2279,6 +2284,7 @@ class GTFSService:
                 time_from=time_from,
                 line_codes=line_codes,
                 label_matched_stop=label_matched_stop,
+                time_to=time_to,
             )
             departures.extend(source_departures)
 
@@ -2328,6 +2334,7 @@ class GTFSService:
         time_from: datetime | None = None,
         line_codes: list[str] | None = None,
         label_matched_stop: bool = False,
+        time_to: datetime | None = None,
     ) -> list[TrainDeparture]:
         """Query GTFS tables for departures from a specific data source."""
         departures: list[TrainDeparture] = []
@@ -2356,6 +2363,13 @@ class GTFSService:
         ]
         if time_from_cutoff is not None:
             where_clauses.append(GTFSStopTime.departure_time >= time_from_cutoff)
+        if time_to is not None:
+            time_to_cutoff = self._gtfs_time_cutoff(time_to, target_date, data_source)
+            if time_to_cutoff is None:
+                # time_to is at or before the service day's start: no row on
+                # target_date can depart before it.
+                return []
+            where_clauses.append(GTFSStopTime.departure_time < time_to_cutoff)
 
         if line_codes:
             requested_line_codes = set(line_codes)

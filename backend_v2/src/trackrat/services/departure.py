@@ -1079,13 +1079,12 @@ class DepartureService:
                         time_from=gtfs_lower_bound,
                         line_codes=line_codes,
                         label_matched_stop=label_matched_stop,
+                        # Bounded in SQL: unbounded, this read tomorrow's
+                        # first 200 trips on every board all day only to
+                        # keep the few before 02:00 (issue #2070).
+                        time_to=next_day_end,
                     )
-                    gtfs_candidates.extend(
-                        dep
-                        for dep in next_day_response.departures
-                        if dep.departure.scheduled_time
-                        and dep.departure.scheduled_time < next_day_end
-                    )
+                    gtfs_candidates.extend(next_day_response.departures)
 
                 # Filter GTFS departures:
                 # 1. Must be after the explicit time_from window (or current time
