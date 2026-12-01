@@ -521,13 +521,13 @@ def dedupe_trip_stop_arrivals(arrivals: list) -> list:
 
 def _fetch_gtfsrt_ground_truth(
     client_class: type,
-    generate_train_id: Callable[[str, str], str] | None = None,
+    generate_train_id: Callable[[Any], str] | None = None,
 ) -> list[GroundTruthArrival]:
     """Fetch ground truth departures from a GTFS-RT feed (shared by LIRR, MNR, Subway).
 
     Args:
         client_class: The GTFS-RT client class (LIRRClient, MNRClient, SubwayClient).
-        generate_train_id: Optional function (trip_id, route_id) -> train_id,
+        generate_train_id: Optional function (client arrival) -> train_id,
             enabling strong-signal matching against TrackRat.
     """
     arrivals: list[GroundTruthArrival] = []
@@ -567,12 +567,11 @@ def _fetch_gtfsrt_ground_truth(
             now = datetime.now(timezone.utc)
             minutes_away = max(0, int((expected_time - now).total_seconds() / 60))
 
-            # Derive train_id from trip_id (+ route_id) using collector's logic
+            # Derive train_id from the arrival using the collector's logic
             train_id = ""
             if generate_train_id:
                 try:
-                    route_id = getattr(arr, "route_id", "")
-                    train_id = generate_train_id(arr.trip_id, route_id)
+                    train_id = generate_train_id(arr)
                 except Exception as exc:
                     # Falling back to an empty train_id is right — a bad ID is
                     # worse than none, since pair_by_train_id would mispair on
@@ -631,7 +630,7 @@ def fetch_lirr_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.lirr.collector import _generate_train_id as lirr_train_id
 
     return _fetch_gtfsrt_ground_truth(
-        LIRRClient, generate_train_id=lambda tid, rid: lirr_train_id(tid)
+        LIRRClient, generate_train_id=lambda arr: lirr_train_id(arr.trip_id)
     )
 
 
@@ -641,7 +640,7 @@ def fetch_mnr_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.mnr.collector import _generate_train_id as mnr_train_id
 
     return _fetch_gtfsrt_ground_truth(
-        MNRClient, generate_train_id=lambda tid, rid: mnr_train_id(tid)
+        MNRClient, generate_train_id=lambda arr: mnr_train_id(arr.train_number)
     )
 
 
@@ -650,7 +649,10 @@ def fetch_subway_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.subway.client import SubwayClient
     from trackrat.collectors.subway.collector import _generate_train_id as subway_train_id
 
-    return _fetch_gtfsrt_ground_truth(SubwayClient, generate_train_id=subway_train_id)
+    return _fetch_gtfsrt_ground_truth(
+        SubwayClient,
+        generate_train_id=lambda arr: subway_train_id(arr.trip_id, arr.route_id),
+    )
 
 
 # --- Fetch TrackRat departures ---

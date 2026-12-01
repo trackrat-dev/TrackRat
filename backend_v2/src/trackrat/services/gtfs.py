@@ -294,36 +294,6 @@ def _lirr_train_id_from_gtfs(train_id_or_trip_id: str) -> str:
     return f"L{train_id_or_trip_id}"
 
 
-def _mnr_train_id_from_gtfs(train_id_or_trip_id: str) -> str:
-    """Convert MNR GTFS train number or trip_id to the M-prefixed real-time format.
-
-    MNR real-time collector generates train IDs as "M{digits}" where digits are
-    the last 6 characters of the trip_id filtered to digits only (e.g., "M631700").
-    GTFS stores the bare number in trip_short_name (e.g., "631700").
-
-    Args:
-        train_id_or_trip_id: Either a bare number ("631700") or GTFS trip_id.
-
-    Returns:
-        M-prefixed train ID (e.g., "M631700").
-    """
-    if train_id_or_trip_id.startswith("M") and train_id_or_trip_id[1:].isdigit():
-        return train_id_or_trip_id
-    if train_id_or_trip_id.isdigit():
-        return f"M{train_id_or_trip_id}"
-    # Mirror MNR collector logic: last 6 chars, digits only
-    suffix = (
-        train_id_or_trip_id[-6:]
-        if len(train_id_or_trip_id) > 6
-        else train_id_or_trip_id
-    )
-    digits = "".join(c for c in suffix if c.isdigit())
-    if digits:
-        return f"M{digits}"
-    # Fallback: prefix as-is
-    return f"M{train_id_or_trip_id[:6]}"
-
-
 def _strip_source_prefix(train_id: str, source: str) -> str:
     """Strip transit-system display prefix from train_id for GTFS lookup.
 
@@ -333,14 +303,15 @@ def _strip_source_prefix(train_id: str, source: str) -> str:
     Examples:
         ("A112", "AMTRAK") -> "112"
         ("L181", "LIRR") -> "181"
-        ("M631700", "MNR") -> "631700"
+        ("M671", "MNR") -> "671"
         ("S1-AFA25GEN-...", "SUBWAY") -> "AFA25GEN-..."
     """
     if source == "AMTRAK" and train_id.startswith("A") and train_id[1:].isdigit():
         return train_id[1:]
     if source == "LIRR" and train_id.startswith("L") and train_id[1:].isdigit():
         return train_id[1:]
-    if source == "MNR" and train_id.startswith("M") and train_id[1:].isdigit():
+    # MNR train numbers can carry letters ("MB1456" -> "B1456")
+    if source == "MNR" and train_id.startswith("M"):
         return train_id[1:]
     if source == "METRA" and train_id.startswith("MT") and train_id[2:].isdigit():
         return train_id[2:]
@@ -2513,9 +2484,9 @@ class GTFSService:
             if data_source == "LIRR" and effective_train_id:
                 effective_train_id = _lirr_train_id_from_gtfs(effective_train_id)
 
-            # Add "M" prefix for MNR to match real-time format (e.g., "631700" -> "M631700")
+            # Add "M" prefix for MNR to match real-time format (e.g., "671" -> "M671")
             if data_source == "MNR" and effective_train_id:
-                effective_train_id = _mnr_train_id_from_gtfs(effective_train_id)
+                effective_train_id = f"M{effective_train_id}"
 
             # Add "S{route}-" prefix for SUBWAY to distinguish from other systems.
             # Use full GTFS trip_id (not truncated) so detail endpoint can
@@ -2967,9 +2938,9 @@ class GTFSService:
         if matched_source == "LIRR" and effective_train_id:
             effective_train_id = _lirr_train_id_from_gtfs(effective_train_id)
 
-        # Add "M" prefix for MNR to match real-time format (e.g., "631700" -> "M631700")
+        # Add "M" prefix for MNR to match real-time format (e.g., "671" -> "M671")
         if matched_source == "MNR" and effective_train_id:
-            effective_train_id = _mnr_train_id_from_gtfs(effective_train_id)
+            effective_train_id = f"M{effective_train_id}"
 
         # Add "S{route}-" prefix for SUBWAY (full trip_id, not truncated)
         if (
@@ -3176,7 +3147,9 @@ class GTFSService:
         Args:
             db: Database session
             data_source: "LIRR", "MNR", or "SUBWAY"
-            gtfs_trip_id: The GTFS trip_id string from the RT feed
+            gtfs_trip_id: The GTFS trip_id string from the RT feed; for MNR,
+                the train number (trip_short_name), since MNR's RT trip_ids
+                never appear in GTFS static
             target_date: Service date for time parsing and service_id lookup
 
         Returns:
@@ -3218,7 +3191,11 @@ class GTFSService:
                 return None
         else:
             trip_row = await self._find_trip_in_source(
-                db, gtfs_trip_id, data_source, service_ids, "trip_id"
+                db,
+                gtfs_trip_id,
+                data_source,
+                service_ids,
+                "train_id" if data_source == "MNR" else "trip_id",
             )
             if not trip_row:
                 # LIRR GTFS-RT uses date-suffix trip_ids (e.g.,

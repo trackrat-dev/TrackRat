@@ -27,6 +27,7 @@ class TestMnrArrival:
             station_code="GCT",
             gtfs_stop_id="1",
             trip_id="trip_123",
+            train_number="671",
             route_id="1",
             direction_id=0,
             headsign="Poughkeepsie",
@@ -39,6 +40,7 @@ class TestMnrArrival:
         assert arrival.station_code == "GCT"
         assert arrival.gtfs_stop_id == "1"
         assert arrival.trip_id == "trip_123"
+        assert arrival.train_number == "671"
         assert arrival.route_id == "1"
         assert arrival.direction_id == 0
         assert arrival.headsign == "Poughkeepsie"
@@ -51,6 +53,7 @@ class TestMnrArrival:
             station_code="GCT",
             gtfs_stop_id="1",
             trip_id="trip_123",
+            train_number="671",
             route_id="1",
             direction_id=0,
             headsign=None,
@@ -121,6 +124,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -140,6 +144,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -159,6 +164,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -183,6 +189,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -207,6 +214,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -219,6 +227,7 @@ class TestMNRClient:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="t2",
+                train_number="673",
                 route_id="1",
                 direction_id=1,
                 headsign=None,
@@ -244,6 +253,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -256,6 +266,7 @@ class TestMNRClient:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -268,6 +279,7 @@ class TestMNRClient:
                 station_code="MYON",
                 gtfs_stop_id="18",
                 trip_id="trip_other",
+                train_number="673",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -307,6 +319,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -379,9 +392,9 @@ class TestMNRClient:
         feed.header.timestamp = int(datetime.now(timezone.utc).timestamp())
 
         entity = feed.entity.add()
-        entity.id = "1"
+        entity.id = "671"  # MTA keys each entity by the public train number
         trip = entity.trip_update.trip
-        trip.trip_id = "test_trip_1"
+        trip.trip_id = "3161572"
         trip.route_id = "1"
         trip.direction_id = 0
 
@@ -403,7 +416,10 @@ class TestMNRClient:
 
         assert len(result) == 1
         assert result[0].station_code == "GCT"
-        assert result[0].trip_id == "test_trip_1"
+        assert result[0].trip_id == "3161572"
+        assert (
+            result[0].train_number == "671"
+        ), f"Expected train number from entity id, got '{result[0].train_number}'"
         assert (
             result[0].track == "42"
         ), f"Expected track '42' from MTA extension, got '{result[0].track}'"

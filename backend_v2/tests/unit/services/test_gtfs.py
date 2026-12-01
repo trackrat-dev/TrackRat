@@ -26,7 +26,6 @@ from trackrat.services.gtfs import (
     _extract_lirr_train_number,
     _gtfs_csv_rows,
     _lirr_train_id_from_gtfs,
-    _mnr_train_id_from_gtfs,
     _service_window_verdict,
     _strip_source_prefix,
     _subway_realtime_trip_id,
@@ -1179,12 +1178,12 @@ class TestStripSourcePrefix:
     # --- MNR ---
 
     def test_mnr_strips_m_prefix(self):
-        """MNR train M631700 -> 631700 for GTFS lookup."""
-        assert _strip_source_prefix("M631700", "MNR") == "631700"
+        """MNR train M671 -> 671 for GTFS trip_short_name lookup."""
+        assert _strip_source_prefix("M671", "MNR") == "671"
 
-    def test_mnr_preserves_non_digit_suffix(self):
-        """Only strip M prefix when rest is all digits."""
-        assert _strip_source_prefix("MXYZ", "MNR") == "MXYZ"
+    def test_mnr_strips_m_prefix_from_lettered_number(self):
+        """MNR lettered train numbers keep their letters: MB1456 -> B1456."""
+        assert _strip_source_prefix("MB1456", "MNR") == "B1456"
 
     # --- SUBWAY ---
 
@@ -1372,6 +1371,43 @@ class TestGetStaticStopTimes:
             target_date,
             {"SUNDAY"},
         )
+
+    @pytest.mark.asyncio
+    async def test_mnr_looks_up_static_trip_by_train_number(self):
+        """MNR's GTFS-RT trip_ids (e.g. '3161572') never appear in GTFS static
+        (e.g. '246137524613751+2516051+0'), so the collector passes the train
+        number and the lookup must match trip_short_name, not trip_id."""
+        mock_db = AsyncMock()
+        target_date = date(2026, 12, 1)
+        mock_stop = MagicMock()
+        mock_stop.station_code = "GCT"
+        mock_stop.stop_sequence = 1
+        mock_stop.arrival_time = "18:58:00"
+        mock_stop.departure_time = "18:58:00"
+        mock_result = MagicMock()
+        mock_result.all.return_value = [mock_stop]
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        trip_row = MagicMock()
+        trip_row.id = 7
+
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", return_value={"WEEKDAY"}
+            ),
+            patch.object(
+                self.service, "_find_trip_in_source", return_value=trip_row
+            ) as find_trip,
+        ):
+            result = await self.service.get_static_stop_times(
+                mock_db, "MNR", "671", target_date
+            )
+
+        print(f"lookup calls={find_trip.await_args_list} result={result}")
+        find_trip.assert_awaited_once_with(
+            mock_db, "671", "MNR", {"WEEKDAY"}, "train_id"
+        )
+        assert result is not None
+        assert result[0]["station_code"] == "GCT"
 
     @pytest.mark.parametrize(
         ("trip_id", "expected"),
@@ -1821,44 +1857,6 @@ class TestLirrTrainIdFromGtfs:
     def test_single_segment_non_numeric(self):
         """Non-numeric single values get L-prefix as fallback."""
         assert _lirr_train_id_from_gtfs("UNKNOWN") == "LUNKNOWN"
-
-
-class TestMnrTrainIdFromGtfs:
-    """Tests for _mnr_train_id_from_gtfs helper.
-
-    MNR real-time collector generates train IDs as "M{digits}" where digits are
-    the last 6 characters of trip_id filtered to digits only (e.g., "M631700").
-    GTFS stores the bare number in trip_short_name. This helper must normalize
-    both formats to "M631700".
-    """
-
-    def test_bare_number_gets_m_prefix(self):
-        """trip_short_name is a bare number like '631700'."""
-        assert _mnr_train_id_from_gtfs("631700") == "M631700"
-
-    def test_already_prefixed_unchanged(self):
-        """Real-time format 'M631700' should pass through unchanged."""
-        assert _mnr_train_id_from_gtfs("M631700") == "M631700"
-
-    def test_long_trip_id_extracts_last_6_digits(self):
-        """Long GTFS trip_id: last 6 chars filtered to digits."""
-        assert _mnr_train_id_from_gtfs("MNR_20260119_631700") == "M631700"
-
-    def test_mixed_alphanumeric_suffix(self):
-        """Last 6 chars with mixed alpha/digits keep only digits."""
-        assert _mnr_train_id_from_gtfs("tripABC123") == "M123"
-
-    def test_short_numeric_trip_id(self):
-        """Short all-numeric trip_id."""
-        assert _mnr_train_id_from_gtfs("8042") == "M8042"
-
-    def test_no_digits_falls_back_to_first_6(self):
-        """Trip_id with no digits in last 6 chars uses first 6 as fallback."""
-        assert _mnr_train_id_from_gtfs("UNKNOWN") == "MUNKNOW"
-
-    def test_single_digit_in_suffix(self):
-        """Even a single digit in last 6 chars is extracted."""
-        assert _mnr_train_id_from_gtfs("ABCDE1FG") == "M1"
 
 
 class TestExtractLirrTrainNumber:

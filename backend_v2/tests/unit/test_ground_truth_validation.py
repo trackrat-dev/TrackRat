@@ -2094,7 +2094,9 @@ class TestGtfsrtDuplicateStopUpdates:
             async def get_all_arrivals(self):
                 return feed, {"7"}
 
-        rows = gtv._fetch_gtfsrt_ground_truth(FeedClient, subway_train_id)
+        rows = gtv._fetch_gtfsrt_ground_truth(
+            FeedClient, lambda arr: subway_train_id(arr.trip_id, arr.route_id)
+        )
         for row in rows:
             print(
                 f"GT row: {row.train_id} {row.station_code} -> {row.destination_code}"

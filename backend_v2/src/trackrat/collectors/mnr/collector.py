@@ -48,22 +48,15 @@ logger = logging.getLogger(__name__)
 _FEED_FETCH_TIMEOUT_SECONDS = 60.0
 
 
-def _generate_train_id(trip_id: str) -> str:
+def _generate_train_id(train_number: str) -> str:
     """
     Generate a stable train ID for Metro-North trains.
 
-    Format: M{trip_suffix}
-
-    The "M" prefix ensures Metro-North trains are displayed as "M6317" etc.
+    Format: M{train_number} (e.g. "M671"). Keyed on the public train number
+    rather than the GTFS-RT trip_id, which changes on every run and so never
+    links a train to its own history.
     """
-    # Use last 4-6 chars of trip_id as the train number
-    trip_suffix = trip_id[-6:] if len(trip_id) > 6 else trip_id
-    # Remove any non-numeric characters for cleaner display
-    trip_suffix = "".join(c for c in trip_suffix if c.isdigit())
-    if not trip_suffix:
-        trip_suffix = trip_id[:6]
-
-    return f"M{trip_suffix}"
+    return f"M{train_number}"
 
 
 class MNRCollector:
@@ -280,7 +273,7 @@ class MNRCollector:
         terminal_code = last_arrival.station_code
 
         # Generate train ID
-        train_id = _generate_train_id(trip_id)
+        train_id = _generate_train_id(first_arrival.train_number)
 
         # Determine journey date (in Eastern time)
         arrival_et = first_arrival.arrival_time.astimezone(ET)
@@ -302,7 +295,7 @@ class MNRCollector:
             # Backfill missing stops from GTFS static (e.g., RT feed may
             # drop origin terminal from outbound trips)
             static_stops = await self._gtfs_service.get_static_stop_times(
-                session, "MNR", trip_id, journey_date
+                session, "MNR", first_arrival.train_number, journey_date
             )
             if static_stops:
                 merged_stops, origin_code, terminal_code = build_complete_stops(
@@ -571,7 +564,7 @@ class MNRCollector:
             matching_trips,
             journey,
             journey_station_codes,
-            _generate_train_id,
+            lambda trip_id: _generate_train_id(matching_trips[trip_id][0].train_number),
             "MNR",
         )
 
