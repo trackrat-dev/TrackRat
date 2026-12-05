@@ -900,6 +900,18 @@ final class APIService: ObservableObject {
                 journeyDate: train.journeyDate
             )
         }
+
+        init(pushToken: String, activityId: String, attributes: TrainActivityAttributes) {
+            self.init(
+                pushToken: pushToken,
+                activityId: activityId,
+                trainNumber: attributes.trainId,
+                originCode: attributes.originStationCode,
+                destinationCode: attributes.destinationStationCode,
+                dataSource: attributes.dataSource,
+                journeyDate: attributes.journeyDate
+            )
+        }
     }
 
     func registerLiveActivityToken(_ body: LiveActivityRegisterRequest) async throws {

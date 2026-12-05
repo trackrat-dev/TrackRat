@@ -36,6 +36,9 @@ private func createDeepLinkURL(from attributes: TrainActivityAttributes) -> URL?
     var queryItems: [URLQueryItem] = []
     queryItems.append(URLQueryItem(name: "from", value: attributes.originStationCode))
     queryItems.append(URLQueryItem(name: "to", value: attributes.destinationStationCode))
+    if let journeyDate = attributes.journeyDate {
+        queryItems.append(URLQueryItem(name: "date", value: DateFormatter.easternDay.string(from: journeyDate)))
+    }
     components.queryItems = queryItems
     
     let url = components.url
