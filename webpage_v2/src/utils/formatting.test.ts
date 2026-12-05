@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { formatArrivalDelayText, formatDelayText, getStatusBadgeClass } from './formatting';
+import { formatArrivalDelayText, formatCrowdingLine, formatDelayText, getStatusBadgeClass } from './formatting';
+import type { Crowding } from '../types';
 
 describe('formatDelayText', () => {
   it('returns "On time" for zero delay', () => {
@@ -85,5 +86,33 @@ describe('getStatusBadgeClass', () => {
     expect(cls).toContain('rounded-full');
     expect(cls).toContain('text-xs');
     expect(cls).toContain('font-semibold');
+  });
+});
+
+describe('formatCrowdingLine', () => {
+  const crowding: Crowding = {
+    level: 'FEW_SEATS',
+    quieter_section: 'rear',
+    source: 'live',
+    observed_at: '2026-12-04T20:32:03-05:00',
+    summary: 'Few seats left · more room in the back',
+  };
+
+  it('joins the car count and the summary', () => {
+    expect(formatCrowdingLine(10, crowding)).toBe('10 cars · Few seats left · more room in the back');
+  });
+
+  it('shows either part alone', () => {
+    expect(formatCrowdingLine(8, null)).toBe('8 cars');
+    expect(formatCrowdingLine(null, crowding)).toBe('Few seats left · more room in the back');
+  });
+
+  it('uses the singular for one car', () => {
+    expect(formatCrowdingLine(1, undefined)).toBe('1 car');
+  });
+
+  it('returns null when nothing is known', () => {
+    expect(formatCrowdingLine(undefined, undefined)).toBeNull();
+    expect(formatCrowdingLine(0, null)).toBeNull();
   });
 });

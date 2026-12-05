@@ -1,3 +1,5 @@
+import type { Crowding } from '../types';
+
 export function formatDelayText(delayMinutes: number): string {
   if (delayMinutes <= 0) return 'On time';
   if (delayMinutes === 1) return '1 min late';
@@ -31,4 +33,19 @@ export function getStatusBadgeClass(status: string): string {
     default:
       return `${baseClass} bg-text-muted/15 text-text-secondary`;
   }
+}
+
+/**
+ * One line about the train's size and how full it is, e.g. "10 cars · Few seats
+ * left · more room in the back". Null when neither is known.
+ */
+export function formatCrowdingLine(
+  carCount?: number | null,
+  crowding?: Crowding | null
+): string | null {
+  const parts = [
+    carCount ? `${carCount} ${carCount === 1 ? 'car' : 'cars'}` : null,
+    crowding?.summary,
+  ].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
 }

@@ -82,6 +82,17 @@ export interface Train {
   data_source: 'NJT' | 'AMTRAK' | 'PATH' | 'PATCO' | 'LIRR' | 'MNR' | 'SUBWAY' | 'METRA' | 'WMATA' | 'BART' | 'MBTA' | 'SEPTA_RR' | 'SEPTA_METRO';
   observation_type: 'OBSERVED' | 'SCHEDULED';
   is_cancelled: boolean;
+  car_count?: number | null;
+  crowding?: Crowding | null;
+}
+
+// How full a train is (backend services/crowding.py). `summary` is display-ready.
+export interface Crowding {
+  level: 'EMPTY' | 'MANY_SEATS' | 'FEW_SEATS' | 'STANDING' | 'FULL';
+  quieter_section: 'front' | 'middle' | 'rear' | null;
+  source: 'live' | 'forecast';
+  observed_at: string | null;
+  summary: string;
 }
 
 export interface DeparturesResponse {
@@ -146,6 +157,8 @@ export interface TrainDetails {
   observation_type: 'OBSERVED' | 'SCHEDULED';
   is_cancelled: boolean;
   is_completed: boolean;
+  car_count?: number | null;
+  crowding?: Crowding | null;
 }
 
 export interface TrainDetailsResponse {
@@ -400,6 +413,8 @@ export interface TripLeg {
     at_station_code?: string | null;
     next_station_code?: string;
   };
+  car_count?: number | null;
+  crowding?: Crowding | null;
 }
 
 export interface TransferInfo {

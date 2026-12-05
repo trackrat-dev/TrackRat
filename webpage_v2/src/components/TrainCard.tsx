@@ -1,7 +1,7 @@
 import type { KeyboardEvent } from 'react';
 import { Train } from '../types';
 import { formatRelativeMinutes, getDelayMinutes, isToday } from '../utils/date';
-import { formatArrivalDelayText, formatDelayText } from '../utils/formatting';
+import { formatArrivalDelayText, formatCrowdingLine, formatDelayText } from '../utils/formatting';
 import { StatusBadge } from './StatusBadge';
 import { ShareButton } from './ShareButton';
 import { TimeDisplay } from './TimeDisplay';
@@ -45,6 +45,9 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
     !train.is_cancelled &&
     from &&
     train.train_position?.at_station_code === from;
+
+  const crowdingLine =
+    !departed && !train.is_cancelled ? formatCrowdingLine(train.car_count, train.crowding) : null;
 
   const arrivesLate =
     delayMinutes <= 0 &&
@@ -152,6 +155,8 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
             </div>
           </div>
         )}
+
+        {crowdingLine && <div className="text-sm text-text-secondary">{crowdingLine}</div>}
 
         <div className="flex items-center justify-between text-sm">
           <div className="text-text-muted">{train.destination}</div>
