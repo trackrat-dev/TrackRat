@@ -17,6 +17,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
@@ -24,8 +25,13 @@ from trackrat.collectors.mta_common import (
     UNSEEN_COMPLETION_GRACE,
     expire_unseen_journey,
 )
+from trackrat.collectors.subway.client import SubwayArrival, SubwayClient
+from trackrat.collectors.subway.collector import (
+    SubwayCollector,
+    _generate_train_id,
+)
 from trackrat.models.database import JourneyStop, TrainJourney
-from trackrat.utils.time import ET
+from trackrat.utils.time import ET, now_et
 
 NOW = ET.localize(datetime(2026, 11, 29, 8, 30))
 SERVICE_DATE = date(2026, 11, 29)
@@ -186,3 +192,323 @@ def test_collector_expiry_passes_go_through_the_helper(name: str):
     print(f"{name}: helper calls={source.count('expire_unseen_journey(')} raw={raw}")
     assert raw == [], f"{name}/collector.py sets is_expired directly at {raw}"
     assert "await expire_unseen_journey(session, journey, collection_start)" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case, origin_offset, runtime, expect_completed",
+    [
+        # GS 42 St Shuttle (~2 min): flickering 2 min before origin departure.
+        ("gs_before_origin", timedelta(minutes=2), timedelta(minutes=2), False),
+        # FS Franklin Av Shuttle (~6 min): flickering 2 min before origin departure.
+        ("fs_before_origin", timedelta(minutes=2), timedelta(minutes=6), False),
+        # H Rockaway Park Shuttle (~9 min): flickering 30s before origin departure.
+        ("h_before_origin", timedelta(seconds=30), timedelta(minutes=9), False),
+        # Exact pre-departure boundary: 1 second before origin departure.
+        ("one_sec_before_origin", timedelta(seconds=1), timedelta(minutes=2), False),
+        # Exact departure boundary: origin departure has reached now.
+        ("at_origin_departure", timedelta(0), timedelta(minutes=2), True),
+        # Short shuttle that actually departed 1 min ago and dropped near terminal.
+        ("gs_departed_near_term", timedelta(minutes=-1), timedelta(minutes=2), True),
+    ],
+)
+async def test_pre_departure_short_run_is_not_completed_on_expiry(
+    db_session: AsyncSession,
+    case: str,
+    origin_offset: timedelta,
+    runtime: timedelta,
+    expect_completed: bool,
+):
+    """Short trips whose entire runtime fits inside UNSEEN_COMPLETION_GRACE must
+    not be completed when dropped before departing their origin (issue #2131)."""
+    origin_time = NOW + origin_offset
+    terminal_time = origin_time + runtime
+    journey = TrainJourney(
+        train_id=f"S_{case}",
+        journey_date=SERVICE_DATE,
+        data_source="SUBWAY",
+        observation_type="OBSERVED",
+        line_code="GS",
+        destination="Grand Central-42 St",
+        origin_station_code="S902",
+        terminal_station_code="S901",
+        scheduled_departure=origin_time,
+        scheduled_arrival=terminal_time,
+        actual_departure=origin_time,
+        is_completed=False,
+        is_expired=False,
+        is_cancelled=False,
+    )
+    db_session.add(journey)
+    await db_session.flush()
+    for code, seq, live in [("S902", 1, origin_time), ("S901", 2, terminal_time)]:
+        db_session.add(
+            JourneyStop(
+                journey_id=journey.id,
+                journey_date=SERVICE_DATE,
+                station_code=code,
+                station_name=code,
+                stop_sequence=seq,
+                scheduled_arrival=live,
+                scheduled_departure=live,
+                actual_arrival=live,
+                actual_departure=live,
+                has_departed_station=False,
+            )
+        )
+    await db_session.flush()
+
+    completed = await expire_unseen_journey(db_session, journey, NOW)
+    await db_session.commit()
+
+    print(
+        f"{case}: now={NOW:%H:%M:%S} origin={origin_time:%H:%M:%S} "
+        f"terminal={terminal_time:%H:%M:%S} -> completed={journey.is_completed} "
+        f"expired={journey.is_expired}"
+    )
+    assert completed is expect_completed
+    assert journey.is_completed is expect_completed
+    assert journey.is_expired is True
+    if expect_completed:
+        assert journey.actual_arrival == terminal_time
+    else:
+        assert journey.actual_arrival is None
+
+
+@pytest.mark.asyncio
+async def test_mid_route_backfilled_origin_still_completes_near_terminal(
+    db_session: AsyncSession,
+):
+    """A mid-route journey whose earlier stops were static-backfilled
+    (has_departed_station=True, no actual times) still counts as started when
+    all remaining live stops are ahead of now."""
+    journey = TrainJourney(
+        train_id="T_mid_route_backfilled",
+        journey_date=SERVICE_DATE,
+        data_source="LIRR",
+        observation_type="OBSERVED",
+        line_code="LIRR-1",
+        destination="Terminal",
+        origin_station_code="NY",
+        terminal_station_code="TERM",
+        scheduled_departure=NOW - timedelta(minutes=30),
+        scheduled_arrival=NOW + timedelta(minutes=3),
+        is_completed=False,
+        is_expired=False,
+        is_cancelled=False,
+    )
+    db_session.add(journey)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            JourneyStop(
+                journey_id=journey.id,
+                journey_date=SERVICE_DATE,
+                station_code="NY",
+                station_name="Penn Station",
+                stop_sequence=1,
+                scheduled_arrival=NOW - timedelta(minutes=30),
+                scheduled_departure=NOW - timedelta(minutes=30),
+                actual_arrival=None,
+                actual_departure=None,
+                has_departed_station=True,
+            ),
+            JourneyStop(
+                journey_id=journey.id,
+                journey_date=SERVICE_DATE,
+                station_code="PENULT",
+                station_name="Penultimate",
+                stop_sequence=2,
+                scheduled_arrival=NOW + timedelta(minutes=1),
+                scheduled_departure=NOW + timedelta(minutes=1),
+                actual_arrival=NOW + timedelta(minutes=1),
+                actual_departure=NOW + timedelta(minutes=1),
+                has_departed_station=False,
+            ),
+            JourneyStop(
+                journey_id=journey.id,
+                journey_date=SERVICE_DATE,
+                station_code="TERM",
+                station_name="Terminal",
+                stop_sequence=3,
+                scheduled_arrival=NOW + timedelta(minutes=3),
+                scheduled_departure=NOW + timedelta(minutes=3),
+                actual_arrival=NOW + timedelta(minutes=3),
+                actual_departure=NOW + timedelta(minutes=3),
+                has_departed_station=False,
+            ),
+        ]
+    )
+    await db_session.flush()
+
+    completed = await expire_unseen_journey(db_session, journey, NOW)
+    await db_session.commit()
+
+    print(
+        f"mid_route_backfilled: completed={journey.is_completed} "
+        f"expired={journey.is_expired} actual_arrival={journey.actual_arrival}"
+    )
+    assert completed is True
+    assert journey.is_completed is True
+    assert journey.is_expired is True
+    assert journey.actual_arrival == NOW + timedelta(minutes=3)
+
+
+class _StubSubwayClient(SubwayClient):
+    """Feed stub returning caller-controlled SubwayArrival snapshots (no HTTP)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.arrivals: list[SubwayArrival] = []
+        self.feeds: set[str] = set()
+
+    async def get_all_arrivals(self) -> tuple[list[SubwayArrival], set[str]]:
+        return list(self.arrivals), set(self.feeds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_id, feed_key, stops_spec",
+    [
+        (
+            "GS",
+            "1234567S",
+            [
+                ("S902", "902S", timedelta(minutes=2)),
+                ("S901", "901S", timedelta(minutes=4)),
+            ],
+        ),
+        (
+            "FS",
+            "ACE",
+            [
+                ("SS01", "S01S", timedelta(minutes=2)),
+                ("SS03", "S03S", timedelta(minutes=4)),
+                ("SS04", "S04S", timedelta(minutes=6)),
+                ("SD26", "D26S", timedelta(minutes=8)),
+            ],
+        ),
+    ],
+)
+async def test_subway_shuttle_origin_flicker_recovers_on_next_cycle(
+    db_session: AsyncSession,
+    route_id: str,
+    feed_key: str,
+    stops_spec: list[tuple[str, str, timedelta]],
+):
+    """End-to-end SubwayCollector cycle test for issue #2131:
+
+    A 2-6 min GS/FS shuttle flickering out of the NYCT snapshot for one cycle
+    2 minutes before origin departure must be expired without setting
+    ``is_completed = True``, recover cleanly on the next cycle, and still
+    complete once it disappears after departing its origin.
+    """
+    client = _StubSubwayClient()
+    client.feeds = {feed_key}
+    collector = SubwayCollector(client=client)
+
+    base = now_et()
+    trip_id = f"050000_{route_id}..S01R"
+    train_id = _generate_train_id(trip_id, route_id)
+
+    def _shuttle_arrivals(shift: timedelta = timedelta(0)) -> list[SubwayArrival]:
+        return [
+            SubwayArrival(
+                station_code=station_code,
+                gtfs_stop_id=gtfs_stop_id,
+                trip_id=trip_id,
+                route_id=route_id,
+                direction_id=1,
+                headsign=None,
+                arrival_time=base + offset + shift,
+                departure_time=base + offset + shift,
+                delay_seconds=0,
+                track=None,
+                nyct_train_id=None,
+                is_assigned=True,
+            )
+            for station_code, gtfs_stop_id, offset in stops_spec
+        ]
+
+    # Keeps the same feed non-empty during the shuttle's omission cycle so
+    # SubwayCollector runs its full-replacement expiry pass for this feed.
+    anchor_arrival = SubwayArrival(
+        station_code="S127" if feed_key == "1234567S" else "SA45",
+        gtfs_stop_id="127S" if feed_key == "1234567S" else "A45S",
+        trip_id=f"050500_ANCHOR_{feed_key}..S01R",
+        route_id="1" if feed_key == "1234567S" else "A",
+        direction_id=1,
+        headsign=None,
+        arrival_time=base + timedelta(minutes=30),
+        departure_time=base + timedelta(minutes=30),
+        delay_seconds=0,
+        track=None,
+        nyct_train_id=None,
+        is_assigned=True,
+    )
+
+    async def _load_shuttle() -> TrainJourney:
+        row = await db_session.scalar(
+            select(TrainJourney).where(
+                TrainJourney.data_source == "SUBWAY",
+                TrainJourney.train_id == train_id,
+            )
+        )
+        assert row is not None
+        return row
+
+    # Cycle 1: Shuttle discovered 2 minutes before origin departure.
+    client.arrivals = [*_shuttle_arrivals(), anchor_arrival]
+    stats1 = await collector.collect(db_session)
+    journey = await _load_shuttle()
+    print(
+        f"{route_id} cycle 1 (discovered): stats={stats1} "
+        f"expired={journey.is_expired} completed={journey.is_completed}"
+    )
+    assert journey.is_expired is False
+    assert journey.is_completed is False
+
+    # Cycle 2: Shuttle flickers out of the snapshot while waiting at origin.
+    journey.last_updated_at = base - timedelta(seconds=30)
+    await db_session.commit()
+    client.arrivals = [anchor_arrival]
+    stats2 = await collector.collect(db_session)
+    await db_session.refresh(journey)
+    print(
+        f"{route_id} cycle 2 (origin flicker): stats={stats2} "
+        f"expired={journey.is_expired} completed={journey.is_completed}"
+    )
+    assert stats2["expired"] == 1
+    assert journey.is_expired is True
+    assert journey.is_completed is False
+
+    # Cycle 3: Shuttle reappears in the next snapshot and recovers cleanly.
+    client.arrivals = [*_shuttle_arrivals(), anchor_arrival]
+    stats3 = await collector.collect(db_session)
+    await db_session.refresh(journey)
+    print(
+        f"{route_id} cycle 3 (recovered): stats={stats3} "
+        f"expired={journey.is_expired} completed={journey.is_completed}"
+    )
+    assert stats3["updated"] >= 1
+    assert journey.is_expired is False
+    assert journey.is_completed is False
+
+    # Cycle 4: Once origin departure has passed and the shuttle drops near its
+    # terminal, expiry still completes the run so Live Activities end.
+    departed_shift = -timedelta(minutes=3)
+    client.arrivals = [*_shuttle_arrivals(shift=departed_shift), anchor_arrival]
+    await collector.collect(db_session)
+    await db_session.refresh(journey)
+    journey.last_updated_at = base - timedelta(seconds=30)
+    await db_session.commit()
+
+    client.arrivals = [anchor_arrival]
+    stats4 = await collector.collect(db_session)
+    await db_session.refresh(journey)
+    print(
+        f"{route_id} cycle 4 (departed + dropped near terminal): stats={stats4} "
+        f"expired={journey.is_expired} completed={journey.is_completed}"
+    )
+    assert journey.is_expired is True
+    assert journey.is_completed is True
