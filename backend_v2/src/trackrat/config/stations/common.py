@@ -6,6 +6,7 @@ STATION_EQUIVALENTS, STATION_COORDINATES, and shared lookup functions.
 
 from trackrat.config.stations.amtrak import (
     AMTRAK_STATION_NAMES,
+    AMTRAK_TO_INTERNAL_STATION_MAP,
     map_amtrak_station_code,
 )
 from trackrat.config.stations.bart import (
@@ -45,16 +46,19 @@ from trackrat.config.stations.path import (
     PATH_TRANSITER_TO_INTERNAL_MAP,
 )
 from trackrat.config.stations.septa_metro import (
+    SEPTA_METRO_GTFS_STOP_TO_INTERNAL_MAP,
     SEPTA_METRO_STATION_COORDINATES,
     SEPTA_METRO_STATION_NAMES,
     map_septa_metro_gtfs_stop,
 )
 from trackrat.config.stations.septa_rr import (
+    SEPTA_RR_GTFS_STOP_TO_INTERNAL_MAP,
     SEPTA_RR_STATION_COORDINATES,
     SEPTA_RR_STATION_NAMES,
     map_septa_rr_gtfs_stop,
 )
 from trackrat.config.stations.subway import (
+    SUBWAY_GTFS_STOP_TO_INTERNAL_MAP,
     SUBWAY_STATION_COMPLEXES,
     SUBWAY_STATION_COORDINATES,
     SUBWAY_STATION_NAMES,
@@ -222,6 +226,57 @@ def canonical_station_code(code: str) -> str:
     if group:
         return min(group)
     return code
+
+
+# Per-source station code index: every internal station code a data source can
+# serve (union of its station-names dict and GTFS stop-to-internal map values,
+# so shared hubs like NY for LIRR/Amtrak and GCT for MNR are included).
+_SOURCE_STATION_CODES: dict[str, frozenset[str]] = {
+    "NJT": frozenset(NJT_STATION_NAMES)
+    | frozenset(NJT_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "AMTRAK": frozenset(AMTRAK_STATION_NAMES)
+    | frozenset(AMTRAK_TO_INTERNAL_STATION_MAP.values()),
+    "PATH": (
+        frozenset(PATH_STATION_NAMES)
+        | frozenset(PATH_TRANSITER_TO_INTERNAL_MAP.values())
+        | frozenset(PATH_GTFS_NAME_TO_INTERNAL_MAP.values())
+    ),
+    "PATCO": frozenset(PATCO_STATION_NAMES)
+    | frozenset(PATCO_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "LIRR": frozenset(LIRR_STATION_NAMES)
+    | frozenset(LIRR_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "MNR": frozenset(MNR_STATION_NAMES)
+    | frozenset(MNR_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "SUBWAY": frozenset(SUBWAY_STATION_NAMES)
+    | frozenset(SUBWAY_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "METRA": frozenset(METRA_STATION_NAMES)
+    | frozenset(METRA_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "WMATA": frozenset(WMATA_STATION_NAMES)
+    | frozenset(WMATA_API_TO_INTERNAL_MAP.values()),
+    "BART": frozenset(BART_STATION_NAMES)
+    | frozenset(BART_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "MBTA": frozenset(MBTA_STATION_NAMES)
+    | frozenset(MBTA_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "SEPTA_RR": frozenset(SEPTA_RR_STATION_NAMES)
+    | frozenset(SEPTA_RR_GTFS_STOP_TO_INTERNAL_MAP.values()),
+    "SEPTA_METRO": frozenset(SEPTA_METRO_STATION_NAMES)
+    | frozenset(SEPTA_METRO_GTFS_STOP_TO_INTERNAL_MAP.values()),
+}
+
+_STATION_DATA_SOURCES: dict[str, frozenset[str]] = {}
+for _src, _codes in _SOURCE_STATION_CODES.items():
+    for _code in _codes:
+        _STATION_DATA_SOURCES[_code] = _STATION_DATA_SOURCES.get(_code, frozenset()) | {
+            _src
+        }
+
+
+def data_sources_for_station(code: str) -> frozenset[str]:
+    """Return all data sources that serve ``code`` or any equivalent code."""
+    sources: set[str] = set()
+    for expanded in expand_station_codes(code):
+        sources.update(_STATION_DATA_SOURCES.get(expanded, ()))
+    return frozenset(sources)
 
 
 def get_all_stations() -> list[dict[str, str]]:

@@ -284,14 +284,16 @@ def subway_feed_train_ids(
     )
 
 
-def subway_lines_out_of_service(alert: ServiceAlert) -> set[str]:
+def subway_lines_out_of_service(alert: Any) -> set[str]:
     """Line codes a planned-work headline takes wholly out of service.
 
-    A line counts only if the alert also tags it. Checks are scoped to each
-    independent clause so a trailing shuttle/alternative clause mentioning
-    "between X and Y" does not mask a whole-line suspension (#2096). A clause
-    naming a segment ("... between X and Y") or a direction ("Southbound [Q]
-    is suspended") never counts as whole-line.
+    Accepts either a ``ServiceAlert`` ORM instance or a projected row carrying
+    ``header_text`` and ``affected_route_ids``. A line counts only if the alert
+    also tags it. Checks are scoped to each independent clause so a trailing
+    shuttle/alternative clause mentioning "between X and Y" does not mask a
+    whole-line suspension (#2096). A clause naming a segment ("... between X
+    and Y") or a direction ("Southbound [Q] is suspended") never counts as
+    whole-line.
     """
     header = alert.header_text or ""
     tagged = set(alert.affected_route_ids or [])
@@ -311,10 +313,12 @@ def subway_lines_out_of_service(alert: ServiceAlert) -> set[str]:
     return lines
 
 
-def subway_lines_closing_stops(alert: ServiceAlert) -> tuple[set[str], set[str]]:
+def subway_lines_closing_stops(alert: Any) -> tuple[set[str], set[str]]:
     """Line codes and TrackRat station codes closed/skipped/rerouted by an alert.
 
-    Uses ``ServiceAlert.affected_stop_ids`` paired with a closure, suspension,
+    Accepts either a ``ServiceAlert`` ORM instance or a projected row carrying
+    ``header_text``, ``affected_route_ids``, and ``affected_stop_ids``. Uses
+    ``ServiceAlert.affected_stop_ids`` paired with a closure, suspension,
     skip-stop, or reroute headline for tagged routes (#2096). Callers must
     still verify against the live feed that no live train on the line is
     calling at the board's stops, because ``affected_stop_ids`` are undirected
@@ -1182,27 +1186,14 @@ class DepartureService:
         # merge logic.
         departures = self._dedupe_scheduled_observed_collisions(departures)
 
-        # PERFORMANCE: Log timing and result set metrics for observability
-        total_duration_ms = (time.perf_counter() - perf_start) * 1000
-        logger.info(
-            "departures_query_complete",
-            from_station=from_station,
-            to_station=to_station,
-            hide_departed=hide_departed,
-            jit_refresh_ms=round(jit_duration_ms, 1),
-            query_ms=round(query_duration_ms, 1),
-            total_ms=round(total_duration_ms, 1),
-            journeys_loaded=journeys_loaded,
-            journeys_returned=len(departures),
-            skip_individual_refresh=skip_individual_refresh,
-        )
-
         # For TODAY: merge real-time departures with GTFS schedule for rest of day
         # This shows trains that haven't entered the real-time feed yet.
         # Trip-search transfer legs rely on this merge too — a leg-2 window
         # beyond the short real-time horizon (e.g. subway's ~30 min) is served
         # entirely by GTFS (issue #1588). Only hermetic tests pass
         # skip_gtfs_merge=True.
+        gtfs_merge_ms = 0.0
+        gtfs_next_day_ms = 0.0
         if target_date == today and not skip_gtfs_merge:
             current_time = now_et()
             # SQL floor for the GTFS query. Must be the *effective* lower bound
@@ -1220,10 +1211,56 @@ class DepartureService:
             # future connection window). Same failure class as the SUBWAY Union
             # Sq truncation (issue #1140).
             gtfs_lower_bound = max(current_time, time_from)
+            gtfs_merge_start = time.perf_counter()
             try:
                 from trackrat.services.gtfs import GTFSService
 
                 gtfs_service = GTFSService()
+                realtime_departures = departures
+                path_cutoff_time: datetime | None = None
+
+                async def _filter_gtfs_candidates(
+                    candidates: list[TrainDeparture],
+                ) -> list[TrainDeparture]:
+                    nonlocal path_cutoff_time
+                    # Filter GTFS departures:
+                    # 1. Must be after the explicit time_from window (or current
+                    #    time when time_from is in the past). Without this,
+                    #    leg-2 queries in trip_search — which set time_from to a
+                    #    future leg-1 arrival time — would receive GTFS
+                    #    departures starting from "now", filling the limit with
+                    #    departures that are too early to connect (#1138/#1139/#1140).
+                    # 2. PATH trains: Only include if beyond dynamic cutoff window
+                    #    (#1724). Only query the cutoff when PATH candidates
+                    #    actually exist (#2084).
+                    if path_cutoff_time is None and any(
+                        d.data_source == "PATH" for d in candidates
+                    ):
+                        path_cutoff_time = await self._get_path_cutoff_time(
+                            db, from_station, current_time, target_date
+                        )
+                    filtered = [
+                        dep
+                        for dep in candidates
+                        if dep.departure.scheduled_time
+                        and dep.departure.scheduled_time > gtfs_lower_bound
+                        and dep.data_source in allowed_sources
+                        and (
+                            dep.data_source != "PATH"
+                            or (
+                                path_cutoff_time is not None
+                                and dep.departure.scheduled_time > path_cutoff_time
+                            )
+                        )
+                    ]
+                    return await self._drop_subway_phantoms(
+                        db,
+                        filtered,
+                        current_time,
+                        from_codes=from_codes,
+                        to_codes=to_codes,
+                        realtime=realtime_departures,
+                    )
 
                 gtfs_response = await gtfs_service.get_scheduled_departures(
                     db=db,
@@ -1236,78 +1273,64 @@ class DepartureService:
                     line_codes=line_codes,
                     label_matched_stop=label_matched_stop,
                 )
-                gtfs_candidates = list(gtfs_response.departures)
-
-                # Tonight's trips filed under tomorrow's service (issue #1997).
-                next_service_day = target_date + timedelta(days=1)
-                next_day_end = min(
-                    time_to,
-                    ET.localize(datetime.combine(next_service_day, datetime.min.time()))
-                    + NEXT_SERVICE_DAY_OVERLAP,
+                gtfs_future = await _filter_gtfs_candidates(
+                    list(gtfs_response.departures)
                 )
-                if gtfs_lower_bound < next_day_end:
-                    next_day_response = await gtfs_service.get_scheduled_departures(
-                        db=db,
-                        from_station=from_station,
-                        to_station=to_station,
-                        target_date=next_service_day,
-                        limit=200,
-                        data_sources=allowed_sources,
-                        time_from=gtfs_lower_bound,
-                        line_codes=line_codes,
-                        label_matched_stop=label_matched_stop,
-                        # Bounded in SQL: unbounded, this read tomorrow's
-                        # first 200 trips on every board all day only to
-                        # keep the few before 02:00 (issue #2070).
-                        time_to=next_day_end,
-                    )
-                    gtfs_candidates.extend(next_day_response.departures)
-
-                # Filter GTFS departures:
-                # 1. Must be after the explicit time_from window (or current time
-                #    when time_from is in the past).  Without this, leg-2 queries
-                #    in trip_search — which set time_from to a future leg-1
-                #    arrival time — would receive GTFS departures starting from
-                #    "now", filling the limit with departures that are too early
-                #    to connect.  See issues #1138/#1139/#1140.
-                # 2. PATH trains: Only include if beyond dynamic cutoff window.
-                #    Cutoff tracks where real-time coverage actually ends, so
-                #    the timetable fills in behind it instead of being
-                #    suppressed to a fixed horizon that real-time may not reach
-                #    (#1724).  See _get_path_cutoff_time.
-                if "PATH" in allowed_sources:
-                    path_cutoff_time = await self._get_path_cutoff_time(
-                        db, from_station, current_time, target_date
-                    )
-                else:
-                    path_cutoff_time = current_time
-                gtfs_future = [
-                    dep
-                    for dep in gtfs_candidates
-                    if dep.departure.scheduled_time
-                    and dep.departure.scheduled_time > gtfs_lower_bound
-                    and dep.data_source in allowed_sources
-                    and (
-                        # Non-PATH: include all future departures
-                        dep.data_source != "PATH"
-                        # PATH: only include if beyond cutoff window
-                        or dep.departure.scheduled_time > path_cutoff_time
-                    )
-                ]
-                gtfs_future = await self._drop_subway_phantoms(
-                    db,
-                    gtfs_future,
-                    current_time,
-                    from_codes=from_codes,
-                    to_codes=to_codes,
-                    realtime=departures,
-                )
-
                 departures = self._merge_departures(
-                    realtime=departures,
+                    realtime=realtime_departures,
                     gtfs=gtfs_future,
                     suppressed_primary_keys=terminating_here,
                 )
+
+                # Tonight's trips filed under tomorrow's service (issue #1997).
+                # Every next_service_day departure starts at/after next_day_start,
+                # so skip the second GTFS query whenever today's surviving
+                # pre-midnight departures already fill `limit` (issue #2084).
+                next_service_day = target_date + timedelta(days=1)
+                next_day_start = ET.localize(
+                    datetime.combine(next_service_day, datetime.min.time())
+                )
+                next_day_end = min(time_to, next_day_start + NEXT_SERVICE_DAY_OVERLAP)
+                if gtfs_lower_bound < next_day_end:
+                    pre_midnight_count = sum(
+                        1
+                        for dep in departures
+                        if dep.departure.scheduled_time is not None
+                        and dep.departure.scheduled_time < next_day_start
+                        and (not line_codes or dep.line.code in line_codes)
+                        and self._stale_scheduled_cutoff(dep, current_time) is None
+                    )
+                    if pre_midnight_count < limit:
+                        next_day_perf_start = time.perf_counter()
+                        next_day_response = await gtfs_service.get_scheduled_departures(
+                            db=db,
+                            from_station=from_station,
+                            to_station=to_station,
+                            target_date=next_service_day,
+                            limit=200,
+                            data_sources=allowed_sources,
+                            time_from=gtfs_lower_bound,
+                            line_codes=line_codes,
+                            label_matched_stop=label_matched_stop,
+                            # Bounded in SQL: unbounded, this read tomorrow's
+                            # first 200 trips on every board all day only to
+                            # keep the few before 02:00 (issue #2070).
+                            time_to=next_day_end,
+                        )
+                        next_day_candidates = list(next_day_response.departures)
+                        if next_day_candidates:
+                            next_day_future = await _filter_gtfs_candidates(
+                                next_day_candidates
+                            )
+                            if next_day_future:
+                                departures = self._merge_departures(
+                                    realtime=realtime_departures,
+                                    gtfs=gtfs_future + next_day_future,
+                                    suppressed_primary_keys=terminating_here,
+                                )
+                        gtfs_next_day_ms = (
+                            time.perf_counter() - next_day_perf_start
+                        ) * 1000
             except Exception as e:
                 # GTFS merge failed - log warning but return real-time results
                 logger.warning(
@@ -1317,6 +1340,8 @@ class DepartureService:
                     error=str(e) or repr(e),
                     error_type=type(e).__name__,
                 )
+            finally:
+                gtfs_merge_ms = (time.perf_counter() - gtfs_merge_start) * 1000
 
             # Filter out SCHEDULED trains that are close to departure but weren't
             # discovered by the real-time system. Only applies to systems with
@@ -1333,6 +1358,24 @@ class DepartureService:
 
         # Apply limit to departures
         limited_departures = departures[:limit]
+
+        # PERFORMANCE: Log timing and result set metrics after the GTFS merge so
+        # total_ms and gtfs_merge_ms capture the full board request (issue #2084).
+        total_duration_ms = (time.perf_counter() - perf_start) * 1000
+        logger.info(
+            "departures_query_complete",
+            from_station=from_station,
+            to_station=to_station,
+            hide_departed=hide_departed,
+            jit_refresh_ms=round(jit_duration_ms, 1),
+            query_ms=round(query_duration_ms, 1),
+            gtfs_merge_ms=round(gtfs_merge_ms, 1),
+            gtfs_next_day_ms=round(gtfs_next_day_ms, 1),
+            total_ms=round(total_duration_ms, 1),
+            journeys_loaded=journeys_loaded,
+            journeys_returned=len(limited_departures),
+            skip_individual_refresh=skip_individual_refresh,
+        )
 
         # Check if a direct route exists between the two stations
         has_direct_route = True
@@ -1764,10 +1807,8 @@ class DepartureService:
 
         Everything else is kept, so a dark feed still degrades to the timetable.
         """
-        gtfs_subway_lines = {
-            dep.line.code for dep in gtfs if dep.data_source == "SUBWAY"
-        }
-        if not gtfs_subway_lines:
+        candidate_lines = {dep.line.code for dep in gtfs if dep.data_source == "SUBWAY"}
+        if not candidate_lines:
             return gtfs
 
         live = await db.execute(
@@ -1780,6 +1821,7 @@ class DepartureService:
                 TrainJourney.scheduled_departure,
             ).where(
                 TrainJourney.data_source == "SUBWAY",
+                TrainJourney.line_code.in_(candidate_lines),
                 TrainJourney.observation_type == "OBSERVED",
                 # A completed trip keeps its last stamp, so without this a
                 # line's final train would keep it "live" for the stale window.
@@ -1839,16 +1881,18 @@ class DepartureService:
             }
             stops = await db.execute(
                 select(GTFSTrip.trip_id, GTFSStopTime.station_code)
+                .distinct(GTFSTrip.trip_id)
                 .join(GTFSStopTime, GTFSStopTime.trip_id == GTFSTrip.id)
                 .where(
                     GTFSTrip.data_source == "SUBWAY",
                     GTFSTrip.trip_id.in_(static_ids),
+                    GTFSStopTime.station_code.is_not(None),
                 )
                 .order_by(GTFSTrip.trip_id, GTFSStopTime.stop_sequence)
             )
-            static_origins: dict[str, str | None] = {}
-            for static_id, station_code in stops:
-                static_origins.setdefault(static_ids[static_id], station_code)
+            static_origins = {
+                static_ids[static_id]: station_code for static_id, station_code in stops
+            }
             tracked.update(
                 tid
                 for tid, origins in short_key_origins.items()
@@ -1858,32 +1902,45 @@ class DepartureService:
         from_set = set(from_codes or ())
         to_set = set(to_codes or ())
         board_stations = from_set | to_set
-        dark_gtfs_lines = gtfs_subway_lines - live_lines
-        live_gtfs_lines = gtfs_subway_lines & live_lines
+        dark_gtfs_lines = candidate_lines - live_lines
+        live_gtfs_lines = candidate_lines & live_lines
 
-        out_of_service: dict[str, list[ServiceAlert]] = {}
-        candidate_stop_closures: dict[str, list[ServiceAlert]] = {}
+        out_of_service: dict[str, list[list[dict[str, Any]] | None]] = {}
+        candidate_stop_closures: dict[str, list[list[dict[str, Any]] | None]] = {}
         if dark_gtfs_lines or (live_gtfs_lines and board_stations):
             now_epoch = current_time.timestamp()
             alerts = await db.execute(
-                select(ServiceAlert).where(
+                select(
+                    ServiceAlert.affected_route_ids,
+                    ServiceAlert.affected_stop_ids,
+                    ServiceAlert.header_text,
+                    ServiceAlert.active_periods,
+                ).where(
                     ServiceAlert.data_source == "SUBWAY",
                     ServiceAlert.alert_type == "planned_work",
                     ServiceAlert.is_active.is_(True),
                 )
             )
-            for alert in alerts.scalars():
+            for row in alerts:
                 if dark_gtfs_lines:
-                    for line in subway_lines_out_of_service(alert):
+                    for line in subway_lines_out_of_service(row):
                         if line in dark_gtfs_lines:
-                            out_of_service.setdefault(line, []).append(alert)
-                if live_gtfs_lines and board_stations and alert.is_active_at(now_epoch):
-                    closing_lines, closed_stops = subway_lines_closing_stops(alert)
+                            out_of_service.setdefault(line, []).append(
+                                row.active_periods
+                            )
+                if (
+                    live_gtfs_lines
+                    and board_stations
+                    and ServiceAlert.periods_active_at(row.active_periods, now_epoch)
+                ):
+                    closing_lines, closed_stops = subway_lines_closing_stops(row)
                     if closed_stops & board_stations:
                         for line in closing_lines & live_gtfs_lines:
-                            candidate_stop_closures.setdefault(line, []).append(alert)
+                            candidate_stop_closures.setdefault(line, []).append(
+                                row.active_periods
+                            )
 
-        stop_closed: dict[str, list[ServiceAlert]] = {}
+        stop_closed: dict[str, list[list[dict[str, Any]] | None]] = {}
         if candidate_stop_closures:
             serving_board: set[str] = set()
             for dep in realtime or ():
@@ -1912,8 +1969,8 @@ class DepartureService:
                     )
                 )
             stop_closed = {
-                line: line_alerts
-                for line, line_alerts in candidate_stop_closures.items()
+                line: periods_list
+                for line, periods_list in candidate_stop_closures.items()
                 if line not in serving_board
             }
 
@@ -1928,12 +1985,12 @@ class DepartureService:
                 if origin is not None and origin <= current_time:
                     return True
                 return scheduled is not None and any(
-                    alert.is_active_at(scheduled.timestamp())
-                    for alert in stop_closed.get(dep.line.code, ())
+                    ServiceAlert.periods_active_at(periods, scheduled.timestamp())
+                    for periods in stop_closed.get(dep.line.code, ())
                 )
             return scheduled is not None and any(
-                alert.is_active_at(scheduled.timestamp())
-                for alert in out_of_service.get(dep.line.code, ())
+                ServiceAlert.periods_active_at(periods, scheduled.timestamp())
+                for periods in out_of_service.get(dep.line.code, ())
             )
 
         kept = [dep for dep in gtfs if not is_phantom(dep)]
@@ -3020,6 +3077,36 @@ class DepartureService:
 
         return merged
 
+    @staticmethod
+    def _stale_scheduled_cutoff(
+        dep: TrainDeparture,
+        current_time: datetime,
+    ) -> tuple[datetime, int] | None:
+        """Return ``(threshold, threshold_minutes)`` if ``dep`` is a stale
+        SCHEDULED train that should be hidden, else ``None``.
+
+        Always preserves:
+        - OBSERVED trains (we have real-time data)
+        - Cancelled trains (cancellations created from a SCHEDULED row must
+          stay visible in the upcoming list until their scheduled time passes)
+        - Systems without real-time data (e.g. PATCO)
+        """
+        if dep.observation_type == "OBSERVED":
+            return None
+        if dep.is_cancelled:
+            return None
+        if dep.data_source not in REAL_TIME_DATA_SOURCES:
+            return None
+
+        threshold_minutes = SCHEDULED_VISIBILITY_THRESHOLDS.get(
+            dep.data_source, DEFAULT_SCHEDULED_VISIBILITY_THRESHOLD_MINUTES
+        )
+        threshold = current_time + timedelta(minutes=threshold_minutes)
+        scheduled_time = dep.departure.scheduled_time
+        if scheduled_time and scheduled_time < threshold:
+            return threshold, threshold_minutes
+        return None
+
     def _filter_stale_scheduled_trains(
         self,
         departures: list[TrainDeparture],
@@ -3049,36 +3136,9 @@ class DepartureService:
         filtered_by_source: dict[str, int] = {}
 
         for dep in departures:
-            # Always show OBSERVED trains - we have real-time data
-            if dep.observation_type == "OBSERVED":
-                result.append(dep)
-                continue
-
-            # Always show cancelled trains. Cancellations created from a SCHEDULED
-            # row (cancelled before promotion to OBSERVED) would otherwise be
-            # filtered out below and disappear from `get_departures` entirely —
-            # while `get_recent_departures` only picks them up after their
-            # scheduled time, leaving a gap where the cancellation appears in
-            # neither list. The upstream SQL preserves cancelled rows precisely
-            # to surface them in the upcoming list, so we honor that here.
-            if dep.is_cancelled:
-                result.append(dep)
-                continue
-
-            # Always show SCHEDULED trains from systems without real-time data
-            if dep.data_source not in REAL_TIME_DATA_SOURCES:
-                result.append(dep)
-                continue
-
-            # Per-source threshold sized to the provider's discovery cadence
-            threshold_minutes = SCHEDULED_VISIBILITY_THRESHOLDS.get(
-                dep.data_source, DEFAULT_SCHEDULED_VISIBILITY_THRESHOLD_MINUTES
-            )
-            threshold = current_time + timedelta(minutes=threshold_minutes)
-
-            # For real-time systems: hide SCHEDULED trains if departure is imminent
-            scheduled_time = dep.departure.scheduled_time
-            if scheduled_time and scheduled_time < threshold:
+            cutoff = self._stale_scheduled_cutoff(dep, current_time)
+            if cutoff is not None:
+                threshold, threshold_minutes = cutoff
                 filtered_count += 1
                 filtered_by_source[dep.data_source] = (
                     filtered_by_source.get(dep.data_source, 0) + 1
@@ -3087,7 +3147,11 @@ class DepartureService:
                     "filtering_stale_scheduled_train",
                     train_id=dep.train_id,
                     data_source=dep.data_source,
-                    scheduled_time=scheduled_time.isoformat(),
+                    scheduled_time=(
+                        dep.departure.scheduled_time.isoformat()
+                        if dep.departure.scheduled_time
+                        else None
+                    ),
                     threshold=threshold.isoformat(),
                     threshold_minutes=threshold_minutes,
                 )
