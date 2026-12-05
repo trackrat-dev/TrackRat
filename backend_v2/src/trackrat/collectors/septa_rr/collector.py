@@ -8,7 +8,8 @@ matching static schedule is skipped — there is nothing to reconstruct from.
 
 import asyncio
 import logging
-from datetime import date, timedelta
+import re
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -37,7 +38,7 @@ from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
-from trackrat.utils.time import now_et
+from trackrat.utils.time import normalize_to_et, now_et, safe_datetime_subtract
 
 logger = logging.getLogger(__name__)
 
@@ -56,15 +57,39 @@ _FEED_FETCH_TIMEOUT_SECONDS = 60.0
 # can only belong to the current day. See ``_resolve_static_schedule``.
 _SERVICE_DAY_ROLLOVER_HOUR = 3
 
+# Maximum scheduled-departure difference for two SEPTA RR observations to be
+# treated as the same physical run under one train_id. Anything wider means
+# SEPTA scheduled two same-numbered runs on the same day (e.g. 5309P at 08:43
+# and 5309 at 09:28, issue #2087) and must be stored under a disambiguated id
+# instead of overwriting or skipping the second run.
+_COLLISION_DEPARTURE_TOLERANCE = timedelta(minutes=15)
 
-def _generate_train_id(trip_id: str) -> str:
-    """Derive a stable train id from a SEPTA trip_id.
+
+def _generate_train_id(trip_id: str, gtfs_train_id: str | None = None) -> str:
+    """Derive a stable train id from a SEPTA trip_id and optional GTFS short name.
 
     SEPTA RR trip_ids are ``<short_name>_<YYYYMMDD>_<SID...>`` (e.g.
-    ``CHW8312_20260718_SID189411``); the first segment is the GTFS
-    ``trip_short_name`` (``CHW8312``), unique per service day.
+    ``CHW8312_20260718_SID189411``). Usually the first segment matches the GTFS
+    ``trip_short_name``, but when SEPTA runs a suffixed section (e.g. ``5309P``
+    alongside ``5309``, issue #2087), ``trip_short_name`` can carry a trailing
+    letter suffix that ``trip_id`` omits. Preferring ``gtfs_train_id`` — while
+    preserving the leading route prefix from ``trip_id`` when ``gtfs_train_id``
+    is bare (``5309P`` -> ``MED5309P``) — keeps both runs distinct without
+    colliding through-routed inbound/outbound legs that share a bare number.
     """
-    return trip_id.split("_", 1)[0] or trip_id
+    base = trip_id.split("_", 1)[0] or trip_id
+    short = (gtfs_train_id or "").strip()
+    if not short:
+        return base
+    if short[0].isalpha():
+        return short
+    prefix_match = re.match(r"^[A-Za-z]+", base)
+    return f"{prefix_match.group(0)}{short}" if prefix_match else short
+
+
+def _disambiguate_train_id(train_id: str, origin_sched: datetime) -> str:
+    """Append the ET origin HHMM to separate colliding same-day runs (#2087)."""
+    return f"{train_id[:25]}_{normalize_to_et(origin_sched).strftime('%H%M')}"
 
 
 def resolve_arrivals(
@@ -196,6 +221,9 @@ class SeptaRailCollector:
                             )
                             stats["skipped_no_static"] += 1
                         else:
+                            train_id = _generate_train_id(
+                                trip.trip_id, static_stops[0].get("train_id")
+                            )
                             result, journey = await self._process_trip(
                                 session, trip, service_date, static_stops
                             )
@@ -203,8 +231,11 @@ class SeptaRailCollector:
                                 stats["discovered"] += 1
                             elif result == "updated":
                                 stats["updated"] += 1
-                            if journey is not None and journey.id is not None:
-                                analyzed_journeys.append(journey)
+                            if journey is not None:
+                                if journey.train_id:
+                                    train_id = journey.train_id
+                                if journey.id is not None:
+                                    analyzed_journeys.append(journey)
                 except Exception as e:
                     logger.error(f"Error processing SEPTA RR trip {trip.trip_id}: {e}")
                     stats["errors"] += 1
@@ -310,7 +341,8 @@ class SeptaRailCollector:
         the date survives a failure in here and presence stays scoped to the right
         service day (see ``collect``).
         """
-        train_id = _generate_train_id(trip.trip_id)
+        gtfs_train_id = static_stops[0].get("train_id") if static_stops else None
+        train_id = _generate_train_id(trip.trip_id, gtfs_train_id)
 
         route_info = get_septa_rr_route_info(trip.route_id)
         if route_info:
@@ -335,6 +367,7 @@ class SeptaRailCollector:
             )
             return None, None
 
+        origin_sched = merged_stops[0]["scheduled_departure"]
         existing = await session.execute(
             select(TrainJourney)
             .where(
@@ -346,6 +379,41 @@ class SeptaRailCollector:
         )
         journey = existing.scalar_one_or_none()
         first_arrival = min(arrivals, key=lambda a: a.arrival_time)
+
+        # Defensive guard (#2087): if an existing same-day row under this
+        # train_id belongs to a different departure slot (e.g. 08:43 5309P vs
+        # 09:28 5309 when GTFS lacks the suffix), disambiguate before the
+        # completed/cancelled check so the earlier run neither gets overwritten
+        # nor silently drops the later run once it finishes.
+        if (
+            journey is not None
+            and journey.scheduled_departure is not None
+            and origin_sched is not None
+            and abs(safe_datetime_subtract(journey.scheduled_departure, origin_sched))
+            > _COLLISION_DEPARTURE_TOLERANCE
+        ):
+            disambiguated_id = _disambiguate_train_id(train_id, origin_sched)
+            logger.warning(
+                "SEPTA RR train_id collision for %s on %s "
+                "(existing origin %s vs trip %s origin %s); using %s",
+                train_id,
+                journey_date,
+                journey.scheduled_departure.isoformat(),
+                trip.trip_id,
+                origin_sched.isoformat(),
+                disambiguated_id,
+            )
+            train_id = disambiguated_id
+            existing = await session.execute(
+                select(TrainJourney)
+                .where(
+                    TrainJourney.train_id == train_id,
+                    TrainJourney.journey_date == journey_date,
+                    TrainJourney.data_source == DATA_SOURCE,
+                )
+                .options(*JOURNEY_UPDATE_LOAD_OPTIONS)
+            )
+            journey = existing.scalar_one_or_none()
 
         if journey is not None and (journey.is_completed or journey.is_cancelled):
             return None, None
@@ -442,26 +510,51 @@ class SeptaRailCollector:
         self, session: AsyncSession, journey: TrainJourney
     ) -> None:
         """JIT refresh for a single journey (called by DepartureService)."""
-        if journey.data_source != DATA_SOURCE or journey.journey_date is None:
+        if (
+            journey.data_source != DATA_SOURCE
+            or journey.journey_date is None
+            or not journey.train_id
+        ):
             return
 
         trip_updates = await self.client.get_trip_updates()
-        trip = next(
-            (
-                t
-                for t in trip_updates
-                if _generate_train_id(t.trip_id) == journey.train_id
-            ),
-            None,
-        )
-        if trip is None:
-            logger.debug(f"No matching SEPTA RR trip for journey {journey.train_id}")
-            return
+        base_id = journey.train_id.split("_", 1)[0]
+        trip: SeptaRailTripUpdate | None = None
+        static_stops: list[dict[str, Any]] | None = None
+        for candidate in trip_updates:
+            cand_base = _generate_train_id(candidate.trip_id)
+            if cand_base != base_id and not (
+                base_id.startswith(cand_base) and base_id[len(cand_base) :].isalpha()
+            ):
+                continue
+            cand_stops = await self._gtfs_service.get_static_stop_times(
+                session, DATA_SOURCE, candidate.trip_id, journey.journey_date
+            )
+            if not cand_stops:
+                continue
+            resolved_id = _generate_train_id(
+                candidate.trip_id, cand_stops[0].get("train_id")
+            )
+            if resolved_id != journey.train_id and resolved_id != base_id:
+                continue
+            origin_sched = cand_stops[0].get("departure_time") or cand_stops[0].get(
+                "arrival_time"
+            )
+            if (
+                journey.scheduled_departure is not None
+                and origin_sched is not None
+                and abs(
+                    safe_datetime_subtract(journey.scheduled_departure, origin_sched)
+                )
+                > _COLLISION_DEPARTURE_TOLERANCE
+            ):
+                continue
+            trip = candidate
+            static_stops = cand_stops
+            break
 
-        static_stops = await self._gtfs_service.get_static_stop_times(
-            session, DATA_SOURCE, trip.trip_id, journey.journey_date
-        )
-        if not static_stops:
+        if trip is None or static_stops is None:
+            logger.debug(f"No matching SEPTA RR trip for journey {journey.train_id}")
             return
         arrivals = resolve_arrivals(trip, static_stops)
         if not arrivals:

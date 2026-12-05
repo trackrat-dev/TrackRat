@@ -1200,15 +1200,73 @@ def _norm_train_number(train_id: str) -> str:
     SEPTA's Arrivals API and TrackRat both identify SEPTA Regional Rail trains by
     the GTFS ``trip_short_name``, but the line prefix is inconsistent between them
     (TrackRat keeps ``CHW8312`` from the trip_id; SEPTA's board may report the
-    bare ``8312`` or a differently-prefixed ``WTR8360``). SEPTA RR train numbers
-    are unique per service day, so the digit sequence identifies the train
-    regardless of prefix. Falls back to the uppercased string when there are no
-    digits so non-numeric ids still compare sanely.
+    bare ``8312`` or a differently-prefixed ``WTR8360``). Strip only the leading
+    route prefix (and any TrackRat ``_HHMM`` disambiguation suffix) so trailing
+    letter suffixes like ``5309P`` stay distinct from ``5309`` (#2087). Falls back
+    to the uppercased string when there are no digits.
     """
-    if not train_id:
+    cleaned = train_id.strip().upper()
+    if not cleaned:
         return ""
-    digits = "".join(ch for ch in train_id if ch.isdigit())
-    return digits or train_id.strip().upper()
+    base = cleaned.split("_", 1)[0] or cleaned
+    stripped = re.sub(r"^[A-Z-]+", "", base)
+    return stripped if any(ch.isdigit() for ch in stripped) else cleaned
+
+
+def _pair_train_number_group(
+    gt_group: list[GroundTruthArrival],
+    tr_group: list[TrackRatDeparture],
+) -> tuple[
+    list[tuple[GroundTruthArrival, TrackRatDeparture]],
+    list[GroundTruthArrival],
+    list[TrackRatDeparture],
+]:
+    """Pair same-number GT and TR runs in time order minimizing total |delta|.
+
+    Maximizes match count (``min(len(gt_group), len(tr_group))``) first and
+    minimizes total absolute time difference second. Unlike ``pair_by_train_id``,
+    pairs beyond tolerance are still returned so ``compare_by_train_number``
+    surfaces genuine time drift as ``within_tolerance=False`` (FAIL).
+    """
+    gt_sorted = sorted(gt_group, key=lambda g: g.expected_time)
+    tr_sorted = sorted(tr_group, key=lambda t: t.departure_time)
+    m, n = len(gt_sorted), len(tr_sorted)
+
+    def better(left: IdPairing, right: IdPairing) -> IdPairing:
+        if left[0] != right[0]:
+            return left if left[0] > right[0] else right
+        if left[1] != right[1]:
+            return left if left[1] < right[1] else right
+        return left if left[2] < right[2] else right
+
+    dp: list[list[IdPairing]] = [
+        [(0, 0, ()) for _ in range(n + 1)] for _ in range(m + 1)
+    ]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            best = better(dp[i - 1][j], dp[i][j - 1])
+            delta = abs(
+                int(
+                    (
+                        tr_sorted[j - 1].departure_time - gt_sorted[i - 1].expected_time
+                    ).total_seconds()
+                )
+            )
+            prev = dp[i - 1][j - 1]
+            cand: IdPairing = (
+                prev[0] + 1,
+                prev[1] + delta,
+                prev[2] + ((i - 1, j - 1),),
+            )
+            dp[i][j] = better(best, cand)
+
+    chosen = dp[m][n][2]
+    matched_gt = {i for i, _ in chosen}
+    matched_tr = {j for _, j in chosen}
+    pairs = [(gt_sorted[i], tr_sorted[j]) for i, j in chosen]
+    gt_left = [g for i, g in enumerate(gt_sorted) if i not in matched_gt]
+    tr_left = [t for j, t in enumerate(tr_sorted) if j not in matched_tr]
+    return pairs, gt_left, tr_left
 
 
 def compare_by_train_number(
@@ -1227,6 +1285,11 @@ def compare_by_train_number(
     the train number guarantees overlap whenever both sources see the same
     physical train.
 
+    When multiple runs share a normalized number (e.g. a departed earlier run
+    alongside an upcoming run under ``hide_departed=false``, #2087), runs within
+    each key are paired in time order to minimize total time delta rather than
+    blindly letting the first TrackRat row win.
+
     A GT and TR entry sharing a normalized train number form a match, with
     ``delta_seconds`` = TR departure minus GT expected time (signed) and
     ``within_tolerance`` set from ``tolerance_minutes``. GT trains with no
@@ -1236,25 +1299,32 @@ def compare_by_train_number(
     """
     result = TrainNumberComparison(station=station)
 
-    # Index TrackRat departures by normalized train number. First occurrence
-    # wins; any extras (duplicate numbers, or entries with no number) are
-    # surfaced as tr_only so nothing is silently dropped.
-    tr_by_number: dict[str, TrackRatDeparture] = {}
-    tr_leftover: list[TrackRatDeparture] = []
+    gt_by_number: dict[str, list[GroundTruthArrival]] = {}
+    for gt in gt_arrivals:
+        key = _norm_train_number(gt.train_id)
+        if key:
+            gt_by_number.setdefault(key, []).append(gt)
+        else:
+            result.gt_only.append(gt)
+
+    tr_by_number: dict[str, list[TrackRatDeparture]] = {}
     for tr in tr_departures:
         key = _norm_train_number(tr.train_id)
-        if key and key not in tr_by_number:
-            tr_by_number[key] = tr
+        if key:
+            tr_by_number.setdefault(key, []).append(tr)
         else:
-            tr_leftover.append(tr)
+            result.tr_only.append(tr)
 
     tolerance_secs = tolerance_minutes * 60
     matched_keys: set[str] = set()
-    for gt in gt_arrivals:
-        key = _norm_train_number(gt.train_id)
-        tr = tr_by_number.get(key) if key else None
-        if tr is not None and key not in matched_keys:
-            matched_keys.add(key)
+    for key, gt_group in gt_by_number.items():
+        tr_group = tr_by_number.get(key)
+        if not tr_group:
+            result.gt_only.extend(gt_group)
+            continue
+        matched_keys.add(key)
+        pairs, gt_left, tr_left = _pair_train_number_group(gt_group, tr_group)
+        for gt, tr in pairs:
             delta = int((tr.departure_time - gt.expected_time).total_seconds())
             result.matches.append(
                 TrainNumberMatch(
@@ -1264,13 +1334,12 @@ def compare_by_train_number(
                     within_tolerance=abs(delta) <= tolerance_secs,
                 )
             )
-        else:
-            result.gt_only.append(gt)
+        result.gt_only.extend(gt_left)
+        result.tr_only.extend(tr_left)
 
-    for key, tr in tr_by_number.items():
+    for key, tr_group in tr_by_number.items():
         if key not in matched_keys:
-            result.tr_only.append(tr)
-    result.tr_only.extend(tr_leftover)
+            result.tr_only.extend(tr_group)
 
     return result
 

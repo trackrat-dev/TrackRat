@@ -1409,6 +1409,41 @@ class TestGetStaticStopTimes:
         assert result is not None
         assert result[0]["station_code"] == "GCT"
 
+    @pytest.mark.asyncio
+    async def test_includes_gtfs_trip_train_id_when_present(self):
+        """Static stops carry GTFSTrip.train_id so SEPTA RR can preserve
+        suffixed trip_short_name values like '5309P' (#2087)."""
+        mock_db = AsyncMock()
+        target_date = date(2026, 11, 29)
+        mock_stop = MagicMock()
+        mock_stop.station_code = "SEPR90005"
+        mock_stop.stop_sequence = 1
+        mock_stop.arrival_time = "08:43:00"
+        mock_stop.departure_time = "08:43:00"
+        mock_result = MagicMock()
+        mock_result.all.return_value = [mock_stop]
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        trip_row = MagicMock()
+        trip_row.id = 99
+        trip_row.train_id = "5309P"
+
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", return_value={"SID1"}
+            ),
+            patch.object(
+                self.service, "_find_trip_in_source", return_value=trip_row
+            ),
+        ):
+            result = await self.service.get_static_stop_times(
+                mock_db, "SEPTA_RR", "MED5309_20261129_SID1", target_date
+            )
+
+        assert result is not None
+        assert result[0]["station_code"] == "SEPR90005"
+        assert result[0]["train_id"] == "5309P"
+
     @pytest.mark.parametrize(
         ("trip_id", "expected"),
         [
