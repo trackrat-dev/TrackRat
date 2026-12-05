@@ -1124,7 +1124,9 @@ final class APIService: ObservableObject {
             cancellationReason: departure.cancellationReason,
             isCompleted: false, // Departures are never completed at search time
             dataSource: departure.dataSource,
-            stops: nil
+            stops: nil,
+            carCount: departure.carCount,
+            crowding: departure.crowding
         )
     }
 
@@ -1164,7 +1166,9 @@ final class APIService: ObservableObject {
                         atStationCode: $0.atStationCode,
                         nextStationCode: $0.nextStationCode
                     )
-                }
+                },
+                carCount: leg.carCount,
+                crowding: leg.crowding
             )
         }
 
@@ -1316,7 +1320,9 @@ final class APIService: ObservableObject {
             isCompleted: details.isCompleted,
             dataSource: details.dataSource,
             stops: stops,
-            trackPrediction: trackPrediction
+            trackPrediction: trackPrediction,
+            carCount: details.carCount,
+            crowding: details.crowding
         )
     }
 

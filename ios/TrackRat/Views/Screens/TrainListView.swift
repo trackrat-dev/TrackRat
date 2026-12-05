@@ -478,6 +478,10 @@ struct TrainCard: View {
                 Text("Departed")
                     .font(.caption)
                     .foregroundColor(Color.black.opacity(0.5))
+            } else if let crowdingLine = train.crowdingLine {
+                Text(crowdingLine)
+                    .font(.caption)
+                    .foregroundColor(isBoardingAtOrigin ? .white.opacity(0.9) : .black.opacity(0.6))
             }
 
             // Track and status - only show for boarding trains at origin

@@ -47,6 +47,11 @@ struct TrainRow: View {
                         Text("Cancelled")
                             .font(.caption.bold())
                             .foregroundColor(.red)
+                    } else if let crowdingLine = train.crowdingLine {
+                        Text(crowdingLine)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                 }
             }

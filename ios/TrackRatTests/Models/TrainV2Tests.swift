@@ -1980,4 +1980,74 @@ class TrainV2Tests: XCTestCase {
         XCTAssertNil(stops.journeyRange(from: "XX", to: "HB"), "Unknown origin shows every stop")
         XCTAssertNil(stops.journeyRange(from: "HB", to: "PS"), "Reversed journey shows every stop")
     }
+
+    // MARK: - Crowding Line
+
+    private let fewSeats = V2Crowding(
+        level: "FEW_SEATS",
+        quieterSection: "rear",
+        source: "live",
+        observedAt: Date(),
+        summary: "Few seats left · more room in the back"
+    )
+
+    func testCrowdingLineJoinsCarCountAndSummary() {
+        var train = createTestTrainV2()
+        train.carCount = 10
+        train.crowding = fewSeats
+        XCTAssertEqual(train.crowdingLine, "10 cars · Few seats left · more room in the back")
+    }
+
+    func testCrowdingLineShowsEitherPartAlone() {
+        var train = createTestTrainV2()
+        train.carCount = 8
+        XCTAssertEqual(train.crowdingLine, "8 cars")
+        train.carCount = nil
+        train.crowding = fewSeats
+        XCTAssertEqual(train.crowdingLine, "Few seats left · more room in the back")
+    }
+
+    func testCrowdingLineUsesSingularForOneCar() {
+        var train = createTestTrainV2()
+        train.carCount = 1
+        XCTAssertEqual(train.crowdingLine, "1 car")
+    }
+
+    func testCrowdingLineIsNilWhenNothingIsKnown() {
+        var train = createTestTrainV2()
+        XCTAssertNil(train.crowdingLine)
+        train.carCount = 0
+        XCTAssertNil(train.crowdingLine)
+    }
+
+    func testDirectTripCarriesCrowdingToTrain() {
+        let timing = StationTiming(code: "NY", name: "New York Penn Station", scheduledTime: Date(), updatedTime: nil, actualTime: nil, track: nil)
+        let leg = TripLeg(
+            trainId: "L1978",
+            journeyDate: nil,
+            line: LineInfo(code: "RK", name: "Ronkonkoma", color: "#A626AA"),
+            dataSource: "LIRR",
+            destination: "Ronkonkoma",
+            boarding: timing,
+            alighting: timing,
+            observationType: "OBSERVED",
+            isCancelled: false,
+            trainPosition: nil,
+            carCount: 10,
+            crowding: fewSeats
+        )
+        let trip = TripOption(legs: [leg], transfers: [], departureTime: Date(), arrivalTime: Date(), totalDurationMinutes: 81, isDirect: true)
+        let train = trip.asTrainV2()
+        XCTAssertEqual(train?.carCount, 10)
+        XCTAssertEqual(train?.crowding, fewSeats)
+    }
+
+    func testCachedTrainKeepsCrowdingThroughCoding() throws {
+        var train = createTestTrainV2()
+        train.carCount = 6
+        train.crowding = fewSeats
+        let decoded = try JSONDecoder().decode(TrainV2.self, from: JSONEncoder().encode(train))
+        XCTAssertEqual(decoded.carCount, 6)
+        XCTAssertEqual(decoded.crowding?.summary, fewSeats.summary)
+    }
 }
