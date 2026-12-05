@@ -9,8 +9,8 @@ Collectors map their source's ratings onto LEVELS and store:
 - ``JourneyStop.crowding_observed``: the train's level just after it left that
   stop. Nothing reads it yet: it is the history a later "usually busy" cue needs.
 
-Sources: TrainTime (Metro-North and LIRR, ``collectors/traintime``) and NJT's
-``CAPACITY`` field (``collectors/njt/capacity.py``).
+Sources: TrainTime (Metro-North and LIRR, ``collectors/traintime.py``) and the
+train-level load in NJT's ``CAPACITY`` field (``collectors/njt/capacity.py``).
 """
 
 from datetime import datetime, timedelta
@@ -72,6 +72,15 @@ def live_reading(
         "level": level,
         "quieter_section": quieter_section(car_levels) if car_levels else None,
     }
+
+
+def is_newer_reading(stored: dict[str, Any] | None, observed_at: datetime) -> bool:
+    """True if a reading taken at ``observed_at`` is newer than ``stored``.
+
+    Sources repeat a reading until the train reports again, so an equal or
+    older one changes nothing.
+    """
+    return not stored or datetime.fromisoformat(stored["observed_at"]) < observed_at
 
 
 def record_departure_crowding(

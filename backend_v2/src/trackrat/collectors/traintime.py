@@ -24,7 +24,11 @@ from structlog import get_logger
 
 from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
-from trackrat.services.crowding import live_reading, record_departure_crowding
+from trackrat.services.crowding import (
+    is_newer_reading,
+    live_reading,
+    record_departure_crowding,
+)
 from trackrat.settings import get_settings
 
 logger = get_logger(__name__)
@@ -179,10 +183,10 @@ def apply_run(journey: Row[Any], run: dict[str, Any]) -> dict[str, Any]:
     if not level or not sensed_at:
         return values
     observed_at = _time(sensed_at)
-    previous = journey.crowding or {}
-    if previous and datetime.fromisoformat(previous["observed_at"]) >= observed_at:
+    if not is_newer_reading(journey.crowding, observed_at):
         return values
-    levels, order = car_levels(consist.get("cars") or [], previous.get("car_order"))
+    previous_order = (journey.crowding or {}).get("car_order")
+    levels, order = car_levels(consist.get("cars") or [], previous_order)
     values["crowding"] = {
         **live_reading(level, observed_at, levels),
         "car_order": order,

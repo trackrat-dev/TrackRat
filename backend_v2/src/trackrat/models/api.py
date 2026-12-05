@@ -396,6 +396,8 @@ class NJTransitTrainData(BaseModel):
     DESTINATION: str
     TRANSFERAT: str = ""
     STOPS: list[NJTransitStopData]
+    # Passenger counts for trains with counters (collectors/njt/capacity.py).
+    CAPACITY: list[dict[str, Any]] = []
 
 
 # Amtrak API Models

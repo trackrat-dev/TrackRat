@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import NJTransitClient, TrainNotFoundError
 from trackrat.collectors.njt.journey import JourneyCollector as NJTJourneyCollector
 from trackrat.collectors.njt.journey import normalize_njt_stop_times
@@ -1953,6 +1954,9 @@ class DepartureService:
                         if stops_data:
                             await self._update_stops_from_embedded_data(
                                 db, journey, stops_data
+                            )
+                            await apply_njt_capacity(
+                                db, journey, train_data.get("CAPACITY") or []
                             )
                             journey.has_complete_journey = True
                             journey.stops_count = len(stops_data)

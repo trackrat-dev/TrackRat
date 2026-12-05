@@ -12,6 +12,7 @@ from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.crowding import (
     LIVE_MAX_AGE,
     crowding_cue,
+    is_newer_reading,
     live_reading,
     quieter_section,
     record_departure_crowding,
@@ -68,6 +69,14 @@ def test_live_reading_without_car_levels_has_no_section() -> None:
         "level": "FEW_SEATS",
         "quieter_section": None,
     }
+
+
+def test_is_newer_reading_only_for_a_later_time() -> None:
+    stored = live_reading("FEW_SEATS", NOW, None)
+    assert is_newer_reading(None, NOW)
+    assert is_newer_reading(stored, NOW + timedelta(seconds=1))
+    assert not is_newer_reading(stored, NOW)
+    assert not is_newer_reading(stored, NOW - timedelta(minutes=1))
 
 
 def _stops() -> list[JourneyStop]:
