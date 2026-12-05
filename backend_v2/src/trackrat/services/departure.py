@@ -92,13 +92,35 @@ def _stale_njt_station_conditions(
     Includes ``target_date - 1`` alongside ``target_date`` because
     cross-midnight runs carry their origin's service date and are still in
     progress after midnight (issue #2066, docs/journey-lifecycle.md §3).
-    Bounded to those two dates so historical rows are never scanned.
+    Prior-day rows are bounded to stops scheduled at or after
+    ``start_of_target_date - 3h`` (21:00 ET the previous evening) so
+    yesterday's daytime uncompleted rows don't stay perpetually stale all day
+    or starve today's runs in the per-train refresh pass. Repeating the date
+    window on ``JourneyStop.journey_date`` keeps Postgres partition pruning
+    active.
     """
+    previous_date = target_date - timedelta(days=1)
+    prior_day_stop_cutoff = ET.localize(
+        datetime.combine(target_date, datetime.min.time())
+    ) - timedelta(hours=3)
     return [
         JourneyStop.station_code.in_(expand_station_codes(station_code)),
+        JourneyStop.journey_date >= previous_date,
+        JourneyStop.journey_date <= target_date,
+        JourneyStop.journey_date == TrainJourney.journey_date,
         TrainJourney.data_source == "NJT",
-        TrainJourney.journey_date >= target_date - timedelta(days=1),
+        TrainJourney.journey_date >= previous_date,
         TrainJourney.journey_date <= target_date,
+        or_(
+            TrainJourney.journey_date == target_date,
+            and_(
+                TrainJourney.journey_date == previous_date,
+                func.coalesce(
+                    JourneyStop.scheduled_departure, JourneyStop.scheduled_arrival
+                )
+                >= prior_day_stop_cutoff,
+            ),
+        ),
         TrainJourney.last_updated_at < cutoff_time,
         TrainJourney.is_expired.is_not(True),
         TrainJourney.is_completed.is_not(True),
@@ -1722,6 +1744,7 @@ class DepartureService:
         )
         cutoff_time = current_time - timedelta(seconds=60)
         from_codes = expand_station_codes(from_station)
+        previous_date = target_date - timedelta(days=1)
 
         result = await db.scalar(
             select(TrainJourney.id)
@@ -1729,8 +1752,11 @@ class DepartureService:
             .where(
                 and_(
                     JourneyStop.station_code.in_(from_codes),
+                    JourneyStop.journey_date >= previous_date,
+                    JourneyStop.journey_date <= target_date,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
                     TrainJourney.data_source == "NJT",
-                    TrainJourney.journey_date == target_date,
+                    TrainJourney.journey_date.in_([previous_date, target_date]),
                     TrainJourney.observation_type == "SCHEDULED",
                     TrainJourney.last_updated_at < cutoff_time,
                     TrainJourney.is_expired.is_not(True),

@@ -165,14 +165,19 @@ the date any code happened to run:
 - NJT discovery and the station-board refresh (`DepartureService`) both resolve
   a board sighting against candidate rows in `{sighting_date - 1, sighting_date}`
   (or `{today - 1, today, today + 1}` for the board refresh) via
-  `njt_row_for_board_item` (#2066): a candidate with scheduled stops must have
-  a stop at the polled station whose `scheduled_departure` (or
-  `scheduled_arrival`) matches the item's `SCHED_DEP_DATE` within
-  `BOARD_STOP_MATCH_TOLERANCE_SECONDS` (2 min), never falling back to the 6h
-  origin-offset heuristic (`njt_run_offset_seconds`) once scheduled stops
-  exist. Only stop-less candidates (freshly discovered rows before collection)
-  use the 6h offset. When no candidate matches, discovery files a new row under
-  `SCHED_DEP_DATE`'s date — or skips if that date already holds a different run.
+  `njt_row_for_board_item` (#2066): a candidate with a scheduled stop at the
+  polled station (matching equivalent codes such as `SC`/`SE`/`TS`) must match
+  the item's `SCHED_DEP_DATE` within `BOARD_STOP_MATCH_TOLERANCE_SECONDS`
+  (2 min), comparing `scheduled_departure` (or `scheduled_arrival`) only and
+  never falling back to the 6h origin-offset heuristic
+  (`njt_run_offset_seconds`) even when `has_complete_journey=False`. Without a
+  scheduled stop at the polled station, complete journeys
+  (`has_complete_journey=True`) are rejected with no fallback, while incomplete
+  rows (`has_complete_journey=False` — freshly discovered rows before
+  collection, or 1-stop `schedule.py` placeholders whose single stop is at
+  another station) fall back to the 6h offset. When no candidate matches,
+  discovery files a new row under `SCHED_DEP_DATE`'s date — or skips if that
+  date already holds a different run.
 - NJT schedule generation derives each train's date from its **earliest**
   departure across all stations in the 27-hour window (#1499 — stamping the
   run date created a zombie duplicate for every after-midnight departure;

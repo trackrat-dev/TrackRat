@@ -24,7 +24,7 @@ from trackrat.collectors.njt.refresh_outcome import (
     mark_refresh_attempted,
     mark_refresh_failed,
 )
-from trackrat.config.stations import get_station_name
+from trackrat.config.stations import expand_station_codes, get_station_name
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
@@ -153,6 +153,7 @@ def _njt_stop_match_offset_seconds(
 ) -> float | None:
     """Match a board sighting against a candidate's scheduled stop at station_code.
 
+    Matches across equivalent station codes (e.g. SC/SE/TS at Secaucus).
     Compares against ``scheduled_departure`` (falling back to
     ``scheduled_arrival``) only — never ``updated_departure`` or
     ``updated_arrival``, whose NJT semantics depend on stop position
@@ -160,9 +161,10 @@ def _njt_stop_match_offset_seconds(
     """
     if board_departure.tzinfo is None:
         board_departure = ET.localize(board_departure)
+    station_codes = set(expand_station_codes(station_code))
     best: float | None = None
     for stop in stops:
-        if stop.station_code != station_code:
+        if stop.station_code not in station_codes:
             continue
         stop_sched = stop.scheduled_departure or stop.scheduled_arrival
         if stop_sched is None:
@@ -188,36 +190,55 @@ def njt_row_for_board_item(
     Shared by both NJT station-board writers (discovery and DepartureService)
     so they agree on which run a sighting belongs to (issue #2066).
 
-    - When a candidate has scheduled stops (any stop with ``scheduled_departure``
-      or ``scheduled_arrival``), require a stop at ``station_code`` within
-      ``BOARD_STOP_MATCH_TOLERANCE_SECONDS`` of the item's ``SCHED_DEP_DATE``.
-      If none matches, the candidate is not this run — do not fall back to the
-      6h origin offset (otherwise an evening run on day D could absorb an
-      early-morning run on D+1 before D+1's row exists).
-    - Only candidates with no scheduled stops yet (freshly discovered rows
-      before collection) fall back to ``njt_run_offset_seconds``.
+    - When a candidate has a scheduled stop at ``station_code`` (including
+      equivalent codes such as SC/SE/TS), require that stop's scheduled time
+      to match the item's ``SCHED_DEP_DATE`` within
+      ``BOARD_STOP_MATCH_TOLERANCE_SECONDS`` (tier 0). If it disagrees, reject
+      the candidate with no fallback, even when ``has_complete_journey`` is
+      False.
+    - When a candidate has no scheduled stop at ``station_code``:
+      - If ``has_complete_journey`` is True, reject with no fallback (preserves
+        strictness against an evening run on day D absorbing a next-day
+        early-morning run on D+1 before D+1's row exists).
+      - If ``has_complete_journey`` is False (freshly discovered rows before
+        collection, or 1-stop ``schedule.py`` placeholders whose single stop
+        is at another station), fall back to ``njt_run_offset_seconds``
+        (tier 1).
 
     An item without ``SCHED_DEP_DATE`` cannot be placed by time and keeps the
-    legacy rule (today's row).
+    legacy rule (today's row). A malformed ``SCHED_DEP_DATE`` returns ``None``.
     """
     sched_dep = board_item.get("SCHED_DEP_DATE")
     if not sched_dep:
         return next((j for j in candidates if j.journey_date == today), None)
-    board_departure = parse_njt_time(sched_dep)
+    try:
+        board_departure = parse_njt_time(sched_dep)
+    except (ValueError, TypeError, OverflowError):
+        logger.warning(
+            "invalid_board_sched_dep_date",
+            train_id=board_item.get("TRAIN_ID"),
+            station_code=station_code,
+            sched_dep=sched_dep,
+        )
+        return None
 
+    station_codes = set(expand_station_codes(station_code))
     best: TrainJourney | None = None
     best_key: tuple[int, float] | None = None
     for candidate in candidates:
         stops = candidate.stops
-        has_scheduled_stops = any(
-            s.scheduled_departure is not None or s.scheduled_arrival is not None
+        has_scheduled_stop_at_station = any(
+            s.station_code in station_codes
+            and (s.scheduled_departure is not None or s.scheduled_arrival is not None)
             for s in stops
         )
-        if has_scheduled_stops:
+        if has_scheduled_stop_at_station:
             offset = _njt_stop_match_offset_seconds(
                 stops, station_code, board_departure
             )
             tier = 0
+        elif candidate.has_complete_journey:
+            continue
         else:
             if candidate.scheduled_departure is None:
                 continue

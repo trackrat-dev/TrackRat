@@ -6,22 +6,27 @@ so its run is filed under the day it left. Both the station-board refresh
 (``DepartureService``) and discovery (``TrainDiscoveryCollector``) share
 ``njt_row_for_board_item``:
 
-- Candidates with scheduled stops must match at the polled station within
-  ``BOARD_STOP_MATCH_TOLERANCE_SECONDS`` (2 min), comparing scheduled times
-  only (never ``updated_departure`` / ``updated_arrival``), with no fallback to
-  the 6h origin offset.
-- Only candidates with no scheduled stops yet (freshly discovered rows before
-  collection) fall back to ``njt_run_offset_seconds``.
+- Candidates with a scheduled stop at the polled station (including equivalent
+  codes like SC/SE/TS) must match within ``BOARD_STOP_MATCH_TOLERANCE_SECONDS``
+  (2 min), comparing scheduled times only (never ``updated_departure`` /
+  ``updated_arrival``), with no fallback to the 6h origin offset — even when
+  ``has_complete_journey=False``.
+- Candidates without a scheduled stop at the polled station are rejected when
+  ``has_complete_journey=True``, and fall back to ``njt_run_offset_seconds``
+  only when ``has_complete_journey=False`` (freshly discovered rows before
+  collection, or 1-stop ``schedule.py`` placeholders at another station).
 
-These tests run against real Postgres through ``process_discovered_trains`` and
-``DepartureService._ensure_fresh_station_data``.
+These tests run against real Postgres through ``process_discovered_trains``,
+``DepartureService._ensure_fresh_station_data``,
+``DepartureService._has_imminent_scheduled_njt``, and
+``_stale_njt_station_conditions``.
 """
 
 from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import selectinload
 
 from trackrat.collectors.njt.discovery import TrainDiscoveryCollector
@@ -31,7 +36,7 @@ from trackrat.collectors.njt.journey import (
 )
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
-from trackrat.services.departure import DepartureService
+from trackrat.services.departure import DepartureService, _stale_njt_station_conditions
 from trackrat.utils.time import ET, now_et
 
 NIGHT = date(2026, 11, 20)
@@ -252,6 +257,111 @@ class TestBoardItemRow:
 
         assert picked is today
 
+    def test_incomplete_one_stop_placeholder_matches_at_different_station(self):
+        """A schedule.py 1-stop placeholder falls back to 6h offset at other stations."""
+        placeholder = _row(
+            "3810", NEXT_NIGHT, _at(NEXT_NIGHT, 5, 0), has_complete_journey=False
+        )
+        _stop(
+            placeholder,
+            "MP",
+            "Metropark",
+            None,
+            scheduled_departure=_at(NEXT_NIGHT, 5, 15),
+            scheduled_arrival=_at(NEXT_NIGHT, 5, 15),
+        )
+        item = {"TRAIN_ID": "3810", "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 5, 45))}
+
+        picked = njt_row_for_board_item(
+            [placeholder], item, NEXT_NIGHT, station_code="NY"
+        )
+        assert picked is placeholder
+
+    def test_incomplete_one_stop_placeholder_rejects_mismatched_time_at_same_station(
+        self,
+    ):
+        """Even with has_complete_journey=False, a stop at station_code must agree."""
+        placeholder = _row("3892", NIGHT, _at(NIGHT, 20, 0), has_complete_journey=False)
+        _stop(
+            placeholder,
+            "TR",
+            "Trenton",
+            None,
+            scheduled_departure=_at(NIGHT, 20, 0),
+            scheduled_arrival=_at(NIGHT, 20, 0),
+        )
+        item = {"TRAIN_ID": "3892", "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 30))}
+
+        assert (
+            njt_row_for_board_item([placeholder], item, NEXT_NIGHT, station_code="TR")
+            is None
+        )
+
+    def test_complete_journey_without_polled_station_is_rejected(self):
+        """A complete journey missing station_code never falls back to the 6h offset."""
+        evening = _row("3892", NIGHT, _at(NIGHT, 20, 0), has_complete_journey=True)
+        _stop(evening, "TR", "Trenton", 0, scheduled_departure=_at(NIGHT, 20, 0))
+        _stop(
+            evening,
+            "NY",
+            "New York Penn Station",
+            1,
+            scheduled_arrival=_at(NIGHT, 21, 30),
+        )
+        item = {"TRAIN_ID": "3892", "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 30))}
+
+        assert (
+            njt_row_for_board_item([evening], item, NEXT_NIGHT, station_code="MU")
+            is None
+        )
+
+    def test_equivalent_station_codes_match_and_enforce_tolerance(self):
+        """SC matches stops stored as SE or TS, and enforces 2-min tolerance across them."""
+        for stored_code in ("SE", "TS"):
+            last_night = _row("3888", NIGHT, _at(NIGHT, 23, 23))
+            _stop(
+                last_night,
+                stored_code,
+                "Secaucus Junction",
+                1,
+                scheduled_departure=_at(NEXT_NIGHT, 0, 55),
+            )
+            item = {"TRAIN_ID": "3888", "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 55))}
+            assert (
+                njt_row_for_board_item(
+                    [last_night], item, NEXT_NIGHT, station_code="SC"
+                )
+                is last_night
+            )
+
+        # Mismatched time at SE queried as SC is rejected even on an incomplete row.
+        incomplete = _row("3892", NIGHT, _at(NIGHT, 20, 0), has_complete_journey=False)
+        _stop(
+            incomplete,
+            "SE",
+            "Secaucus Junction",
+            None,
+            scheduled_departure=_at(NIGHT, 20, 45),
+        )
+        mismatched_item = {
+            "TRAIN_ID": "3892",
+            "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 30)),
+        }
+        assert (
+            njt_row_for_board_item(
+                [incomplete], mismatched_item, NEXT_NIGHT, station_code="SC"
+            )
+            is None
+        )
+
+    def test_malformed_sched_dep_date_returns_none(self):
+        row = _row("3888", NEXT_NIGHT, _at(NEXT_NIGHT, 23, 23))
+        item = {"TRAIN_ID": "3888", "SCHED_DEP_DATE": "not-a-timestamp"}
+
+        assert (
+            njt_row_for_board_item([row], item, NEXT_NIGHT, station_code="NY") is None
+        )
+
 
 class TestDiscoveryDatesByRun:
     """Discovery files sightings under their own run (real Postgres, no DB mocks)."""
@@ -437,6 +547,144 @@ class TestDiscoveryDatesByRun:
         assert new_ids == set()
         assert types == {NEXT_NIGHT: "SCHEDULED"}
 
+    @pytest.mark.asyncio
+    async def test_incomplete_one_stop_placeholder_discovered_at_different_station(
+        self, db_session
+    ):
+        """A 1-stop schedule.py placeholder (has_complete_journey=False) upgrades at other stations."""
+        # Mirrors 04:30 schedule run creating tomorrow's 05:00 train with 1 stop at MP.
+        placeholder = _row(
+            "3810",
+            NEXT_NIGHT,
+            _at(NEXT_NIGHT, 5, 0),
+            observation_type="SCHEDULED",
+            origin="MP",
+            terminal="MP",
+            has_complete_journey=False,
+        )
+        _stop(
+            placeholder,
+            "MP",
+            "Metropark",
+            None,
+            scheduled_departure=_at(NEXT_NIGHT, 5, 15),
+            scheduled_arrival=_at(NEXT_NIGHT, 5, 15),
+        )
+        db_session.add(placeholder)
+        await db_session.commit()
+        collector = TrainDiscoveryCollector(AsyncMock())
+
+        await collector.process_discovered_trains(
+            db_session,
+            "NY",
+            [
+                {
+                    "TRAIN_ID": "3810",
+                    "LINE": "NEC",
+                    "LINE_NAME": "Northeast Corridor",
+                    "DESTINATION": "New York",
+                    "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 5, 45)),
+                }
+            ],
+        )
+        await db_session.commit()
+
+        types = await self._observation_types(db_session, "3810")
+        print(f"3810 1-stop placeholder discovered at NY: {types}")
+        assert types == {NEXT_NIGHT: "OBSERVED"}
+
+    @pytest.mark.asyncio
+    async def test_incomplete_one_stop_placeholder_mismatched_same_station_creates_own_day_row(
+        self, db_session
+    ):
+        """A 1-stop placeholder at TR (20:00 D) must not absorb 00:30 D+1 at TR."""
+        evening = _row(
+            "3892",
+            NIGHT,
+            _at(NIGHT, 20, 0),
+            observation_type="SCHEDULED",
+            origin="TR",
+            terminal="TR",
+            has_complete_journey=False,
+        )
+        _stop(
+            evening,
+            "TR",
+            "Trenton",
+            None,
+            scheduled_departure=_at(NIGHT, 20, 0),
+            scheduled_arrival=_at(NIGHT, 20, 0),
+        )
+        db_session.add(evening)
+        await db_session.commit()
+        collector = TrainDiscoveryCollector(AsyncMock())
+
+        new_ids = await collector.process_discovered_trains(
+            db_session,
+            "TR",
+            [
+                {
+                    "TRAIN_ID": "3892",
+                    "LINE": "NEC",
+                    "LINE_NAME": "Northeast Corridor",
+                    "DESTINATION": "New York",
+                    "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 30)),
+                }
+            ],
+        )
+        await db_session.commit()
+
+        types = await self._observation_types(db_session, "3892")
+        print(
+            f"3892 1-stop placeholder same-station mismatch (new_ids={new_ids}): {types}"
+        )
+        assert new_ids == {"3892"}
+        assert types == {NIGHT: "SCHEDULED", NEXT_NIGHT: "OBSERVED"}
+
+    @pytest.mark.asyncio
+    async def test_equivalent_station_code_discovery_upgrades_last_nights_row(
+        self, db_session
+    ):
+        """Polling SC matches a stop stored as SE on last night's cross-midnight run."""
+        last_night = _row("3888", NIGHT, _at(NIGHT, 23, 23))
+        _stop(
+            last_night,
+            "SE",
+            "Secaucus Junction",
+            1,
+            scheduled_departure=_at(NEXT_NIGHT, 0, 55),
+        )
+        tonight = _row("3888", NEXT_NIGHT, _at(NEXT_NIGHT, 23, 23))
+        _stop(
+            tonight,
+            "SE",
+            "Secaucus Junction",
+            1,
+            scheduled_departure=_at(NEXT_NIGHT + timedelta(days=1), 0, 55),
+        )
+        db_session.add_all([last_night, tonight])
+        await db_session.commit()
+        collector = TrainDiscoveryCollector(AsyncMock())
+
+        await collector.process_discovered_trains(
+            db_session,
+            "SC",
+            [
+                {
+                    "TRAIN_ID": "3888",
+                    "LINE": "NEC",
+                    "LINE_NAME": "Northeast Corridor",
+                    "DESTINATION": "New York",
+                    "SCHED_DEP_DATE": _njt(_at(NEXT_NIGHT, 0, 55)),
+                }
+            ],
+        )
+        await db_session.commit()
+
+        types = await self._observation_types(db_session, "3888")
+        print(f"3888 SC discovery against SE stop: {types}")
+        assert types == {NIGHT: "OBSERVED", NEXT_NIGHT: "SCHEDULED"}
+
 
 class TestBoardRefreshByRun:
     """DepartureService board refresh and stale per-train pass (real Postgres)."""
@@ -552,7 +800,11 @@ class TestBoardRefreshByRun:
             1,
             scheduled_arrival=_at(yesterday, 21, 30),
         )
-        db_session.add(evening)
+        # A stale today row at TR ensures the bulk board refresh executes
+        # rather than short-circuiting on _stale_njt_station_conditions.
+        trigger = _row("3800", today, _at(today, 6, 0), last_updated_at=stale_at)
+        _stop(trigger, "TR", "Trenton", 0, scheduled_departure=_at(today, 6, 0))
+        db_session.add_all([evening, trigger])
         await db_session.commit()
 
         board_item = {
@@ -587,6 +839,7 @@ class TestBoardRefreshByRun:
                 db_session, "TR", today, skip_individual_refresh=True
             )
 
+        stub_client.get_train_schedule_with_stops.assert_awaited_once_with("TR")
         rows = await self._rows_by_date(db_session, "3892")
         print(
             "board refresh evening-only:",
@@ -755,3 +1008,451 @@ class TestBoardRefreshByRun:
         )
         stub_client.get_train_stop_list.assert_awaited_once_with("3888")
         assert refreshed.last_updated_at > stale_at
+
+    @pytest.mark.asyncio
+    async def test_incomplete_one_stop_placeholder_refreshed_at_different_station_promotes(
+        self, db_session
+    ):
+        """A schedule.py 1-stop placeholder (e.g. NJTransitNullDataError) promotes from another station's board."""
+        today = now_et().date()
+        stale_at = now_et() - timedelta(minutes=5)
+
+        placeholder = _row(
+            "3810",
+            today,
+            _at(today, 8, 0),
+            observation_type="SCHEDULED",
+            origin="TR",
+            terminal="TR",
+            last_updated_at=stale_at,
+            has_complete_journey=False,
+        )
+        _stop(
+            placeholder,
+            "TR",
+            "Trenton",
+            None,
+            scheduled_departure=_at(today, 8, 0),
+            scheduled_arrival=_at(today, 8, 0),
+        )
+        # Another stale train stopping at MU triggers MU's station board refresh.
+        trigger = _row("3800", today, _at(today, 8, 10), last_updated_at=stale_at)
+        _stop(trigger, "MU", "Metuchen", 0, scheduled_departure=_at(today, 8, 10))
+        db_session.add_all([placeholder, trigger])
+        await db_session.commit()
+
+        board_item = {
+            "TRAIN_ID": "3810",
+            "LINE": "NEC",
+            "LINE_NAME": "Northeast Corridor",
+            "DESTINATION": "New York",
+            "SCHED_DEP_DATE": _njt(_at(today, 8, 35)),
+            "STOPS": [
+                {
+                    "STATION_2CHAR": "TR",
+                    "STATIONNAME": "Trenton",
+                    "SCHED_DEP_DATE": _njt(_at(today, 8, 0)),
+                    "TIME": _njt(_at(today, 8, 0)),
+                    "DEP_TIME": _njt(_at(today, 8, 0)),
+                    "DEPARTED": "YES",
+                },
+                {
+                    "STATION_2CHAR": "MU",
+                    "STATIONNAME": "Metuchen",
+                    "SCHED_DEP_DATE": _njt(_at(today, 8, 35)),
+                    "TIME": _njt(_at(today, 8, 35)),
+                    "DEP_TIME": _njt(_at(today, 8, 35)),
+                    "DEPARTED": "NO",
+                },
+                {
+                    "STATION_2CHAR": "NY",
+                    "STATIONNAME": "New York Penn Station",
+                    "SCHED_ARR_DATE": _njt(_at(today, 9, 25)),
+                    "TIME": _njt(_at(today, 9, 25)),
+                    "DEPARTED": "NO",
+                },
+            ],
+        }
+
+        service = DepartureService()
+        stub_client = AsyncMock()
+        stub_client.get_train_schedule_with_stops = AsyncMock(
+            return_value={"ITEMS": [board_item]}
+        )
+        stub_client.close = AsyncMock()
+
+        with patch(
+            "trackrat.services.departure.NJTransitClient", return_value=stub_client
+        ):
+            await service._ensure_fresh_station_data(
+                db_session, "MU", today, skip_individual_refresh=True
+            )
+
+        rows = await self._rows_by_date(db_session, "3810")
+        updated = rows[today]
+        print(
+            f"1-stop placeholder refreshed at MU: obs={updated.observation_type}, "
+            f"complete={updated.has_complete_journey}, stops={len(updated.stops)}"
+        )
+        assert updated.observation_type == "OBSERVED"
+        assert updated.has_complete_journey is True
+        assert updated.stops_count == 3
+        assert {s.station_code for s in updated.stops} == {"TR", "MU", "NY"}
+
+    @pytest.mark.asyncio
+    async def test_incomplete_one_stop_placeholder_mismatched_same_station_skipped(
+        self, db_session
+    ):
+        """A 1-stop placeholder at TR (20:00 yesterday) is NOT overwritten by 00:30 today at TR."""
+        today = now_et().date()
+        yesterday = today - timedelta(days=1)
+        stale_at = now_et() - timedelta(minutes=5)
+
+        placeholder = _row(
+            "3892",
+            yesterday,
+            _at(yesterday, 20, 0),
+            observation_type="SCHEDULED",
+            origin="TR",
+            terminal="TR",
+            last_updated_at=stale_at,
+            has_complete_journey=False,
+        )
+        _stop(
+            placeholder,
+            "TR",
+            "Trenton",
+            None,
+            scheduled_departure=_at(yesterday, 20, 0),
+            scheduled_arrival=_at(yesterday, 20, 0),
+        )
+        trigger = _row("3800", today, _at(today, 6, 0), last_updated_at=stale_at)
+        _stop(trigger, "TR", "Trenton", 0, scheduled_departure=_at(today, 6, 0))
+        db_session.add_all([placeholder, trigger])
+        await db_session.commit()
+
+        board_item = {
+            "TRAIN_ID": "3892",
+            "LINE": "NEC",
+            "LINE_NAME": "Northeast Corridor",
+            "DESTINATION": "New York",
+            "SCHED_DEP_DATE": _njt(_at(today, 0, 30)),
+            "STOPS": [
+                {
+                    "STATION_2CHAR": "TR",
+                    "STATIONNAME": "Trenton",
+                    "SCHED_DEP_DATE": _njt(_at(today, 0, 30)),
+                    "TIME": _njt(_at(today, 0, 30)),
+                    "DEP_TIME": _njt(_at(today, 0, 30)),
+                    "DEPARTED": "NO",
+                },
+            ],
+        }
+
+        service = DepartureService()
+        stub_client = AsyncMock()
+        stub_client.get_train_schedule_with_stops = AsyncMock(
+            return_value={"ITEMS": [board_item]}
+        )
+        stub_client.close = AsyncMock()
+
+        with patch(
+            "trackrat.services.departure.NJTransitClient", return_value=stub_client
+        ):
+            await service._ensure_fresh_station_data(
+                db_session, "TR", today, skip_individual_refresh=True
+            )
+
+        stub_client.get_train_schedule_with_stops.assert_awaited_once_with("TR")
+        rows = await self._rows_by_date(db_session, "3892")
+        assert list(rows.keys()) == [yesterday]
+        assert rows[yesterday].observation_type == "SCHEDULED"
+        assert rows[yesterday].update_count == 1
+        assert rows[yesterday].has_complete_journey is False
+
+    @pytest.mark.asyncio
+    async def test_equivalent_station_code_board_refresh_updates_matching_run(
+        self, db_session
+    ):
+        """Refreshing SC matches stops stored as SE on last night's run, leaving today's alone."""
+        today = now_et().date()
+        yesterday = today - timedelta(days=1)
+        stale_at = now_et() - timedelta(minutes=5)
+
+        last_night = _row(
+            "3888", yesterday, _at(yesterday, 23, 23), last_updated_at=stale_at
+        )
+        _stop(
+            last_night,
+            "SE",
+            "Secaucus Junction",
+            1,
+            scheduled_departure=_at(today, 0, 55),
+        )
+        tonight = _row("3888", today, _at(today, 23, 23), last_updated_at=stale_at)
+        _stop(
+            tonight,
+            "SE",
+            "Secaucus Junction",
+            1,
+            scheduled_departure=_at(today + timedelta(days=1), 0, 55),
+        )
+        db_session.add_all([last_night, tonight])
+        await db_session.commit()
+
+        board_item = {
+            "TRAIN_ID": "3888",
+            "LINE": "NEC",
+            "LINE_NAME": "Northeast Corridor",
+            "DESTINATION": "New York",
+            "SCHED_DEP_DATE": _njt(_at(today, 0, 55)),
+            "STOPS": [
+                {
+                    "STATION_2CHAR": "SE",
+                    "STATIONNAME": "Secaucus Junction",
+                    "SCHED_DEP_DATE": _njt(_at(today, 0, 55)),
+                    "TIME": _njt(_at(today, 0, 55)),
+                    "DEP_TIME": _njt(_at(today, 0, 55)),
+                    "DEPARTED": "NO",
+                },
+            ],
+        }
+
+        service = DepartureService()
+        stub_client = AsyncMock()
+        stub_client.get_train_schedule_with_stops = AsyncMock(
+            return_value={"ITEMS": [board_item]}
+        )
+        stub_client.close = AsyncMock()
+
+        with patch(
+            "trackrat.services.departure.NJTransitClient", return_value=stub_client
+        ):
+            await service._ensure_fresh_station_data(
+                db_session, "SC", today, skip_individual_refresh=True
+            )
+
+        rows = await self._rows_by_date(db_session, "3888")
+        print(
+            "board refresh SC against SE:",
+            {d: (j.observation_type, j.update_count) for d, j in rows.items()},
+        )
+        assert rows[yesterday].observation_type == "OBSERVED"
+        assert rows[yesterday].update_count == 2
+        assert rows[today].observation_type == "SCHEDULED"
+        assert rows[today].update_count == 1
+
+    @pytest.mark.asyncio
+    async def test_malformed_sched_dep_date_does_not_abort_bulk_refresh(
+        self, db_session
+    ):
+        """One malformed SCHED_DEP_DATE item is skipped without crashing the rest of the board."""
+        today = now_et().date()
+        stale_at = now_et() - timedelta(minutes=5)
+
+        bad_row = _row("3801", today, _at(today, 8, 0), last_updated_at=stale_at)
+        _stop(bad_row, "TR", "Trenton", 0, scheduled_departure=_at(today, 8, 0))
+        good_row = _row("3802", today, _at(today, 8, 15), last_updated_at=stale_at)
+        _stop(good_row, "TR", "Trenton", 0, scheduled_departure=_at(today, 8, 15))
+        db_session.add_all([bad_row, good_row])
+        await db_session.commit()
+
+        bad_item = {
+            "TRAIN_ID": "3801",
+            "LINE": "NEC",
+            "DESTINATION": "New York",
+            "SCHED_DEP_DATE": "NOT-A-DATE",
+            "STOPS": [],
+        }
+        good_item = {
+            "TRAIN_ID": "3802",
+            "LINE": "NEC",
+            "LINE_NAME": "Northeast Corridor",
+            "DESTINATION": "New York",
+            "SCHED_DEP_DATE": _njt(_at(today, 8, 15)),
+            "STOPS": [
+                {
+                    "STATION_2CHAR": "TR",
+                    "STATIONNAME": "Trenton",
+                    "SCHED_DEP_DATE": _njt(_at(today, 8, 15)),
+                    "TIME": _njt(_at(today, 8, 15)),
+                    "DEP_TIME": _njt(_at(today, 8, 15)),
+                    "DEPARTED": "NO",
+                },
+            ],
+        }
+
+        service = DepartureService()
+        stub_client = AsyncMock()
+        stub_client.get_train_schedule_with_stops = AsyncMock(
+            return_value={"ITEMS": [bad_item, good_item]}
+        )
+        stub_client.close = AsyncMock()
+
+        with patch(
+            "trackrat.services.departure.NJTransitClient", return_value=stub_client
+        ):
+            await service._ensure_fresh_station_data(
+                db_session, "TR", today, skip_individual_refresh=True
+            )
+
+        bad_rows = await self._rows_by_date(db_session, "3801")
+        good_rows = await self._rows_by_date(db_session, "3802")
+        assert bad_rows[today].observation_type == "SCHEDULED"
+        assert bad_rows[today].update_count == 1
+        assert good_rows[today].observation_type == "OBSERVED"
+        assert good_rows[today].update_count == 2
+
+    @pytest.mark.asyncio
+    async def test_stale_conditions_exclude_yesterday_daytime_and_include_cross_midnight(
+        self, db_session
+    ):
+        """Yesterday's daytime uncompleted row is excluded today; cross-midnight runs stay included."""
+        today = now_et().date()
+        yesterday = today - timedelta(days=1)
+        stale_at = now_et() - timedelta(minutes=5)
+        cutoff_time = now_et() - timedelta(seconds=60)
+
+        # Yesterday's 14:00 daytime uncompleted row (e.g. NJTransitNullDataError):
+        # must NOT match _stale_njt_station_conditions today.
+        yesterday_daytime = _row(
+            "3840",
+            yesterday,
+            _at(yesterday, 14, 0),
+            observation_type="SCHEDULED",
+            last_updated_at=stale_at,
+            has_complete_journey=False,
+        )
+        _stop(
+            yesterday_daytime,
+            "MU",
+            "Metuchen",
+            None,
+            scheduled_departure=_at(yesterday, 14, 0),
+            scheduled_arrival=_at(yesterday, 14, 0),
+        )
+        db_session.add(yesterday_daytime)
+        await db_session.commit()
+
+        # Verify _ensure_fresh_station_data skips API calls when only yesterday's daytime row exists.
+        service = DepartureService()
+        stub_client = AsyncMock()
+        stub_client.get_train_schedule_with_stops = AsyncMock(
+            return_value={"ITEMS": []}
+        )
+        stub_client.close = AsyncMock()
+        with patch(
+            "trackrat.services.departure.NJTransitClient", return_value=stub_client
+        ):
+            await service._ensure_fresh_station_data(
+                db_session, "MU", today, skip_individual_refresh=True
+            )
+        stub_client.get_train_schedule_with_stops.assert_not_awaited()
+
+        # Now add yesterday's cross-midnight run (23:30 origin, 00:15 today at MU,
+        # 01:08 today terminal arrival-only at NY).
+        cross_midnight = _row(
+            "3888",
+            yesterday,
+            _at(yesterday, 23, 30),
+            observation_type="OBSERVED",
+            last_updated_at=stale_at,
+        )
+        _stop(
+            cross_midnight,
+            "TR",
+            "Trenton",
+            0,
+            scheduled_departure=_at(yesterday, 23, 30),
+        )
+        _stop(
+            cross_midnight,
+            "MU",
+            "Metuchen",
+            1,
+            scheduled_departure=_at(today, 0, 15),
+        )
+        _stop(
+            cross_midnight,
+            "NY",
+            "New York Penn Station",
+            2,
+            scheduled_departure=None,
+            scheduled_arrival=_at(today, 1, 8),
+        )
+        db_session.add(cross_midnight)
+        await db_session.commit()
+
+        mu_result = await db_session.execute(
+            select(TrainJourney.train_id)
+            .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
+            .where(and_(*_stale_njt_station_conditions("MU", today, cutoff_time)))
+        )
+        mu_train_ids = list(mu_result.scalars().all())
+        print(f"stale MU trains on {today}: {mu_train_ids}")
+        assert mu_train_ids == ["3888"]
+
+        # Terminal stop with scheduled_departure=None, scheduled_arrival=01:08 today also matches.
+        ny_result = await db_session.execute(
+            select(TrainJourney.train_id)
+            .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
+            .where(and_(*_stale_njt_station_conditions("NY", today, cutoff_time)))
+        )
+        ny_train_ids = list(ny_result.scalars().all())
+        print(f"stale NY trains on {today}: {ny_train_ids}")
+        assert ny_train_ids == ["3888"]
+
+    @pytest.mark.asyncio
+    async def test_has_imminent_scheduled_njt_includes_cross_midnight_prior_day_run(
+        self, db_session
+    ):
+        """An imminent SCHEDULED cross-midnight run dated yesterday triggers inline JIT refresh."""
+        current = now_et()
+        today = current.date()
+        yesterday = today - timedelta(days=1)
+        stale_at = current - timedelta(minutes=5)
+
+        # Yesterday's daytime row with a past departure must not trigger.
+        past_daytime = _row(
+            "3840",
+            yesterday,
+            _at(yesterday, 14, 0),
+            observation_type="SCHEDULED",
+            last_updated_at=stale_at,
+        )
+        _stop(
+            past_daytime,
+            "MU",
+            "Metuchen",
+            0,
+            scheduled_departure=_at(yesterday, 14, 0),
+        )
+        db_session.add(past_daytime)
+        await db_session.commit()
+
+        service = DepartureService()
+        assert (
+            await service._has_imminent_scheduled_njt(db_session, "MU", today) is False
+        )
+
+        # A yesterday-dated cross-midnight SCHEDULED run departing MU in 5 minutes MUST trigger.
+        imminent_cross_midnight = _row(
+            "3888",
+            yesterday,
+            _at(yesterday, 23, 30),
+            observation_type="SCHEDULED",
+            last_updated_at=stale_at,
+        )
+        _stop(
+            imminent_cross_midnight,
+            "MU",
+            "Metuchen",
+            1,
+            scheduled_departure=current + timedelta(minutes=5),
+        )
+        db_session.add(imminent_cross_midnight)
+        await db_session.commit()
+
+        assert (
+            await service._has_imminent_scheduled_njt(db_session, "MU", today) is True
+        )

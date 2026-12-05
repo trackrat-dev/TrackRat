@@ -595,26 +595,31 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                     continue
 
                 scheduled_departure = parse_njt_time(sched_dep_str)
-                journey_date = await self._resolve_journey_date(
-                    session, train_id, station_code, train_data, scheduled_departure
-                )
-                if journey_date is None:
-                    continue
-
-                if not validate_journey_date(journey_date):
-                    logger.warning(
-                        "rejecting_invalid_journey_date",
-                        train_id=train_id,
-                        journey_date=journey_date.isoformat(),
-                        raw_sched_dep=sched_dep_str,
-                    )
-                    continue
 
                 # Disable autoflush inside savepoint to prevent implicit
                 # lock acquisition during SELECTs that can deadlock with
                 # concurrent journey collection. Explicit flush() still works.
                 async with session.begin_nested():
                     with session.no_autoflush:
+                        journey_date = await self._resolve_journey_date(
+                            session,
+                            train_id,
+                            station_code,
+                            train_data,
+                            scheduled_departure,
+                        )
+                        if journey_date is None:
+                            continue
+
+                        if not validate_journey_date(journey_date):
+                            logger.warning(
+                                "rejecting_invalid_journey_date",
+                                train_id=train_id,
+                                journey_date=journey_date.isoformat(),
+                                raw_sched_dep=sched_dep_str,
+                            )
+                            continue
+
                         # Check if journey already exists.
                         # FOR UPDATE SKIP LOCKED prevents deadlocks with
                         # concurrent journey collection by skipping rows
