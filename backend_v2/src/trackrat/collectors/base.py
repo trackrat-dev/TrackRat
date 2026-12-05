@@ -11,6 +11,10 @@ from typing import Any
 from trackrat.models.database import TrainJourney
 
 
+class FeedFetchError(RuntimeError):
+    """Raised when a transit feed cannot provide a usable snapshot."""
+
+
 class BaseDiscoveryCollector(ABC):
     """Abstract base class for train discovery collectors."""
 

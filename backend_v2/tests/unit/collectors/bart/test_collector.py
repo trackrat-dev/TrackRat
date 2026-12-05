@@ -5,13 +5,14 @@ Tests train ID generation, collector lifecycle, collection loop, and station con
 """
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.bart.client import BartArrival, BARTClient
 from trackrat.collectors.bart.collector import BARTCollector, _generate_train_id
+from trackrat.collectors.base import FeedFetchError
 from trackrat.config.stations.bart import (
     BART_GTFS_STOP_TO_INTERNAL_MAP,
     BART_ROUTES,
@@ -317,12 +318,41 @@ class TestBARTCollectorCollect:
         # _process_trip success, but errors should be 0 if session works)
 
     @pytest.mark.asyncio
-    async def test_collect_handles_client_error_gracefully(
+    async def test_collect_propagates_client_error(
         self, collector, mock_client, mock_session
     ):
-        """Test collect handles client exceptions without crashing."""
-        mock_client.get_all_arrivals.side_effect = Exception("Feed unavailable")
+        """Client errors must propagate after rollback so scheduler records failure (#2099)."""
+        mock_client.get_all_arrivals.side_effect = FeedFetchError("Feed unavailable")
 
-        result = await collector.collect(mock_session)
+        with pytest.raises(FeedFetchError, match="Feed unavailable"):
+            await collector.collect(mock_session)
 
-        assert result["errors"] >= 1
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_raises_on_feed_fetch_timeout(
+        self, collector, mock_client, mock_session
+    ):
+        """Feed fetch timeout must raise FeedFetchError after rollback (#2099)."""
+        import asyncio as _asyncio
+
+        hang_event = _asyncio.Event()
+
+        async def hang_forever():
+            await hang_event.wait()
+            return []
+
+        mock_client.get_all_arrivals = hang_forever
+
+        with (
+            patch(
+                "trackrat.collectors.bart.collector._FEED_FETCH_TIMEOUT_SECONDS",
+                0.05,
+            ),
+            pytest.raises(FeedFetchError, match="BART feed fetch timed out"),
+        ):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()

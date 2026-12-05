@@ -5,13 +5,14 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mta_common import expire_unseen_journey
 from trackrat.models.database import TrainJourney
 
 OMISSION_EXPIRY_THRESHOLD = 3
 
 
-class SeptaFeedFetchError(RuntimeError):
+class SeptaFeedFetchError(FeedFetchError):
     """Raised when a SEPTA feed cannot provide a usable snapshot."""
 
 

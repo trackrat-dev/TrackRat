@@ -3732,3 +3732,26 @@ class TestProjectedPassTime:
     def test_stop_with_no_times_projects_nothing(self):
         """No time at all leaves callers to choose their own fallback."""
         assert _projected_pass_time(JourneyStop(station_code="PNK")) is None
+
+
+class TestPathCollectorErrorPropagation:
+    """Issue #2099: upstream RidePATH fetch failures must propagate after rollback."""
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_upstream_api_error(self):
+        """Upstream HTTP/network failure must propagate instead of returning error dict."""
+        import httpx
+
+        client = AsyncMock()
+        client.get_all_arrivals = AsyncMock(
+            side_effect=httpx.ConnectError("RidePATH unreachable")
+        )
+        client.close = AsyncMock()
+        session = AsyncMock(spec=AsyncSession)
+        collector = PathCollector(client=client)
+
+        with pytest.raises(httpx.ConnectError, match="RidePATH unreachable"):
+            await collector.collect(session)
+
+        session.commit.assert_not_called()
+        session.rollback.assert_awaited()

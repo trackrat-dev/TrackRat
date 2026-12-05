@@ -12,6 +12,7 @@ import httpx
 from google.transit import gtfs_realtime_pb2
 from pydantic import BaseModel
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mta_extensions import extract_mta_track
 from trackrat.config.stations import (
     MNR_GTFS_RT_FEED_URL,
@@ -222,11 +223,10 @@ class MNRClient:
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error fetching MNR GTFS-RT feed: {e}")
-            # Return cached data if available, even if stale
-            return self._cache or []
+            raise FeedFetchError(f"HTTP error fetching MNR GTFS-RT feed: {e}") from e
         except Exception as e:
             logger.error(f"Error parsing MNR GTFS-RT feed: {e}")
-            return self._cache or []
+            raise FeedFetchError(f"Error parsing MNR GTFS-RT feed: {e}") from e
 
     async def get_station_arrivals(self, station_code: str) -> list[MnrArrival]:
         """

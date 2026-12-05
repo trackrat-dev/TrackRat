@@ -517,6 +517,81 @@ class TestCollectorErrorPropagation:
 
         assert collector_module._consecutive_empty_cycles == 0
 
+    @pytest.mark.asyncio
+    async def test_fetch_timeout_propagates_as_feed_fetch_error(self):
+        """Feed fetch timeout must propagate as FeedFetchError and reset empty counter."""
+        import asyncio as _asyncio
+
+        from trackrat.collectors.base import FeedFetchError
+
+        collector_module._consecutive_empty_cycles = 2
+        hang_event = _asyncio.Event()
+
+        async def hang_forever():
+            await hang_event.wait()
+            return []
+
+        client = MagicMock(spec=MetraClient)
+        client.has_credentials = True
+        client._auth_method = "query_param"
+        client.get_all_arrivals = hang_forever
+        collector = MetraCollector(client=client)
+        session = AsyncMock()
+
+        with (
+            patch(
+                "trackrat.collectors.metra.collector._FEED_FETCH_TIMEOUT_SECONDS",
+                0.05,
+            ),
+            pytest.raises(FeedFetchError, match="Metra feed fetch timed out"),
+        ):
+            await collector.collect(session)
+
+        assert collector_module._consecutive_empty_cycles == 0
+        session.commit.assert_not_called()
+        session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_outer_db_error_propagates_after_rollback(self):
+        """Non-RuntimeError DB exceptions must propagate after rollback (#2099)."""
+        now = datetime.now(UTC)
+        client = MagicMock(spec=MetraClient)
+        client.has_credentials = True
+        client._auth_method = "query_param"
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                MetraArrival(
+                    station_code="METRA_OTC",
+                    gtfs_stop_id="OTC",
+                    trip_id="UP-N_1",
+                    route_id="UP-N",
+                    direction_id=0,
+                    headsign=None,
+                    arrival_time=now,
+                    departure_time=None,
+                    delay_seconds=0,
+                    track=None,
+                )
+            ]
+        )
+        collector = MetraCollector(client=client)
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+        stale_result = MagicMock()
+        stale_result.scalars.return_value = []
+        session = AsyncMock()
+        session.execute = AsyncMock(return_value=stale_result)
+        session.begin_nested = MagicMock(
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False)
+            )
+        )
+        session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+
+        with pytest.raises(OSError, match="db connection lost"):
+            await collector.collect(session)
+
+        session.rollback.assert_awaited()
+
 
 # =============================================================================
 # CONSECUTIVE EMPTY CYCLE DETECTION TESTS

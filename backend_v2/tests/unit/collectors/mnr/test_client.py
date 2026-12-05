@@ -11,6 +11,7 @@ import httpx
 import pytest
 from google.transit import gtfs_realtime_pb2
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mnr.client import (
     MNRClient,
     MnrArrival,
@@ -300,20 +301,19 @@ class TestMNRClient:
         assert result[0].arrival_time < result[1].arrival_time
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_handles_http_error(self, client):
-        """Test get_all_arrivals returns cached/empty list on HTTP error."""
+    async def test_get_all_arrivals_raises_on_http_error(self, client):
+        """HTTP errors raise FeedFetchError instead of returning []."""
         mock_session = AsyncMock()
         mock_session.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
         client._session = mock_session
         client._cache = None
 
-        result = await client.get_all_arrivals()
-
-        assert result == []
+        with pytest.raises(FeedFetchError, match="MNR"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_returns_stale_cache_on_error(self, client):
-        """Test get_all_arrivals returns stale cache on HTTP error."""
+    async def test_get_all_arrivals_does_not_return_stale_cache_on_error(self, client):
+        """HTTP errors raise FeedFetchError rather than returning stale cached data."""
         stale_data = [
             MnrArrival(
                 station_code="GCT",
@@ -336,10 +336,8 @@ class TestMNRClient:
         mock_session.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
         client._session = mock_session
 
-        result = await client.get_all_arrivals()
-
-        # Should return stale cache
-        assert result == stale_data
+        with pytest.raises(FeedFetchError, match="MNR"):
+            await client.get_all_arrivals()
 
     def test_map_stop_id_valid(self, client):
         """Test _map_stop_id returns correct internal code for known stop."""

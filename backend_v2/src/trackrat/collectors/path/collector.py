@@ -874,14 +874,8 @@ class PathCollector:
             arrivals = await self.client.get_all_arrivals()
         except Exception as e:
             logger.error("path_api_failed", error=str(e), error_type=type(e).__name__)
-            return {
-                "data_source": "PATH",
-                "error": str(e),
-                "arrivals_fetched": 0,
-                "new_journeys": 0,
-                "updated": 0,
-                "completed": 0,
-            }
+            await session.rollback()
+            raise
 
         # An empty-but-successful response is a no-data cycle, not a cycle in
         # which every train vanished. Falling through would run Phase 2 against

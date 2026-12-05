@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
     ORIGIN_TRAVEL_BUFFER,
@@ -42,6 +43,7 @@ from trackrat.collectors.subway.client import (
     SubwayClient,
 )
 from trackrat.config.stations import (
+    SUBWAY_GTFS_RT_FEED_URLS,
     SUBWAY_ROUTES,
     get_station_name,
 )
@@ -123,18 +125,25 @@ class SubwayCollector:
             # Fetch all arrivals from all 8 feeds. Wrap in wait_for so that an
             # upstream MTA outage (hung connects, stalled reads beyond the
             # phase timeouts) can't consume the whole 480s scheduler budget —
-            # we bail with empty stats and pick it up next cycle (~4 min).
+            # abort with FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals, succeeded_feeds = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
                     timeout=_FEED_FETCH_TIMEOUT_SECONDS,
                 )
-            except TimeoutError:
+            except TimeoutError as e:
                 logger.warning(
                     "subway_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("Subway feed fetch timed out") from e
+
+            if not succeeded_feeds:
+                raise FeedFetchError(
+                    f"Subway collection failed: 0 of {len(SUBWAY_GTFS_RT_FEED_URLS)} "
+                    "MTA feeds succeeded"
+                )
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -279,7 +288,7 @@ class SubwayCollector:
         except Exception as e:
             logger.error(f"Subway collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 
