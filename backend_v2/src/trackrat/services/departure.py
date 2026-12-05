@@ -9,12 +9,13 @@ from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, inspect, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import NJTransitClient, TrainNotFoundError
 from trackrat.collectors.njt.journey import JourneyCollector as NJTJourneyCollector
 from trackrat.collectors.njt.journey import (
@@ -46,6 +47,7 @@ from trackrat.models.database import (
     ServiceAlert,
     TrainJourney,
 )
+from trackrat.services.crowding import crowding_cue
 from trackrat.services.gtfs import _subway_realtime_trip_id
 from trackrat.settings import get_settings
 from trackrat.utils.locks import acquire_njt_journey_lock
@@ -1043,6 +1045,8 @@ class DepartureService:
                 is_cancelled=journey.is_cancelled,
                 cancellation_reason=journey.cancellation_reason,
                 is_expired=journey.is_expired or False,
+                car_count=journey.car_count,
+                crowding=crowding_cue(journey, from_stop, now_et()),
             )
             departures.append(departure)
 
@@ -2011,6 +2015,18 @@ class DepartureService:
                         if stops_data:
                             await self._update_stops_from_embedded_data(
                                 db, journey, stops_data
+                            )
+                            journey_state = inspect(journey, raiseerr=False)
+                            await apply_njt_capacity(
+                                db,
+                                journey,
+                                train_data.get("CAPACITY") or [],
+                                stops=(
+                                    journey.stops
+                                    if journey_state is not None
+                                    and "stops" not in journey_state.unloaded
+                                    else None
+                                ),
                             )
                             journey.has_complete_journey = True
                             journey.stops_count = len(stops_data)

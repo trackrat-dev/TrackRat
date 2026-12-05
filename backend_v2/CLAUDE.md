@@ -106,7 +106,8 @@ train_journeys (
     first_seen_at, last_updated_at, update_count,
     scheduled_departure, scheduled_arrival, actual_departure, actual_arrival,
     has_complete_journey, stops_count, is_cancelled, cancellation_reason, is_completed,
-    api_error_count, is_expired, discovery_track, discovery_station_code
+    api_error_count, is_expired, discovery_track, discovery_station_code,
+    car_count, crowding (latest live reading: observed_at, level, quieter_section)
 
 -- Individual stops with times and tracks
 -- NOTE: updated_arrival / updated_departure have POSITION-DEPENDENT semantics
@@ -131,6 +132,7 @@ journey_stops (
     raw_amtrak_status, raw_njt_departed_flag,
     has_departed_station, departure_source, arrival_source,
     track, track_assigned_at, pickup_only, dropoff_only,
+    crowding_forecast, crowding_observed,
     created_at, updated_at
 )
 
@@ -388,6 +390,7 @@ The APScheduler runs in-process and handles:
 - **Every 3 min**: WMATA/DC Metro collection (REST API, requires API key)
 - **Every 2 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT; 2 min because a delay-only feed drifts a full cycle on a train losing time, #2001)
 - **Every 4 min**: SEPTA Metro collection (unified, route-filtered GTFS-RT, schedule-first)
+- **Every 2 min**: TrainTime crowding collection (Metro-North + LIRR car counts and crowding; skipped when `TRAINTIME` is disabled or both `MNR` and `LIRR` are disabled)
 - **Every 5 min**: Journey update checks for active trains
 - **Every 15 min**: NJT journey maintenance (silent-cancellation reconcile + old-journey expiry sweeps, re-homed from the dead `JourneyCollector.collect()` pipeline, #1497)
 - **Every 2 min**: Legacy partition backfill (`journey_stops`/`segment_transit_times`; no-ops once the `*_legacy` tables are dropped — see "Partitioning")
@@ -509,6 +512,7 @@ cancellations isn't captioned "Severe delays" beside a zero average delay (issue
    - SEPTA Regional Rail collector in `collectors/septa_rr/` (collector.py, client.py) — delay-based GTFS-RT, joins static schedule
    - SEPTA Metro collector in `collectors/septa_metro/` (collector.py, client.py) — subway + trolley, route-filtered GTFS-RT, schedule-first serving
    - Service alerts collector in `collectors/service_alerts.py`
+   - Crowding: TrainTime (MNR + LIRR) in `collectors/traintime.py`, NJT `CAPACITY` in `collectors/njt/capacity.py`, shared scale and cue in `services/crowding.py`
    - MTA shared logic in `collectors/mta_common.py` and `collectors/mta_extensions.py`
    - SEPTA shared lifecycle policy (feed-omission expiry / recovery) in `collectors/septa_common.py`
    - Base classes in `collectors/base.py`

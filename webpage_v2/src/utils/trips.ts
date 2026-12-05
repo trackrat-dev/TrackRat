@@ -19,5 +19,7 @@ export function tripLegToTrain(trip: TripOption): Train {
     data_source: leg.data_source,
     observation_type: (leg.observation_type as 'OBSERVED' | 'SCHEDULED') || 'OBSERVED',
     is_cancelled: leg.is_cancelled,
+    car_count: leg.car_count,
+    crowding: leg.crowding,
   };
 }

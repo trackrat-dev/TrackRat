@@ -47,6 +47,10 @@ struct TrainV2: Identifiable, Codable {
     // Inline track prediction from train details endpoint (populated when track is unassigned)
     var trackPrediction: V2TrackPrediction? = nil
 
+    // Cars in the train and how full it is, when the source reports them
+    var carCount: Int? = nil
+    var crowding: V2Crowding? = nil
+
     enum CodingKeys: String, CodingKey {
         case trainId = "train_id"
         case journeyDate = "journey_date"
@@ -63,6 +67,8 @@ struct TrainV2: Identifiable, Codable {
         case dataSource = "data_source"
         case stops
         case trackPrediction = "track_prediction"
+        case carCount = "car_count"
+        case crowding
     }
     
     // MARK: - Computed Properties for UI Compatibility
@@ -96,6 +102,15 @@ struct TrainV2: Identifiable, Codable {
         arrival?.code
     }
     
+    /// One line about the train's size and how full it is, e.g. "10 cars · Few
+    /// seats left · more room in the back"; nil when neither is known. Mirrors
+    /// the web's formatCrowdingLine.
+    var crowdingLine: String? {
+        let cars = carCount.flatMap { $0 > 0 ? "\($0) \($0 == 1 ? "car" : "cars")" : nil }
+        let parts = [cars, crowding?.summary].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     // Track prediction data - now handled async in UI components
     var predictionData: PredictionData? {
         // Predictions are now fetched asynchronously using DynamicTrackPredictionService

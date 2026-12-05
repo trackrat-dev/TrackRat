@@ -113,7 +113,6 @@ def create_stop_list_response(
     line_code: str = "TE",
     destination: str = "Test Destination",
     stops: Optional[List[MagicMock]] = None,
-    capacity: int = 100,
     error: bool = False,
 ) -> MagicMock:
     """Create a complete mock train stop list response.
@@ -123,7 +122,6 @@ def create_stop_list_response(
         line_code: Line code (e.g., "NE", "NC")
         destination: Train destination
         stops: List of stops (created with StopBuilder)
-        capacity: Train capacity percentage
         error: Whether to simulate an error response
 
     Returns:
@@ -137,14 +135,14 @@ def create_stop_list_response(
         response.LINECODE = None
         response.DESTINATION = None
         response.STOPS = None
-        response.CAPACITY = None
+        response.CAPACITY = []
         return response
 
     # Success response
     response.TRAIN_ID = train_id
     response.LINECODE = line_code
     response.DESTINATION = destination
-    response.CAPACITY = capacity
+    response.CAPACITY = []  # no passenger count
 
     # Color codes (from real API)
     response.BACKCOLOR = "#FFFFFF"

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import (
     NJTransitAPIError,
     NJTransitClient,
@@ -1076,6 +1077,7 @@ class JourneyCollector:
 
         # Update stops
         await self.update_journey_stops(session, journey, train_data.STOPS)
+        await apply_njt_capacity(session, journey, train_data.CAPACITY or [])
 
         # Analyze any newly completed segments (for real-time predictions)
         # This runs immediately without waiting for journey completion

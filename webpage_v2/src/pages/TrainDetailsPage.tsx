@@ -16,6 +16,7 @@ import { SimilarTrainsPanel } from '../components/SimilarTrainsPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { storageService } from '../services/storage';
 import { getTodayDateString, formatTime, isToday, formatDate } from '../utils/date';
+import { formatCrowdingLine } from '../utils/formatting';
 import { buildTrainShareData } from '../utils/share';
 import { useBackNavigation } from '../utils/useBackNavigation';
 
@@ -147,6 +148,11 @@ export function TrainDetailsPage() {
     !predictionStop?.has_departed_station && // Train hasn't left user's origin
     !train.is_cancelled;             // Not cancelled
 
+  const crowdingLine =
+    train.is_cancelled || train.is_completed
+      ? null
+      : formatCrowdingLine(train.car_count, train.crowding);
+
   return (
     <div className="max-w-4xl mx-auto">
       <div className="mb-6">
@@ -190,6 +196,15 @@ export function TrainDetailsPage() {
             <div className="font-semibold text-text-primary">{train.route.destination}</div>
           </div>
         </div>
+
+        {crowdingLine && (
+          <div className="text-sm text-text-secondary mb-4">
+            {crowdingLine}
+            {train.crowding?.observed_at && (
+              <span className="text-text-muted"> · as of {formatTime(train.crowding.observed_at)}</span>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center gap-3 text-sm text-text-muted">
           <span>{train.data_source}</span>

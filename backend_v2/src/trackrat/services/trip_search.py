@@ -153,6 +153,8 @@ def _departure_to_leg(
         observation_type=dep.observation_type,
         is_cancelled=dep.is_cancelled,
         train_position=dep.train_position,
+        car_count=dep.car_count,
+        crowding=dep.crowding,
     )
 
 

@@ -248,4 +248,32 @@ describe('TrainCard', () => {
       expect(screen.queryByText(/in \d+ min/)).not.toBeInTheDocument();
     });
   });
+
+  describe('crowding', () => {
+    const crowding = {
+      level: 'FEW_SEATS' as const,
+      quieter_section: 'rear' as const,
+      source: 'live' as const,
+      observed_at: '2025-01-15T13:58:00-05:00',
+      summary: 'Few seats left · more room in the back',
+    };
+
+    it('shows the car count and how full the train is', () => {
+      renderCard(makeTrain({ car_count: 6, crowding }));
+      expect(screen.getByText('6 cars · Few seats left · more room in the back')).toBeInTheDocument();
+    });
+
+    it('hides it for departed and cancelled trains', () => {
+      const { unmount } = renderCard(makeTrain({ car_count: 6, crowding }), { departed: true });
+      expect(screen.queryByText(/6 cars/)).not.toBeInTheDocument();
+      unmount();
+      renderCard(makeTrain({ car_count: 6, crowding, is_cancelled: true }));
+      expect(screen.queryByText(/6 cars/)).not.toBeInTheDocument();
+    });
+
+    it('shows nothing when neither is known', () => {
+      renderCard(makeTrain());
+      expect(screen.queryByText(/cars|seats/)).not.toBeInTheDocument();
+    });
+  });
 });

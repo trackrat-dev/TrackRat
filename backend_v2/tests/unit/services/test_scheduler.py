@@ -102,6 +102,7 @@ class TestSchedulerService:
                 ("mbta_collection", IntervalTrigger, {"minutes": 4}),
                 ("septa_rr_collection", IntervalTrigger, {"minutes": 2}),
                 ("septa_metro_collection", IntervalTrigger, {"minutes": 4}),
+                ("traintime_collection", IntervalTrigger, {"minutes": 2}),
                 ("journey_update_check", IntervalTrigger, {"minutes": 5}),
                 ("njt_journey_maintenance", IntervalTrigger, {"minutes": 15}),
                 ("live_activity_updates", IntervalTrigger, {"minutes": 1}),
@@ -132,6 +133,30 @@ class TestSchedulerService:
                 # Verify common job settings
                 assert call_obj.kwargs["replace_existing"] is True
                 assert call_obj.kwargs["max_instances"] == 1
+
+    @pytest.mark.parametrize(
+        ("disabled", "runs"),
+        [("TRAINTIME", False), ("MNR,LIRR", False), ("MNR", True), ("", True)],
+    )
+    async def test_traintime_collection_runs_while_mnr_or_lirr_is_enabled(
+        self, mock_apns_service, disabled: str, runs: bool
+    ):
+        """TrainTime skips when TRAINTIME is disabled or both railroads are disabled."""
+        settings = Settings(njt_api_token="test_token", disabled_data_sources=disabled)
+        with patch("trackrat.services.scheduler.NJTransitClient"):
+            service = SchedulerService(
+                settings=settings, apns_service=mock_apns_service
+            )
+        with (
+            patch("trackrat.services.scheduler.get_session"),
+            patch(
+                "trackrat.services.scheduler.run_with_freshness_check",
+                new=AsyncMock(return_value=True),
+            ) as freshness_check,
+        ):
+            await service.run_traintime_collection()
+        print(f"disabled={disabled!r} awaited={freshness_check.await_count}")
+        assert freshness_check.await_count == (1 if runs else 0)
 
     @pytest.mark.asyncio
     async def test_stagger_and_jitter_configuration(self, scheduler_service):
@@ -181,6 +206,13 @@ class TestSchedulerService:
             minutes=2
         ), f"septa_rr_collection: expected 2-min interval, got {septa_rr.interval}"
         assert septa_rr.jitter == 30
+
+        # TrainTime crowding polls every 2 min and starts after the LIRR/MNR
+        # collectors, whose journeys it matches.
+        traintime = jobs["traintime_collection"].trigger
+        assert traintime.interval == timedelta(minutes=2)
+        assert traintime.jitter == 30
+        assert traintime.start_date > jobs["mnr_collection"].trigger.start_date
 
         # Verify stagger offsets between explicitly staggered collectors.
         # PATH has no explicit start_date (APScheduler auto-assigns), so we
