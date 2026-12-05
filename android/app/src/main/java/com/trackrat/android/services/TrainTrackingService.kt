@@ -1,21 +1,20 @@
 package com.trackrat.android.services
 
-import android.app.*
+import android.app.NotificationManager
+import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.SystemClock
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.trackrat.android.MainActivity
-import com.trackrat.android.R
+import com.trackrat.android.data.models.ApiResult
 import com.trackrat.android.data.models.TrainDetailV2
 import com.trackrat.android.data.repository.TrackRatRepository
+import com.trackrat.android.utils.Constants
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
+import java.time.LocalDate
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -62,6 +61,31 @@ class TrainTrackingService : Service() {
                 action = ACTION_STOP_TRACKING
             }
             context.startService(intent)
+        }
+
+        internal fun shouldStopTracking(train: TrainDetailV2, destinationCode: String): Boolean {
+            // Check if train has arrived at destination
+            val destinationStop = train.stops.find { it.station.code == destinationCode }
+            if (destinationStop != null && destinationStop.hasDepartedStation) {
+                return true // Journey complete
+            }
+
+            // Check if train status indicates completion
+            val status = train.rawTrainState ?: ""
+            if (destinationCode.isNotBlank() &&
+                status.contains("ARRIVED", ignoreCase = true) &&
+                status.contains(destinationCode, ignoreCase = true)) {
+                return true
+            }
+
+            // Check if train has moved past the destination stop; do not stop if
+            // stops are incomplete (e.g. 1-stop NJT discovery rows where destination is absent)
+            val nextStopIndex = train.stops.indexOfFirst { !it.hasDepartedStation }
+            val destIndex = train.stops.indexOfLast { it.station.code == destinationCode }
+            if (nextStopIndex == -1 || destIndex == -1) {
+                return false
+            }
+            return nextStopIndex > destIndex
         }
     }
 
@@ -125,7 +149,7 @@ class TrainTrackingService : Service() {
         // Start periodic updates
         startPeriodicUpdates(trainId, originCode, destinationCode)
 
-        return START_STICKY
+        return START_REDELIVER_INTENT
     }
 
     private fun startPeriodicUpdates(trainId: String, originCode: String, destinationCode: String) {
@@ -133,9 +157,6 @@ class TrainTrackingService : Service() {
         updateJob = serviceScope.launch {
             while (isActive) {
                 updateTrainStatus(trainId, originCode, destinationCode)
-
-                // Schedule next update using AlarmManager for battery efficiency
-                scheduleNextUpdate()
                 delay(UPDATE_INTERVAL_MS)
             }
         }
@@ -143,10 +164,10 @@ class TrainTrackingService : Service() {
 
     private suspend fun updateTrainStatus(trainId: String, originCode: String, destinationCode: String) {
         try {
-            // Fetch train details with current date
-            val currentDate = java.time.LocalDate.now().toString()
+            // Fetch train details with current Eastern Time date
+            val currentDate = LocalDate.now(Constants.EASTERN_ZONE).toString()
             when (val result = repository.getTrainDetails(trainId, date = currentDate, refresh = true)) {
-                is com.trackrat.android.data.models.ApiResult.Success -> {
+                is ApiResult.Success -> {
                     val train = result.data.train
 
                     // Check if journey is complete or should stop
@@ -170,10 +191,10 @@ class TrainTrackingService : Service() {
                     // Update state
                     trackingStateRepository.updateLastTrainData(train)
                 }
-                is com.trackrat.android.data.models.ApiResult.Error -> {
+                is ApiResult.Error -> {
                     println("Error fetching train details: ${result.exception.message}")
                 }
-                is com.trackrat.android.data.models.ApiResult.Loading -> {
+                is ApiResult.Loading -> {
                     // Shouldn't happen
                 }
             }
@@ -182,71 +203,23 @@ class TrainTrackingService : Service() {
         }
     }
 
-    private fun shouldStopTracking(train: TrainDetailV2, destinationCode: String): Boolean {
-        // Check if train has arrived at destination
-        val destinationStop = train.stops.find { it.station.code == destinationCode }
-        if (destinationStop != null && destinationStop.hasDepartedStation) {
-            return true // Journey complete
-        }
-
-        // Check if train status indicates completion
-        val status = train.rawTrainState ?: ""
-        if (status.contains("ARRIVED", ignoreCase = true) &&
-            status.contains(destinationCode, ignoreCase = true)) {
-            return true
-        }
-
-        // TrainDetailV2 doesn't have progress field
-        // Check if all stops have been completed for journey
-        val originIndex = train.stops.indexOfFirst { !it.hasDepartedStation }
-        val destIndex = train.stops.indexOfLast { it.station.code == destinationCode }
-        if (originIndex == -1 || originIndex > destIndex) {
-            return true // All stops completed or past destination
-        }
-
-        return false
-    }
-
-    private fun scheduleNextUpdate() {
-        // Using AlarmManager for battery-efficient scheduling
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val updateIntent = Intent(this, TrainUpdateReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
-            this,
-            0,
-            updateIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val triggerTime = SystemClock.elapsedRealtime() + UPDATE_INTERVAL_MS
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                triggerTime,
-                pendingIntent
-            )
-        } else {
-            alarmManager.setExact(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                triggerTime,
-                pendingIntent
-            )
-        }
-    }
-
     private fun stopTracking() {
         // Cancel updates
         updateJob?.cancel()
 
-        // Clear tracking state
-        serviceScope.launch {
-            trackingStateRepository.clearTracking()
-        }
-
-        // Stop service
+        // Remove foreground notification immediately
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+
+        // Clear tracking state before stopping the service so onDestroy() doesn't cancel the write
+        serviceScope.launch {
+            try {
+                trackingStateRepository.clearTracking()
+            } finally {
+                withContext(Dispatchers.Main) {
+                    stopSelf()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {

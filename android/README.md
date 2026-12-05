@@ -221,7 +221,7 @@ android/
 │       │   │   │   └── Stations.kt       # Station data
 │       │   │   ├── di/                   # Dependency injection
 │       │   │   ├── navigation/           # TrackRatDestinations, Navigator
-│       │   │   ├── services/             # TrainTrackingService, RatSense, Notifications, TrackingStateRepository, TrainUpdateReceiver
+│       │   │   ├── services/             # TrainTrackingService, RatSense, Notifications, TrackingStateRepository
 │       │   │   ├── ui/
 │       │   │   │   ├── advanced/         # Advanced config screen
 │       │   │   │   ├── components/       # Reusable UI components
