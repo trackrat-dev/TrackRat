@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { APIRequestError, APIService } from './api';
 
 // Mock global fetch
@@ -55,13 +55,20 @@ describe('getTrainDetails', () => {
     );
   });
 
-  it('uses today date when no date provided', async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('uses Eastern Time today date when no date provided (even after UTC midnight)', async () => {
+    vi.useFakeTimers();
+    // 2026-11-29T01:30:00Z is 20:30 EST on 2026-11-28 (UTC is already Nov 29)
+    vi.setSystemTime(new Date('2026-11-29T01:30:00Z'));
     mockFetch.mockReturnValue(jsonResponse({ train: { train_id: '3515' } }));
 
     await api.getTrainDetails('3515');
 
     const url = mockFetch.mock.calls[0][0] as string;
-    expect(url).toMatch(/date=\d{4}-\d{2}-\d{2}/);
+    expect(url).toContain('/trains/3515?date=2026-11-28');
   });
 
   it('encodes special characters in train ID', async () => {
@@ -98,6 +105,21 @@ describe('getTrainDetails', () => {
 });
 
 describe('findTrainByNumber', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('uses Eastern Time date when date option is omitted after UTC midnight', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-29T01:30:00Z'));
+    mockFetch.mockReturnValue(jsonResponse({ train: { train_id: '3515' } }));
+
+    await api.findTrainByNumber('3515', { dataSource: 'NJT' });
+
+    const url = mockFetch.mock.calls[0][0] as string;
+    expect(url).toContain('/trains/3515?date=2026-11-28&data_source=NJT');
+  });
+
   it('returns null on 404 not found', async () => {
     mockFetch.mockReturnValue(jsonResponse(null, 404));
 
