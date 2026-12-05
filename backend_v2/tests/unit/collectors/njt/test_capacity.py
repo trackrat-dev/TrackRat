@@ -113,6 +113,17 @@ class TestApplyNjtCapacity:
         print(f"crowding={journey.crowding}")
         assert journey.crowding["level"] == "FEW_SEATS"
 
+    async def test_red_reads_as_standing_room(self, db_session: AsyncSession) -> None:
+        # Staging logged #FF0000 for train 7816 on 2026-12-04.
+        journey = await _add_3872(db_session)
+        capacity = _capacity("3872")
+        capacity[0]["CUR_CAPACITY_COLOR"] = "#FF0000"
+        await apply_njt_capacity(db_session, journey, capacity)
+        await db_session.commit()
+        print(f"crowding={journey.crowding}")
+        assert journey.crowding["level"] == "STANDING"
+        assert (await _observed(db_session, journey.id))["RH"] == "STANDING"
+
     async def test_unknown_colour_is_not_stored(self, db_session: AsyncSession) -> None:
         journey = await _add_3872(db_session)
         capacity = _capacity("3872")
