@@ -91,12 +91,14 @@ async def test_path_connect_timeout_is_diagnosable_in_report(gcp_logs, db_sessio
     client._session = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
     collector = PathCollector(client=client)
     try:
-        with capture_logs() as captured:
-            result = await collector.collect(db_session)
+        with (
+            capture_logs() as captured,
+            pytest.raises(httpx.ConnectTimeout) as exc_info,
+        ):
+            await collector.collect(db_session)
     finally:
         await client.close()
 
-    print(f"collect result: {result}")
     failures = {
         e["event"]: e
         for e in captured
@@ -104,7 +106,7 @@ async def test_path_connect_timeout_is_diagnosable_in_report(gcp_logs, db_sessio
     }
     print(f"captured failure events: {failures}")
     assert set(failures) == {"ridepath_api_failed", "path_api_failed"}
-    assert result["error"] == "", "ConnectTimeout('') stringifies to empty"
+    assert str(exc_info.value) == "", "ConnectTimeout('') stringifies to empty"
 
     for event, payload in failures.items():
         line = gcp_logs.format_app_entry(_app_entry(**payload))
