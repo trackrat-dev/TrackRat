@@ -162,11 +162,21 @@ async def _seed_rerouted_c(db: AsyncSession, feed_updated: datetime) -> None:
     await db.commit()
 
 
-async def _board(db: AsyncSession, from_code: str, to_code: str) -> list[tuple]:
+async def _board(
+    db: AsyncSession,
+    from_code: str,
+    to_code: str | None = None,
+    *,
+    time_from: datetime | None = None,
+) -> list[tuple]:
     GTFSService._service_id_cache.clear()
     with patch("trackrat.services.departure.now_et", return_value=NOW):
         response = await DepartureService().get_departures(
-            db, from_station=from_code, to_station=to_code, data_sources=["SUBWAY"]
+            db,
+            from_station=from_code,
+            to_station=to_code,
+            time_from=time_from,
+            data_sources=["SUBWAY"],
         )
     board = [
         (
@@ -176,7 +186,10 @@ async def _board(db: AsyncSession, from_code: str, to_code: str) -> list[tuple]:
         )
         for d in response.departures
     ]
-    print(f"\nboard {from_code}->{to_code} at {NOW:%H:%M}: {board}")
+    print(
+        f"\nboard {from_code}->{to_code or '*'} at {NOW:%H:%M}"
+        f"{f' from {time_from:%H:%M}' if time_from else ''}: {board}"
+    )
     return board
 
 
@@ -540,3 +553,307 @@ async def test_unprefixed_sir_row_is_matched_by_its_own_trip_id(db_session):
     board = await _board(db_session, "SS31", "SS09")
 
     assert board == []
+
+
+@pytest.mark.asyncio
+async def test_compound_between_headline_still_drops_suspended_line(db_session):
+    """A shuttle clause mentioning 'between' must not mask a whole-line suspension (#2096)."""
+    await _seed_static_trips(
+        db_session,
+        "M",
+        [
+            ("L0S5-M-2042-S21_116000_M..S01R", "SM11", "19:40:00", "SM18", "19:55:00"),
+            ("L0S5-M-2042-S21_119000_M..S01R", "SM11", "20:10:00", "SM18", "20:25:00"),
+        ],
+    )
+    db_session.add(
+        ServiceAlert(
+            alert_id="lmm:planned_work:40001",
+            data_source="SUBWAY",
+            alert_type="planned_work",
+            affected_route_ids=["M"],
+            header_text=(
+                "[M] is suspended; free shuttle buses run between "
+                "Myrtle Av and Delancey St"
+            ),
+            active_periods=[
+                {
+                    "start": int(_at(18, 0).timestamp()),
+                    "end": int(_at(20, 0).timestamp()),
+                }
+            ],
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    board = await _board(db_session, "SM11", "SM18")
+
+    assert board == [("M", "20:10", "SCHEDULED")]
+
+
+@pytest.mark.asyncio
+async def test_no_trains_headline_drops_dark_line(db_session):
+    """Whole-line 'No [C] trains' drops static rows inside the alert window (#2096)."""
+    await _seed_static_trips(
+        db_session,
+        "C",
+        [
+            ("L0S5-C-2042-S21_116000_C..N04R", "SA27", "19:40:00", "SA24", "19:45:00"),
+            ("L0S5-C-2042-S21_119000_C..N04R", "SA27", "20:10:00", "SA24", "20:15:00"),
+        ],
+    )
+    db_session.add(
+        ServiceAlert(
+            alert_id="lmm:planned_work:40002",
+            data_source="SUBWAY",
+            alert_type="planned_work",
+            affected_route_ids=["C"],
+            header_text="No [C] trains; take [A] between 168 St and Euclid Av",
+            active_periods=[
+                {
+                    "start": int(_at(18, 0).timestamp()),
+                    "end": int(_at(20, 0).timestamp()),
+                }
+            ],
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    board = await _board(db_session, "SA27", "SA24")
+
+    assert board == [("C", "20:10", "SCHEDULED")]
+
+
+async def _seed_a_terminal_closure(
+    db: AsyncSession,
+    *,
+    alert_start: datetime | None = None,
+    alert_end: datetime | None = None,
+    feed_updated: datetime | None = None,
+) -> None:
+    """Inwood-207 St closed on the A, while A still runs south of 168 St (#2096).
+
+    Note that ``A09`` (168 St, the turnaround boundary) is deliberately included
+    in ``affected_stop_ids``: southbound A service from 168 St must survive
+    because live A journeys actively depart 168 St toward 42 St.
+    """
+    updated = feed_updated or (NOW - timedelta(minutes=1))
+    await _seed_static_trips(
+        db,
+        "A",
+        [
+            # Not-yet-started southbound trips from closed 207 St (origin > NOW).
+            ("L0S5-A-2042-S21_118000_A..S01R", "SA02", "19:40:00", "SA27", "20:05:00"),
+            ("L0S5-A-2042-S21_120000_A..S01R", "SA02", "20:00:00", "SA27", "20:25:00"),
+            ("L0S5-A-2042-S21_124000_A..S01R", "SA02", "20:40:00", "SA27", "21:05:00"),
+            # Northbound trip heading INTO closed 207 St.
+            ("L0S5-A-2042-S21_118500_A..N01R", "SA27", "19:45:00", "SA02", "20:10:00"),
+            # Southbound trips from turnaround boundary 168 St (STILL RUNNING!).
+            ("L0S5-A-2042-S21_120500_A..S02R", "SA09", "20:05:00", "SA27", "20:25:00"),
+        ],
+    )
+    # Live A train actively serving 168 St -> 42 St (proving A is live and
+    # still running south of 168 St, while never calling at 207 St).
+    db.add(
+        _live_journey(
+            "SA-south-168",
+            "A",
+            [("SA09", _at(19, 25)), ("SA27", _at(19, 45))],
+            updated,
+        )
+    )
+    db.add(
+        ServiceAlert(
+            alert_id="lmm:planned_work:40003",
+            data_source="SUBWAY",
+            alert_type="planned_work",
+            affected_route_ids=["A"],
+            affected_stop_ids=["A02", "A03", "A05", "A06", "A07", "A09"],
+            header_text="No [A] between 168 St and Inwood-207 St",
+            active_periods=[
+                {
+                    "start": int((alert_start or _at(18, 0)).timestamp()),
+                    "end": int((alert_end or _at(20, 30)).timestamp()),
+                }
+            ],
+            is_active=True,
+        )
+    )
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_terminal_closure_drops_phantoms_and_keeps_running_boundary(db_session):
+    """Closed 207 St drops not-yet-started phantoms; running 168 St stays (#2096)."""
+    await _seed_a_terminal_closure(db_session)
+
+    # Closed terminal -> Manhattan: 19:40 and 20:00 inside alert are dropped,
+    # 20:40 after alert end (20:30) is kept.
+    assert await _board(db_session, "SA02", "SA27") == [("A", "20:40", "SCHEDULED")]
+
+    # Station-only board at closed 207 St: only post-alert 20:40 remains.
+    assert await _board(db_session, "SA02") == [("A", "20:40", "SCHEDULED")]
+
+    # Northbound TO closed 207 St: 19:45 inside alert is dropped.
+    assert await _board(db_session, "SA27", "SA02") == []
+
+    # Turnaround boundary 168 St -> 42 St is STILL RUNNING despite A09 being in
+    # affected_stop_ids: both live OBSERVED and later SCHEDULED trains stay.
+    assert await _board(db_session, "SA09", "SA27") == [
+        ("A", "19:25", "OBSERVED"),
+        ("A", "20:05", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_trip_search_leg2_drops_closed_segment_and_keeps_running_segment(
+    db_session,
+):
+    """Future time_from (trip_search leg-2) checks live board service at NOW (#2096).
+
+    With time_from=19:55 (40 min ahead), the live 19:25 A train from 168 St is
+    excluded from the leg-2 realtime list, yet 168 St -> 42 St is actively
+    served right now and must keep its 20:05 SCHEDULED train, while closed
+    207 St -> 42 St drops its 20:00 phantom inside the alert.
+    """
+    await _seed_a_terminal_closure(db_session)
+    leg2_start = _at(19, 55)
+
+    assert await _board(db_session, "SA02", "SA27", time_from=leg2_start) == [
+        ("A", "20:40", "SCHEDULED")
+    ]
+    assert await _board(db_session, "SA09", "SA27", time_from=leg2_start) == [
+        ("A", "20:05", "SCHEDULED")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_future_alert_not_yet_active_does_not_suppress_stops(db_session):
+    """An alert that starts later cannot be verified against the live feed yet."""
+    await _seed_a_terminal_closure(
+        db_session,
+        alert_start=_at(19, 45),  # starts 30 min AFTER NOW (19:15)
+        alert_end=_at(22, 0),
+    )
+
+    board = await _board(db_session, "SA02", "SA27")
+
+    assert board == [
+        ("A", "19:40", "SCHEDULED"),
+        ("A", "20:00", "SCHEDULED"),
+        ("A", "20:40", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rerouted_c_at_42_st_drops_not_yet_started_phantoms(db_session):
+    """Reroute alert with affected_stop_ids clears not-yet-started C phantoms (#2096)."""
+    await _seed_static_trips(
+        db_session,
+        "C",
+        [
+            ("L0S5-C-2042-S21_118000_C..N04R", "SA27", "19:40:00", "SA24", "19:45:00"),
+            ("L0S5-C-2042-S21_124000_C..N04R", "SA27", "20:40:00", "SA24", "20:45:00"),
+        ],
+    )
+    # Live rerouted C train runs on D/F stops (never calls at SA27).
+    db_session.add(
+        _live_journey(
+            "SC-reroute-df",
+            "C",
+            [("SD20", _at(19, 30)), ("SF18", _at(19, 36))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    db_session.add(
+        ServiceAlert(
+            alert_id="lmm:planned_work:40004",
+            data_source="SUBWAY",
+            alert_type="planned_work",
+            affected_route_ids=["C"],
+            affected_stop_ids=["A27"],
+            header_text="In Brooklyn and Manhattan, [C] service is rerouted via [D] and [F]",
+            active_periods=[
+                {
+                    "start": int(_at(18, 0).timestamp()),
+                    "end": int(_at(20, 30).timestamp()),
+                }
+            ],
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    board = await _board(db_session, "SA27", "SA24")
+
+    assert board == [("C", "20:40", "SCHEDULED")]
+
+
+@pytest.mark.asyncio
+async def test_directional_skip_drops_skipped_direction_and_keeps_running_direction(
+    db_session,
+):
+    """Undirected affected_stop_ids only suppress the direction with zero live trains."""
+    await _seed_static_trips(
+        db_session,
+        "1",
+        [
+            # Downtown (skipped at 125 St = S116)
+            ("L0S5-1-2042-S21_118000_1..S03R", "S116", "19:40:00", "S117", "19:43:00"),
+            # Uptown (still running at 125 St = S116)
+            ("L0S5-1-2042-S21_119000_1..N03R", "S116", "19:50:00", "S115", "19:53:00"),
+        ],
+    )
+    # Live uptown 1 calls at S117 -> S116 -> S115 (so S116->S115 is served,
+    # while S116->S117 has zero live trains).
+    db_session.add(
+        _live_journey(
+            "S1-uptown",
+            "1",
+            [("S117", _at(19, 20)), ("S116", _at(19, 23)), ("S115", _at(19, 26))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    db_session.add(
+        ServiceAlert(
+            alert_id="lmm:planned_work:40005",
+            data_source="SUBWAY",
+            alert_type="planned_work",
+            affected_route_ids=["1"],
+            affected_stop_ids=["116"],
+            header_text="Downtown [1] skips 125 St",
+            active_periods=[
+                {
+                    "start": int(_at(18, 0).timestamp()),
+                    "end": int(_at(22, 0).timestamp()),
+                }
+            ],
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    # Downtown (skipped): dropped!
+    assert await _board(db_session, "S116", "S117") == []
+
+    # Uptown (still running): both live OBSERVED and later SCHEDULED kept!
+    assert await _board(db_session, "S116", "S115") == [
+        ("1", "19:23", "OBSERVED"),
+        ("1", "19:50", "SCHEDULED"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stale_feed_does_not_apply_stop_closure_suppression(db_session):
+    """A stale feed makes the line non-live, so partial closures degrade to timetable."""
+    await _seed_a_terminal_closure(db_session, feed_updated=NOW - timedelta(minutes=20))
+
+    board = await _board(db_session, "SA02", "SA27")
+
+    assert board == [
+        ("A", "19:40", "SCHEDULED"),
+        ("A", "20:00", "SCHEDULED"),
+        ("A", "20:40", "SCHEDULED"),
+    ]
