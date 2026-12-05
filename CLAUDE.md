@@ -409,8 +409,8 @@ bash scripts/create-and-restore-db-then-train-model.sh
 - GTFS static schedules backfill stops that GTFS-RT omits (e.g., origin terminals)
 
 **Train Crowding (Metro-North, LIRR, NJT):**
-- MNR/LIRR: `collectors/traintime.py` runs every 2 minutes over MTA TrainTime's unofficial backend (plain requests, nothing identifying; independently disableable via `TRAINTIME` in `TRACKRAT_DISABLED_DATA_SOURCES`). Runs carry no GTFS trip id, so they are matched to active journeys by scheduled origin and terminal times (±60s); stats are logged as `traintime_collection_complete`
-- NJT: the train-level `CUR_CAPACITY_COLOR` from the `CAPACITY` block on station boards and stop lists (`collectors/njt/capacity.py`); NJT's per-car list is unreliable, so it gives no car count or quieter section
+- MNR/LIRR: `collectors/traintime.py` runs every 2 minutes over MTA TrainTime's unofficial backend (plain requests, nothing identifying; independently disableable via `TRAINTIME` in `TRACKRAT_DISABLED_DATA_SOURCES`). Runs carry no GTFS trip id, so they are matched to active journeys by scheduled origin and terminal times (±60s), with the train number settling trains a minute apart; stats are logged as `traintime_collection_complete`
+- NJT: the train-level `CUR_CAPACITY_COLOR` from the `CAPACITY` block on station boards and stop lists (`collectors/njt/capacity.py`; green, yellow and red read as many seats, few seats and standing room); NJT's per-car list is unreliable, so it gives no car count or quieter section
 - One scale and the rider-facing cue live in `services/crowding.py`: a live reading under 10 minutes old, else the boarding stop's forecast, else nothing. Served as `car_count` + `crowding` on departures, trip-search legs and train details
 
 **Backend Data Collection (NYC Subway - Unified GTFS-RT):**

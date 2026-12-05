@@ -41,6 +41,8 @@ BOARDS = ("0NY", "NYK", "JAM")
 # Running trains plus those leaving within two hours, when lengths are planned.
 BOARD_HOURS = 2
 DATA_SOURCES = ("MNR", "LIRR")  # TrainTime's railroad names match TrackRat's
+# TrackRat train ids are the train number behind these: MNR 8819 is "M8819".
+TRAIN_ID_PREFIXES = {"MNR": "M", "LIRR": "L"}
 
 # TrainTime load ratings on the shared crowding scale; NO_DATA maps to None.
 LEVELS = {
@@ -170,8 +172,10 @@ def match_journeys(
 ) -> tuple[dict[int, dict[str, Any]], Counter[str]]:
     """Pair runs with journeys by their scheduled origin and terminal times.
 
-    ``journeys`` rows carry id, data_source, scheduled_departure and
-    scheduled_arrival. Returns runs keyed by journey id, and counts of
+    When several journeys fit both times, as trains a minute apart can, the
+    one with the run's train number wins, else the one whose terminal arrival
+    is known. ``journeys`` rows carry id, train_id, data_source,
+    scheduled_departure and scheduled_arrival. Returns runs keyed by journey id, and counts of
     matched, unmatched and ambiguous runs per data source.
     """
     claims: dict[int, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
@@ -213,9 +217,12 @@ def match_journeys(
             )
         ]
         if len(candidates) > 1:
-            confirmed = [j for j in candidates if j.scheduled_arrival is not None]
-            if confirmed:
-                candidates = confirmed
+            train_id = f"{TRAIN_ID_PREFIXES.get(source, '')}{run.get('train_num')}"
+            candidates = (
+                [j for j in candidates if j.train_id == train_id]
+                or [j for j in candidates if j.scheduled_arrival is not None]
+                or candidates
+            )
         if len(candidates) == 1:
             claims[candidates[0].id].append((source, run))
         else:
@@ -360,6 +367,7 @@ class TrainTimeCollector:
             await session.execute(
                 select(
                     TrainJourney.id,
+                    TrainJourney.train_id,
                     TrainJourney.data_source,
                     TrainJourney.journey_date,
                     TrainJourney.scheduled_departure,

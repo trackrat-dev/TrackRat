@@ -25,9 +25,14 @@ from trackrat.utils.time import parse_njt_time
 
 logger = get_logger(__name__)
 
-# NJT's load colours on the shared crowding scale. Only green and yellow have
-# been seen; any other colour is logged so it can be added.
-CAPACITY_COLORS = {"#0B6623": "MANY_SEATS", "#FFD300": "FEW_SEATS"}
+# NJT's load colours on the shared crowding scale. Red, NJT's fullest tier, is
+# read as standing room rather than packed. Any other colour is logged so it
+# can be added.
+CAPACITY_COLORS = {
+    "#0B6623": "MANY_SEATS",
+    "#FFD300": "FEW_SEATS",
+    "#FF0000": "STANDING",
+}
 
 
 async def apply_njt_capacity(
