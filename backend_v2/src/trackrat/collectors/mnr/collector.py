@@ -717,10 +717,7 @@ class MNRCollector:
             return "discovered", journey
 
         else:
-            # Update existing journey — arrival_time is already the predicted time.
-            # Clear transient omission expiry when a running trip reappears.
-            journey.is_expired = False
-            journey.api_error_count = 0
+            # Update existing journey — arrival_time is already the predicted time
             journey.actual_arrival = last_arrival.arrival_time
 
             # Use in-memory lookup from eagerly-loaded stops (avoids N+1 queries).

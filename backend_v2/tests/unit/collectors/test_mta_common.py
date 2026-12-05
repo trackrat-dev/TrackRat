@@ -414,6 +414,51 @@ class TestUpdateJourneyMetadata:
 
         assert journey.stops_count == 2
 
+    def test_clears_expired_and_resets_error_count_on_live_journey(self):
+        """Reobserving an active journey clears transient expiry and strikes."""
+        now = datetime.now(timezone.utc)
+        journey = MagicMock(spec=TrainJourney)
+        journey.update_count = 2
+        journey.is_completed = False
+        journey.is_cancelled = False
+        journey.is_expired = True
+        journey.api_error_count = 3
+
+        update_journey_metadata(journey, now)
+
+        assert journey.is_expired is False
+        assert journey.api_error_count == 0
+
+    def test_preserves_expired_and_error_count_on_completed_journey(self):
+        """Completed rows (including completion-on-expiry) stay final on ghost frames."""
+        now = datetime.now(timezone.utc)
+        journey = MagicMock(spec=TrainJourney)
+        journey.update_count = 2
+        journey.is_completed = True
+        journey.is_cancelled = False
+        journey.is_expired = True
+        journey.api_error_count = 3
+
+        update_journey_metadata(journey, now)
+
+        assert journey.is_expired is True
+        assert journey.api_error_count == 3
+
+    def test_preserves_expired_and_error_count_on_cancelled_journey(self):
+        """Cancelled rows stay final on reobservation."""
+        now = datetime.now(timezone.utc)
+        journey = MagicMock(spec=TrainJourney)
+        journey.update_count = 2
+        journey.is_completed = False
+        journey.is_cancelled = True
+        journey.is_expired = True
+        journey.api_error_count = 3
+
+        update_journey_metadata(journey, now)
+
+        assert journey.is_expired is True
+        assert journey.api_error_count == 3
+
 
 class TestSelectMatchingTrip:
     """Tests for GTFS-RT exact/fuzzy trip selection."""
