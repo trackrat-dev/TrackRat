@@ -41,6 +41,11 @@ failure cannot turn a trip that was visibly present into an omission strike.
 Regional Rail trips carry no service date of their own, so presence is keyed on
 the date resolved from the GTFS static schedule; only when that resolution fails
 is the strike suppressed for the train number across every recent service day.
+The strike that expires a journey also goes through
+`mta_common.expire_unseen_journey`, so a trip SEPTA drops near its terminal is
+completed rather than only expired (#2001): SEPTA removes many trips 0.5–4 min
+before their terminal estimate, and with a future estimate no longer
+schedule-inferred, nothing else would complete them.
 
 A failed fetch (`SeptaFeedFetchError`, including the collector's own fetch
 timeout) propagates out of `collect()` after rollback rather than being folded
