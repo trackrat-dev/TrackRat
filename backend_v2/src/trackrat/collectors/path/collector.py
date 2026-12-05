@@ -819,6 +819,7 @@ def _assign_arrivals_to_journeys(
         for journey_index, (journey, stops) in enumerate(journeys)
         for stop in stops
         if stop.station_code
+        and not stop.has_departed_station
         and (expected_time := _expected_stop_time(stop)) is not None
     ]
     arrival_listings = [
@@ -1748,6 +1749,9 @@ class PathCollector:
         matched_stops: list[JourneyStop] = []
 
         for stop in stops:
+            if stop.has_departed_station:
+                continue
+
             station_code = stop.station_code or ""
             station_arrivals = arrivals_by_station.get(station_code, [])
             matched_arrival = self._find_best_matching_arrival(stop, station_arrivals)
@@ -1772,11 +1776,8 @@ class PathCollector:
                     stop.actual_departure = matched_arrival.arrival_time
                     stop.departure_source = "time_inference"
                 else:
-                    # Don't reset departure status if already departed
-                    # (train may have passed even if API shows future arrival)
-                    if not stop.has_departed_station:
-                        stop.actual_departure = None
-                        stop.departure_source = None
+                    stop.actual_departure = None
+                    stop.departure_source = None
 
             stop.updated_at = now
 

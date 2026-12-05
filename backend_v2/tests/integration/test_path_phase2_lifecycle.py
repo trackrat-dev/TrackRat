@@ -101,10 +101,11 @@ class TestOriginStopPhase2Visibility:
         original_id = journeys[0].train_id
 
         # 4 consecutive cycles where RidePATH only lists the train at its origin,
-        # gradually slipping +1m per cycle while held at the platform.
-        for cycle, delay_min in enumerate((1, 2, 3, 4), start=1):
+        # held past its discovery anchor (now-1m) with a live countdown slipping
+        # from now+1m to now+4m (+2m..+5m relative to initial_departure).
+        for cycle, delay_min in enumerate((2, 3, 4, 5), start=1):
             live_dep = initial_departure + timedelta(minutes=delay_min)
-            arrivals = [_nwk_wtc_arrival("PNK", live_dep, minutes_away=delay_min)]
+            arrivals = [_nwk_wtc_arrival("PNK", live_dep, minutes_away=delay_min - 1)]
             disc_stats = await collector._discover_trains(db_session, arrivals, {})
             upd_stats = await collector._update_journeys(db_session, arrivals, {})
             await db_session.commit()
@@ -139,10 +140,10 @@ class TestOriginStopPhase2Visibility:
                 < 1
             )
 
-        # Downstream terminal estimate moved forward with the +4m origin hold
+        # Downstream terminal estimate moved forward with the +5m origin hold
         # (5 segments * 3m default = 15m from live origin departure).
         final_stops = await _stops_by_station(db_session, journeys[0])
-        expected_terminal = initial_departure + timedelta(minutes=4 + 15)
+        expected_terminal = initial_departure + timedelta(minutes=5 + 15)
         assert (
             abs(
                 (
@@ -365,3 +366,111 @@ class TestExpiredJourneyReactivation:
         assert stats["new_journeys"] == 0
         assert len(journeys) == 1
         assert journeys[0].is_completed is True
+
+
+class _FixedArrivals:
+    """Minimal RidePATH client stand-in returning a fixed arrival snapshot."""
+
+    def __init__(self, arrivals: list[PathArrival]) -> None:
+        self.arrivals = arrivals
+
+    async def get_all_arrivals(self) -> list[PathArrival]:
+        return self.arrivals
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+class TestDepartedOriginDoesNotHijackDownstreamETAs:
+    """A departed origin stop must not claim the next train's arrival during JIT (#2091)."""
+
+    async def test_jit_refresh_does_not_rematch_departed_origin_onto_next_train(
+        self, db_session: AsyncSession
+    ):
+        """Train A departed at T0; Train B appears at T0+4m before Phase 1 discovers B.
+
+        Live Activity runs JIT ``collect_journey_details`` every ~1 min without
+        running Phase 1 discovery first. On a 4-minute headway (< 5 min match
+        tolerance), Train B's origin listing (T0+4m) sits inside the tolerance
+        window of Train A's already-departed origin (T0). Excluding departed
+        stops from both ``_assign_arrivals_to_journeys`` and Pass 1 stops Train
+        A's origin from claiming T0+4m and hijacking downstream ETAs with its
+        weight-10.0 origin vote.
+        """
+        now = now_et()
+        train_a_dep = now - timedelta(minutes=1)
+        train_b_dep = train_a_dep + timedelta(minutes=4)  # 4-min headway (<= 5m tol)
+        train_a_phr = train_a_dep + timedelta(minutes=3)  # on time at PHR (now+2m)
+        expected_pwc = train_a_dep + timedelta(minutes=15)  # 5 hops * 3m default
+
+        # Only Train A exists in the DB (Train B hasn't been discovered yet).
+        await PathCollector(client=_FixedArrivals([]))._discover_trains(
+            db_session, [_nwk_wtc_arrival("PNK", train_a_dep, minutes_away=0)], {}
+        )
+        await db_session.commit()
+
+        journeys = await _path_journeys(db_session)
+        assert len(journeys) == 1
+        train_a = journeys[0]
+
+        # Train A has departed PNK at train_a_dep.
+        initial_stops = await _stops_by_station(db_session, train_a)
+        initial_stops["PNK"].has_departed_station = True
+        initial_stops["PNK"].actual_departure = train_a_dep
+        initial_stops["PNK"].updated_departure = train_a_dep
+        initial_stops["PNK"].arrival_source = "api_observed"
+        initial_stops["PNK"].actual_arrival = train_a_dep
+        await db_session.commit()
+
+        # JIT refresh sees Train B at PNK (T0+4m) and Train A mid-route at PHR (T0+3m).
+        jit_arrivals = [
+            _nwk_wtc_arrival("PNK", train_b_dep, minutes_away=3),
+            _nwk_wtc_arrival("PHR", train_a_phr, minutes_away=2),
+        ]
+        await PathCollector(
+            client=_FixedArrivals(jit_arrivals)
+        ).collect_journey_details(db_session, train_a)
+        await db_session.commit()
+
+        stops = await _stops_by_station(db_session, train_a)
+        print(
+            f"PNK dep={stops['PNK'].actual_departure} upd_dep={stops['PNK'].updated_departure} "
+            f"act_arr={stops['PNK'].actual_arrival}; "
+            f"PHR source={stops['PHR'].arrival_source} upd={stops['PHR'].updated_arrival}; "
+            f"PWC upd={stops['PWC'].updated_arrival} expected={expected_pwc}"
+        )
+
+        # Departed origin must stay untouched at T0 (never overwritten with Train B's T0+4m).
+        assert stops["PNK"].has_departed_station is True
+        assert (
+            abs(
+                (
+                    normalize_to_et(stops["PNK"].updated_departure)
+                    - normalize_to_et(train_a_dep)
+                ).total_seconds()
+            )
+            < 1
+        )
+        assert (
+            abs(
+                (
+                    normalize_to_et(stops["PNK"].actual_arrival)
+                    - normalize_to_et(train_a_dep)
+                ).total_seconds()
+            )
+            < 1
+        )
+
+        # Active mid-route stop matched Train A's real arrival, and downstream
+        # terminal ETA stayed anchored to T0 (not shifted +4m onto Train B).
+        assert stops["PHR"].arrival_source == "api_observed"
+        assert (
+            abs(
+                (
+                    normalize_to_et(stops["PWC"].updated_arrival)
+                    - normalize_to_et(expected_pwc)
+                ).total_seconds()
+            )
+            < 2
+        )

@@ -2762,6 +2762,7 @@ class TestLineColorFiltering:
         stop.scheduled_departure = None
         stop.updated_arrival = None
         stop.updated_departure = None
+        stop.has_departed_station = False
 
         # Call _update_journeys
         with patch.object(
@@ -3582,13 +3583,14 @@ class TestAssignArrivalsToJourneys:
         journey.line_color = line_color
         return journey
 
-    def _stop(self, station_code, scheduled_arrival):
+    def _stop(self, station_code, scheduled_arrival, *, has_departed=False):
         stop = MagicMock(spec=JourneyStop)
         stop.station_code = station_code
         stop.scheduled_arrival = scheduled_arrival
         stop.scheduled_departure = None
         stop.updated_arrival = None
         stop.updated_departure = None
+        stop.has_departed_station = has_departed
         return stop
 
     def test_one_arrival_cannot_land_on_two_journeys(self):
@@ -3704,6 +3706,28 @@ class TestAssignArrivalsToJourneys:
         assigned = _assign_arrivals_to_journeys(
             [(journey, [self._stop("PGR", base + timedelta(minutes=3))])],
             [_jsq_arrival("PGR", 3, base)],
+        )
+
+        assert assigned == {}
+
+    def test_departed_stop_does_not_claim_following_trains_arrival(self):
+        """An already-departed stop must never claim the next train's arrival (#2091)."""
+        base = now_et()
+        journey = self._journey()
+        departed_origin = JourneyStop(
+            station_code="PJS",
+            stop_sequence=1,
+            scheduled_arrival=None,
+            scheduled_departure=base,
+            updated_arrival=None,
+            updated_departure=base,
+            has_departed_station=True,
+        )
+        next_train_at_origin = _jsq_arrival("PJS", 4, base)
+
+        assigned = _assign_arrivals_to_journeys(
+            [(journey, [departed_origin])],
+            [next_train_at_origin],
         )
 
         assert assigned == {}
