@@ -199,6 +199,8 @@ struct TrainActivityAttributes: ActivityAttributes {
     let theme: String // Theme name as string (blue, black, white)
     // Optional so Activities started before this field was added can still decode
     let dataSource: String?
+    // Optional so Activities started before this field was added can still decode
+    let journeyDate: Date?
 
     func matchesTrain(trainId: String, dataSource: String?) -> Bool {
         guard trainNumber == trainId || self.trainId == trainId else {
