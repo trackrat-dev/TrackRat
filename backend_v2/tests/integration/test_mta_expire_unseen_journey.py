@@ -3,11 +3,11 @@ Integration tests (real Postgres) for completion-on-expiry in the shared
 GTFS-RT collectors (issue #2001, PR #2061 review).
 
 ``check_journey_completed`` only runs for trips still in the feed. Feeds drop a
-trip when it reaches its terminal (NYCT does, and SUBWAY expires on the first
-missed snapshot), so the last stored terminal estimate is often a minute or two
-in the future. Since a future live estimate now outranks the timetable, nothing
-would complete such a run, and the Live Activity end push (``is_completed or
-is_cancelled``; ``is_expired`` is excluded on purpose) would never fire.
+trip when it reaches its terminal, so the last stored terminal estimate is often
+a minute or two in the future. Since a future live estimate now outranks the
+timetable, nothing would complete such a run, and the Live Activity end push
+(``is_completed or is_cancelled``; ``is_expired`` is excluded on purpose) would
+never fire.
 ``expire_unseen_journey`` completes a dropped journey whose last live estimate
 is within ``UNSEEN_COMPLETION_GRACE`` of now, and only expires the rest.
 """

@@ -6,8 +6,8 @@ TrainJourney records. Follows the same pattern as the LIRR/MNR collectors.
 
 Key differences from LIRR/MNR:
 - Uses NYCT train_id extension for stable train identification
-- Full-replacement feed semantics: trains not in current feed are expired
-  immediately (no 3-strike rule) since subway feeds are complete snapshots
+- Snapshot-based expiry: recently active trains missing from 2 consecutive
+  succeeded snapshots are expired (vs 3-strike for stale/commuter-rail feeds)
 - 8 feeds fetched concurrently via SubwayClient
 """
 
@@ -53,9 +53,15 @@ from trackrat.utils.time import ET, now_et
 
 logger = logging.getLogger(__name__)
 
-# Subway full-replacement window: if a journey was updated within this
-# window but is missing from the current feed, expire it immediately.
+# Subway replacement window and consecutive-miss thresholds. Recently active
+# journeys missing from a succeeded feed require 2 consecutive missed snapshots
+# (~4–8 min, within SUBWAY_REALTIME_STALE_AFTER = 10 min) rather than 1, so a
+# single NYCT flicker at an origin terminal does not black out an imminent
+# departure for a full 4-minute poll cycle (#2130). Older journeys outside this
+# window keep the standard 3-strike threshold.
 _REPLACEMENT_WINDOW = timedelta(minutes=30)
+_REPLACEMENT_MISS_THRESHOLD = 2
+_STALE_MISS_THRESHOLD = 3
 
 # Outer bound on the multi-feed fetch. Generous relative to the per-feed phase
 # timeouts, but still leaves the bulk of the 480s scheduler budget for DB work
@@ -83,7 +89,7 @@ class SubwayCollector:
     Polls all 8 GTFS-RT feeds every collection cycle to:
     1. Discover new trains (create TrainJourney records)
     2. Update existing trains with real-time data (delays, stops)
-    3. Expire trains no longer in the feed (full-replacement semantics)
+    3. Expire trains missing from consecutive snapshots
     """
 
     def __init__(self, client: SubwayClient | None = None) -> None:
@@ -107,7 +113,7 @@ class SubwayCollector:
         1. Fetch all arrivals from all 8 GTFS-RT feeds concurrently
         2. Group by trip_id to identify unique trains
         3. For each train, create or update TrainJourney record
-        4. Expire journeys not seen in this feed (full-replacement)
+        4. Expire journeys missing from consecutive snapshots
         """
         stats = {
             "discovered": 0,
@@ -233,9 +239,12 @@ class SubwayCollector:
             transit_analyzer = TransitAnalyzer()
             await transit_analyzer.analyze_new_segments_bulk(session, analyzed_journeys)
 
-            # Full-replacement expiration: subway feeds are complete snapshots,
-            # so any active journey NOT in the current feed should be expired
-            # immediately (unlike LIRR/MNR which use 3-strike rule).
+            # Snapshot expiration: subway feeds are complete snapshots, but
+            # NYCT routinely drops and re-adds trips for a single poll (often
+            # at origin terminals before train assignment — #1982, #2130).
+            # Require 2 consecutive missed snapshots for recently active trips
+            # (~4–8 min, within SUBWAY_REALTIME_STALE_AFTER) and 3 for older
+            # ones so a single transient drop never blacks out a departure.
             today = collection_start.date()
             stale_result = await session.execute(
                 select(TrainJourney).where(
@@ -255,19 +264,22 @@ class SubwayCollector:
                 route_feed = _ROUTE_TO_FEED.get(journey.line_code or "")
                 if route_feed and route_feed not in succeeded_feeds:
                     continue
-                # Only expire if it was recently active (within replacement window)
-                if journey.last_updated_at and (
-                    collection_start - journey.last_updated_at.astimezone(ET)
-                    < _REPLACEMENT_WINDOW
-                ):
+                journey.api_error_count = (journey.api_error_count or 0) + 1
+                recently_active = bool(
+                    journey.last_updated_at
+                    and (
+                        collection_start - journey.last_updated_at.astimezone(ET)
+                        < _REPLACEMENT_WINDOW
+                    )
+                )
+                threshold = (
+                    _REPLACEMENT_MISS_THRESHOLD
+                    if recently_active
+                    else _STALE_MISS_THRESHOLD
+                )
+                if journey.api_error_count >= threshold:
                     await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
-                else:
-                    # Old journeys: use standard 3-strike rule
-                    journey.api_error_count = (journey.api_error_count or 0) + 1
-                    if journey.api_error_count >= 3:
-                        await expire_unseen_journey(session, journey, collection_start)
-                        stats["expired"] += 1
 
             await session.commit()
             logger.info(

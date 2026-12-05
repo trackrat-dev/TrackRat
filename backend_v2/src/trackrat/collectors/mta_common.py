@@ -61,10 +61,10 @@ NYCT_ORIGIN_LEAD_TOLERANCE = timedelta(minutes=1)
 
 # How far ahead of now a trip's last live estimate may sit, when the feed stops
 # listing it, for the run to count as finished rather than lost. Feeds drop a
-# trip on arrival at its terminal, and SUBWAY expires on the first missed
-# snapshot, so that estimate can be one 4-minute cycle (plus drift) ahead; two
-# cycles covers it. A trip dropped mid-route, or dropped and re-added at its
-# origin (#1982), still has its terminal estimate far ahead and is only expired.
+# trip on arrival at its terminal, so its last live estimate can sit ahead of
+# ``now`` by a collection cycle plus drift; two cycles covers it. A trip dropped
+# mid-route, or dropped and re-added at its origin (#1982), still has its
+# terminal estimate far ahead and is only expired.
 UNSEEN_COMPLETION_GRACE = timedelta(minutes=10)
 
 
