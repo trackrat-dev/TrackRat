@@ -104,35 +104,29 @@ class TestAmtrakDiscoveryCollector:
         # Should discover the train serving PHL (350-5) since PHL is now a discovery hub
         assert result == ["350-5"]
 
-    async def test_discover_trains_api_error(self, collector, mock_client, caplog):
+    async def test_discover_trains_api_error(self, collector, mock_client):
         """Test handling of API errors."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         mock_client.get_all_trains.side_effect = Exception("API Error")
         collector.client = mock_client
 
-        result = await collector.discover_trains()
+        with capture_logs() as entries:
+            result = await collector.discover_trains()
 
         # Should return empty list on error
         assert result == []
         # Should log the error
-        assert len(cap.entries) > 0, "Expected log entries"
+        assert len(entries) > 0, "Expected log entries"
         error_entry = next(
             (
                 entry
-                for entry in cap.entries
+                for entry in entries
                 if entry.get("event") == "amtrak_discovery_failed"
             ),
             None,
         )
         assert (
             error_entry is not None
-        ), f"Expected 'amtrak_discovery_failed' event in {cap.entries}"
+        ), f"Expected 'amtrak_discovery_failed' event in {entries}"
         assert error_entry["error"] == "API Error"
 
     def test_stops_at_any_hub_true(self, collector):
@@ -196,60 +190,48 @@ class TestAmtrakDiscoveryCollector:
         assert result["discovered_trains"] == len(EXPECTED_MULTI_HUB_TRAIN_IDS)
         assert set(result["train_ids"]) == set(EXPECTED_MULTI_HUB_TRAIN_IDS)
 
-    async def test_logging_discovery_results(self, collector, mock_client, caplog):
+    async def test_logging_discovery_results(self, collector, mock_client):
         """Test that discovery results are logged."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         parsed_response = self._parse_response_to_objects(AMTRAK_FULL_RESPONSE)
         mock_client.get_all_trains.return_value = parsed_response
         collector.client = mock_client
 
-        await collector.discover_trains()
+        with capture_logs() as entries:
+            await collector.discover_trains()
 
         # Should log discovery completion with count
-        assert len(cap.entries) > 0, "Expected log entries"
+        assert len(entries) > 0, "Expected log entries"
         completion_entry = next(
             (
                 entry
-                for entry in cap.entries
+                for entry in entries
                 if entry.get("event") == "amtrak_discovery_complete"
             ),
             None,
         )
         assert (
             completion_entry is not None
-        ), f"Expected 'amtrak_discovery_complete' event in {cap.entries}"
+        ), f"Expected 'amtrak_discovery_complete' event in {entries}"
         assert completion_entry["discovered_count"] == len(EXPECTED_MULTI_HUB_TRAIN_IDS)
 
-    async def test_logging_discovered_trains(self, collector, mock_client, caplog):
+    async def test_logging_discovered_trains(self, collector, mock_client):
         """Test that individual discovered trains are logged."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         parsed_response = self._parse_response_to_objects(AMTRAK_FULL_RESPONSE)
         mock_client.get_all_trains.return_value = parsed_response
         collector.client = mock_client
 
-        await collector.discover_trains()
+        with capture_logs() as entries:
+            await collector.discover_trains()
 
         # Should log each discovered train (debug level)
         train_entries = [
             entry
-            for entry in cap.entries
+            for entry in entries
             if entry.get("event") == "discovered_amtrak_train"
         ]
         assert (
             len(train_entries) > 0
-        ), f"Expected 'discovered_amtrak_train' events in {cap.entries}"
+        ), f"Expected 'discovered_amtrak_train' events in {entries}"
         # Should include train details - check for a specific train
         train_2150 = next(
             (entry for entry in train_entries if entry.get("train_id") == "2150-5"),

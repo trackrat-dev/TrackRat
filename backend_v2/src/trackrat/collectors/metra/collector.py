@@ -6,7 +6,6 @@ Follows the same pattern as the LIRR collector.
 """
 
 import asyncio
-import logging
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -38,9 +37,10 @@ from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
+from trackrat.utils.logging import get_logger
 from trackrat.utils.time import now_for_provider
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 DATA_SOURCE = "METRA"
 
@@ -179,10 +179,8 @@ class MetraCollector:
                 _consecutive_empty_cycles += 1
                 logger.warning(
                     "metra_empty_feed",
-                    extra={
-                        "consecutive_empty_cycles": _consecutive_empty_cycles,
-                        "auth_method": self.client._auth_method,
-                    },
+                    consecutive_empty_cycles=_consecutive_empty_cycles,
+                    auth_method=self.client._auth_method,
                 )
                 return stats
 
@@ -587,9 +585,7 @@ class MetraCollector:
         try:
             arrivals = await self.client.get_all_arrivals()
         except MetraFetchError:
-            logger.warning(
-                "metra_jit_fetch_failed", extra={"train_id": journey.train_id}
-            )
+            logger.warning("metra_jit_fetch_failed", train_id=journey.train_id)
             return
 
         journey_station_codes = {
