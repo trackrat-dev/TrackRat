@@ -44,6 +44,7 @@ from trackrat.models.database import (
     ServiceAlert,
     TrainJourney,
 )
+from trackrat.services.crowding import crowding_cue
 from trackrat.services.gtfs import _subway_realtime_trip_id
 from trackrat.settings import get_settings
 from trackrat.utils.locks import acquire_njt_journey_lock
@@ -996,6 +997,8 @@ class DepartureService:
                 is_cancelled=journey.is_cancelled,
                 cancellation_reason=journey.cancellation_reason,
                 is_expired=journey.is_expired or False,
+                car_count=journey.car_count,
+                crowding=crowding_cue(journey, from_stop, now_et()),
             )
             departures.append(departure)
 

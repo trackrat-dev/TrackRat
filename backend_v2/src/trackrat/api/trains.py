@@ -40,6 +40,7 @@ from trackrat.models.api import (
 )
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.api_cache import ApiCacheService
+from trackrat.services.crowding import crowding_cue
 from trackrat.services.departure import DepartureService, _detect_at_station
 from trackrat.services.direct_forecaster import DirectArrivalForecaster
 from trackrat.services.gtfs import GTFSService
@@ -699,6 +700,20 @@ async def get_train_details(
                 )
                 progress.minutes_to_arrival = max(0, minutes_to_arrival)
 
+    # The rider's boarding stop, for its crowding forecast.
+    boarding_stop = (
+        next(
+            (
+                stop
+                for stop in sorted_stops
+                if stop.station_code in expand_station_codes(from_station)
+            ),
+            None,
+        )
+        if from_station
+        else None
+    )
+
     # Build response
     train_details = TrainDetails(
         train_id=journey.train_id,
@@ -735,6 +750,8 @@ async def get_train_details(
         is_completed=journey.is_completed,
         progress=progress,
         predicted_arrival=predicted_arrival,
+        car_count=journey.car_count,
+        crowding=crowding_cue(journey, boarding_stop, now_et()),
     )
 
     # Compute inline track prediction when track is unassigned at the user's origin
