@@ -104,36 +104,42 @@ class TestAmtrakDiscoveryCollector:
         # Should discover the train serving PHL (350-5) since PHL is now a discovery hub
         assert result == ["350-5"]
 
-    async def test_discover_trains_api_error(self, collector, mock_client, caplog):
-        """Test handling of API errors."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
-        mock_client.get_all_trains.side_effect = Exception("API Error")
+    async def test_discover_trains_api_error(self, collector, mock_client):
+        """Upstream API errors must log and propagate (issue #1507 / #2129)."""
+        mock_client.get_all_trains.side_effect = RuntimeError("API Error")
         collector.client = mock_client
 
-        result = await collector.discover_trains()
+        with capture_logs() as logs:
+            with pytest.raises(RuntimeError, match="API Error"):
+                await collector.discover_trains()
 
-        # Should return empty list on error
-        assert result == []
-        # Should log the error
-        assert len(cap.entries) > 0, "Expected log entries"
         error_entry = next(
             (
                 entry
-                for entry in cap.entries
+                for entry in logs
                 if entry.get("event") == "amtrak_discovery_failed"
             ),
             None,
         )
         assert (
             error_entry is not None
-        ), f"Expected 'amtrak_discovery_failed' event in {cap.entries}"
+        ), f"Expected 'amtrak_discovery_failed' event in {logs}"
         assert error_entry["error"] == "API Error"
+        assert error_entry["error_type"] == "RuntimeError"
+
+    async def test_run_propagates_api_error_and_closes_client(
+        self, collector, mock_client
+    ):
+        """run() must propagate upstream errors while still closing the client."""
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.side_effect = RuntimeError("Amtraker 503")
+        collector.client = mock_client
+
+        with pytest.raises(RuntimeError, match="Amtraker 503"):
+            await collector.run()
+
+        mock_client.__aexit__.assert_awaited_once()
 
     def test_stops_at_any_hub_true(self, collector):
         """Test _stops_at_any_hub method returns True for trains serving hub stations."""

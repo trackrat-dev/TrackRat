@@ -198,15 +198,14 @@ class TestTrainValidationService:
     async def test_get_njt_trains_handles_errors(
         self, validation_service, mock_njt_client
     ):
-        """Test that NJT train fetching handles errors gracefully."""
+        """NJT route scan errors must propagate rather than masquerading as empty."""
         validation_service.njt_client = mock_njt_client
-        mock_njt_client.get_train_schedule_with_stops.side_effect = Exception(
+        mock_njt_client.get_train_schedule_with_stops.side_effect = RuntimeError(
             "API Error"
         )
 
-        trains = await validation_service.get_njt_trains_for_route("NY", "TR")
-
-        assert trains == set()  # Returns empty set on error
+        with pytest.raises(RuntimeError, match="API Error"):
+            await validation_service.get_njt_trains_for_route("NY", "TR")
 
     @pytest.mark.asyncio
     async def test_get_amtrak_trains_for_route(
@@ -323,6 +322,17 @@ class TestTrainValidationService:
         assert trains == {"A111"}
 
     @pytest.mark.asyncio
+    async def test_get_amtrak_trains_propagates_errors(
+        self, validation_service, mock_amtrak_client
+    ):
+        """Amtrak route scan errors must propagate instead of returning empty set."""
+        validation_service.amtrak_client = mock_amtrak_client
+        mock_amtrak_client.get_all_trains.side_effect = RuntimeError("Amtraker 503")
+
+        with pytest.raises(RuntimeError, match="Amtraker 503"):
+            await validation_service.get_amtrak_trains_for_route("NY", "WI")
+
+    @pytest.mark.asyncio
     async def test_get_trains_from_our_api(self, validation_service, mock_http_client):
         """Test getting trains from our API endpoint."""
         validation_service.http_client = mock_http_client
@@ -350,7 +360,7 @@ class TestTrainValidationService:
     async def test_get_trains_from_our_api_handles_errors(
         self, validation_service, mock_http_client
     ):
-        """Test that API train fetching handles errors gracefully."""
+        """Non-200 departures API responses must raise instead of returning empty set."""
         validation_service.http_client = mock_http_client
 
         mock_response = Mock()
@@ -358,9 +368,8 @@ class TestTrainValidationService:
         mock_response.text = "Internal Server Error"
         mock_http_client.get.return_value = mock_response
 
-        trains = await validation_service.get_trains_from_our_api("NY", "TR")
-
-        assert trains == set()
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            await validation_service.get_trains_from_our_api("NY", "TR")
 
     @pytest.mark.asyncio
     async def test_verify_train_details_accessible(
@@ -559,6 +568,157 @@ class TestTrainValidationService:
         # Should still process other routes
         assert mock_validate.call_count == 4
         assert len(results) == 0  # No results from failed route
+
+    @pytest.mark.asyncio
+    async def test_validate_route_isolates_failed_source(
+        self, validation_service, mock_http_client
+    ):
+        """A failing provider on a shared corridor must not block the other
+        provider or emit a fake 100%-coverage result for the failed source."""
+        validation_service.http_client = mock_http_client
+        api_response = Mock()
+        api_response.status_code = 200
+        api_response.json.return_value = {"departures": [{"train_id": "1234"}]}
+        mock_http_client.get.return_value = api_response
+
+        failed_sources: list[str] = []
+        with (
+            patch.object(
+                validation_service,
+                "get_njt_trains_for_route",
+                return_value={"1234"},
+            ),
+            patch.object(
+                validation_service,
+                "get_amtrak_trains_for_route",
+                side_effect=RuntimeError("Amtraker 503"),
+            ),
+            patch.object(validation_service, "_save_validation_result") as mock_save,
+        ):
+            results = await validation_service.validate_route(
+                "NY", "PJ", ["NJT", "AMTRAK"], failed_sources=failed_sources
+            )
+
+        assert [r.source for r in results] == ["NJT"]
+        assert failed_sources == ["AMTRAK"]
+        assert mock_save.await_count == 1
+        assert mock_save.await_args.args[0].source == "NJT"
+
+    @pytest.mark.asyncio
+    async def test_validate_route_raises_when_all_sources_fail(
+        self, validation_service, mock_http_client
+    ):
+        """Direct validate_route calls propagate when every source on the route fails."""
+        validation_service.http_client = mock_http_client
+        api_response = Mock()
+        api_response.status_code = 200
+        api_response.json.return_value = {"departures": []}
+        mock_http_client.get.return_value = api_response
+
+        with (
+            patch.object(
+                validation_service,
+                "get_amtrak_trains_for_route",
+                side_effect=RuntimeError("Amtraker 502"),
+            ),
+            pytest.raises(RuntimeError, match="Amtraker 502"),
+        ):
+            await validation_service.validate_route("NY", "WI", ["AMTRAK"])
+
+    @pytest.mark.asyncio
+    async def test_run_validation_fails_when_all_amtrak_scans_fail(
+        self, validation_service, mock_http_client
+    ):
+        """When Amtraker fails on all 3 monitored Amtrak routes, run_validation
+        must raise rather than returning success (issue #2129)."""
+        validation_service.http_client = mock_http_client
+        api_response = Mock()
+        api_response.status_code = 200
+        api_response.json.return_value = {"departures": [{"train_id": "1234"}]}
+        mock_http_client.get.return_value = api_response
+
+        with (
+            patch.object(
+                validation_service,
+                "get_njt_trains_for_route",
+                return_value={"1234"},
+            ),
+            patch.object(
+                validation_service,
+                "get_amtrak_trains_for_route",
+                side_effect=RuntimeError("Amtraker 503"),
+            ),
+            patch.object(validation_service, "_save_validation_result") as mock_save,
+            pytest.raises(RuntimeError, match="AMTRAK"),
+        ):
+            await validation_service.run_validation()
+
+        # NJT routes were still validated, but no fake Amtrak results were saved
+        saved_sources = [call.args[0].source for call in mock_save.await_args_list]
+        assert saved_sources == ["NJT", "NJT", "NJT"]
+
+    @pytest.mark.asyncio
+    async def test_run_validation_succeeds_when_amtrak_genuinely_empty(
+        self, validation_service, mock_http_client, mock_amtrak_client
+    ):
+        """A genuinely empty Amtraker 200 response ({}) is not an outage and
+        must succeed across all monitored routes."""
+        validation_service.http_client = mock_http_client
+        validation_service.amtrak_client = mock_amtrak_client
+        mock_amtrak_client.get_all_trains.return_value = {}
+
+        api_response = Mock()
+        api_response.status_code = 200
+        api_response.json.return_value = {"departures": []}
+        mock_http_client.get.return_value = api_response
+
+        with (
+            patch.object(
+                validation_service,
+                "get_njt_trains_for_route",
+                return_value=set(),
+            ),
+            patch.object(validation_service, "_save_validation_result"),
+        ):
+            results = await validation_service.run_validation()
+
+        assert len(results) == 6
+        assert sum(1 for r in results if r.source == "AMTRAK") == 3
+        assert sum(1 for r in results if r.source == "NJT") == 3
+
+    @pytest.mark.asyncio
+    async def test_run_validation_allows_partial_source_failure(
+        self, validation_service, mock_http_client
+    ):
+        """A transient single-route Amtrak failure (1/3) must record failure
+        status without failing the whole validation run."""
+        validation_service.http_client = mock_http_client
+        api_response = Mock()
+        api_response.status_code = 200
+        api_response.json.return_value = {"departures": []}
+        mock_http_client.get.return_value = api_response
+
+        with (
+            patch.object(
+                validation_service,
+                "get_njt_trains_for_route",
+                return_value=set(),
+            ),
+            patch.object(
+                validation_service,
+                "get_amtrak_trains_for_route",
+                side_effect=[RuntimeError("transient timeout"), set(), set()],
+            ),
+            patch.object(validation_service, "_save_validation_result"),
+            patch(
+                "trackrat.services.validation.train_validation_runs"
+            ) as mock_runs_metric,
+        ):
+            results = await validation_service.run_validation()
+
+        assert len(results) == 5
+        mock_runs_metric.labels.assert_called_once_with(status="failure")
+        mock_runs_metric.labels().inc.assert_called_once()
 
     def test_monitored_routes_configuration(self, validation_service):
         """Test that monitored routes are properly configured."""
