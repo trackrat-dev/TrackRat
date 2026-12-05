@@ -660,7 +660,10 @@ class TestShareRoutesWithRealJourney:
         body = resp.text
         assert "SEPTA_RR 409" in body
         assert "NJT 409" not in body
-        assert "data_source=SEPTA_RR" in body
+        assert (
+            'http-equiv="refresh" content="0; url=https://trackrat.net/train/409?date=2026-04-24&amp;data_source=SEPTA_RR"'
+            in body
+        )
         assert "/share/train/409/image?date=2026-04-24&amp;data_source=SEPTA_RR" in body
 
         img_resp = e2e_client.get(

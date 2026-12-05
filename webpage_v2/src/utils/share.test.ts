@@ -98,7 +98,7 @@ describe('share', () => {
 });
 
 describe('buildTrainShareData', () => {
-  it('builds share data with train info', () => {
+  it('builds share URL via apiv2.trackrat.net/share/train/{train_id} for OG previews', () => {
     const result = buildTrainShareData({
       trainId: '3515',
       origin: 'Trenton',
@@ -106,10 +106,8 @@ describe('buildTrainShareData', () => {
     });
 
     expect(result.title).toBe('Train 3515 - TrackRat');
-    expect(result.text).toContain('Train 3515');
-    expect(result.text).toContain('Trenton');
-    expect(result.text).toContain('New York');
-    expect(result.url).toContain('/train/3515');
+    expect(result.text).toBe('Check out Train 3515 from Trenton to New York on TrackRat');
+    expect(result.url).toBe('https://apiv2.trackrat.net/share/train/3515');
   });
 
   it('includes from/to query params when provided', () => {
@@ -121,24 +119,26 @@ describe('buildTrainShareData', () => {
       to: 'NY',
     });
 
-    expect(result.url).toContain('from=TR');
-    expect(result.url).toContain('to=NY');
+    expect(result.url).toBe('https://apiv2.trackrat.net/share/train/3515?from=TR&to=NY');
   });
 
-  it('includes date and data source when provided', () => {
+  it('includes date, from, to, and data_source when provided', () => {
     const result = buildTrainShareData({
       trainId: '3515',
       origin: 'Trenton',
       destination: 'New York',
+      from: 'TR',
+      to: 'NY',
       journeyDate: '2025-03-28',
       dataSource: 'NJT',
     });
 
-    expect(result.url).toContain('date=2025-03-28');
-    expect(result.url).toContain('data_source=NJT');
+    expect(result.url).toBe(
+      'https://apiv2.trackrat.net/share/train/3515?date=2025-03-28&from=TR&to=NY&data_source=NJT'
+    );
   });
 
-  it('omits query params when from/to not provided', () => {
+  it('omits query params when optional params are not provided', () => {
     const result = buildTrainShareData({
       trainId: '3515',
       origin: 'Trenton',
@@ -158,5 +158,28 @@ describe('buildTrainShareData', () => {
 
     expect(result.url).toContain('from=TR');
     expect(result.url).not.toContain('to=');
+  });
+
+  it('URL-encodes trainId and hides synthetic IDs in title and text', () => {
+    const result = buildTrainShareData({
+      trainId: 'S6X-L0S2/6..S02R',
+      origin: 'Grand Central-42 St',
+      destination: 'Brooklyn Bridge-City Hall',
+      from: '631',
+      to: '640',
+      journeyDate: '2025-03-28',
+      dataSource: 'SUBWAY',
+      lineName: '6 Pelham Express',
+    });
+
+    expect(result.url).toBe(
+      'https://apiv2.trackrat.net/share/train/S6X-L0S2%2F6..S02R?date=2025-03-28&from=631&to=640&data_source=SUBWAY'
+    );
+    expect(result.title).toBe('6 Pelham Express to Brooklyn Bridge-City Hall - TrackRat');
+    expect(result.text).toBe(
+      'Check out 6 Pelham Express from Grand Central-42 St to Brooklyn Bridge-City Hall on TrackRat'
+    );
+    expect(result.title).not.toContain('S6X-L0S2');
+    expect(result.text).not.toContain('S6X-L0S2');
   });
 });

@@ -16,7 +16,7 @@ import { SimilarTrainsPanel } from '../components/SimilarTrainsPanel';
 import { StatusBadge } from '../components/StatusBadge';
 import { storageService } from '../services/storage';
 import { getTodayDateString, formatTime, isToday, formatDate } from '../utils/date';
-import { formatCrowdingLine } from '../utils/formatting';
+import { formatCrowdingLine, formatTrainDisplayTitle, isSyntheticTrainId } from '../utils/formatting';
 import { buildTrainShareData } from '../utils/share';
 import { useBackNavigation } from '../utils/useBackNavigation';
 
@@ -153,6 +153,15 @@ export function TrainDetailsPage() {
       ? null
       : formatCrowdingLine(train.car_count, train.crowding);
 
+  const syntheticId = isSyntheticTrainId(train.data_source);
+  const displayTitle = formatTrainDisplayTitle({
+    trainId: train.train_id,
+    dataSource: train.data_source,
+    observationType: train.observation_type,
+    lineName: train.line.name,
+    destination: train.route.destination,
+  });
+
   return (
     <div className="max-w-4xl mx-auto">
       <div className="mb-6">
@@ -167,8 +176,8 @@ export function TrainDetailsPage() {
       <div className="bg-surface/70 backdrop-blur-xl border border-text-muted/20 rounded-2xl p-6 mb-6">
         <div className="flex items-start justify-between mb-4">
           <div className="flex-1">
-            <h2 className="text-3xl font-bold text-text-primary">Train {train.observation_type === 'SCHEDULED' ? 'TBD' : train.train_id}</h2>
-            <div className="text-text-muted mt-1">{train.line.name}</div>
+            <h2 className="text-3xl font-bold text-text-primary">{displayTitle}</h2>
+            {!syntheticId && <div className="text-text-muted mt-1">{train.line.name}</div>}
           </div>
           <div className="flex items-center gap-3">
             <ShareButton
@@ -180,6 +189,8 @@ export function TrainDetailsPage() {
                 to: to,
                 journeyDate: train.journey_date,
                 dataSource: train.data_source,
+                lineName: train.line.name,
+                observationType: train.observation_type,
               })}
             />
             {train.is_cancelled && <StatusBadge status="cancelled" />}

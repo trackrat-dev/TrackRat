@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { TrainDetailsPage } from './TrainDetailsPage';
-import { ServiceAlert, TrainDetails } from '../types';
+import type { ServiceAlert, TrainDetails } from '../types';
 
 const {
   getTrainDetails,
@@ -11,6 +11,7 @@ const {
   getDelayForecast,
   getTrainHistory,
   getTrainSummary,
+  getSimilarTrains,
   getPlatformPrediction,
 } = vi.hoisted(() => ({
   getTrainDetails: vi.fn(),
@@ -19,6 +20,7 @@ const {
   getDelayForecast: vi.fn(),
   getTrainHistory: vi.fn(),
   getTrainSummary: vi.fn(),
+  getSimilarTrains: vi.fn(),
   getPlatformPrediction: vi.fn(),
 }));
 
@@ -30,6 +32,7 @@ vi.mock('../services/api', () => ({
     getDelayForecast,
     getTrainHistory,
     getTrainSummary,
+    getSimilarTrains,
     getPlatformPrediction,
   },
 }));
@@ -148,24 +151,28 @@ function renderAt(url: string) {
   );
 }
 
-describe('TrainDetailsPage service alerts', () => {
-  beforeEach(() => {
-    localStorage.clear();
-    getTrainDetails.mockReset();
-    getSupportedStations.mockReset();
-    getServiceAlerts.mockReset();
-    getDelayForecast.mockReset();
-    getTrainHistory.mockReset();
-    getTrainSummary.mockReset();
-    getPlatformPrediction.mockReset();
+function resetApiMocks() {
+  localStorage.clear();
+  getTrainDetails.mockReset();
+  getSupportedStations.mockReset();
+  getServiceAlerts.mockReset();
+  getDelayForecast.mockReset();
+  getTrainHistory.mockReset();
+  getTrainSummary.mockReset();
+  getSimilarTrains.mockReset();
+  getPlatformPrediction.mockReset();
 
-    getSupportedStations.mockResolvedValue({ stations: [] });
-    getServiceAlerts.mockResolvedValue({ alerts: [], count: 0 });
-    getDelayForecast.mockResolvedValue(null);
-    getTrainHistory.mockResolvedValue(null);
-    getTrainSummary.mockResolvedValue(null);
-    getPlatformPrediction.mockResolvedValue(null);
-  });
+  getSupportedStations.mockResolvedValue({ stations: [] });
+  getServiceAlerts.mockResolvedValue({ alerts: [], count: 0 });
+  getDelayForecast.mockResolvedValue(null);
+  getTrainHistory.mockResolvedValue(null);
+  getTrainSummary.mockResolvedValue(null);
+  getSimilarTrains.mockResolvedValue(null);
+  getPlatformPrediction.mockResolvedValue(null);
+}
+
+describe('TrainDetailsPage service alerts', () => {
+  beforeEach(resetApiMocks);
 
   it('shows LIRR alerts with numeric GTFS affected_route_ids for a LIRR-PW train', async () => {
     getTrainDetails.mockResolvedValue({ train: makeTrain() });
@@ -253,5 +260,85 @@ describe('TrainDetailsPage service alerts', () => {
     fireEvent.click(toggle);
     expect(await screen.findByText('Northeast Corridor delays')).toBeInTheDocument();
     expect(screen.queryByText('North Jersey Coast Line delays')).not.toBeInTheDocument();
+  });
+});
+
+describe('TrainDetailsPage headings and synthetic train IDs', () => {
+  beforeEach(resetApiMocks);
+
+  it('shows "Train <id>" and line subtitle for real public train-number systems', async () => {
+    getTrainDetails.mockResolvedValue({
+      train: makeTrain({
+        train_id: '3515',
+        data_source: 'NJT',
+        line: { code: 'NEC', name: 'Northeast Corridor', color: '#003DA5' },
+        route: {
+          origin: 'Trenton',
+          destination: 'New York Penn Station',
+          origin_code: 'TR',
+          destination_code: 'NY',
+        },
+      }),
+    });
+
+    renderAt('/train/3515/TR/NY?data_source=NJT');
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Train 3515' })).toBeInTheDocument();
+    });
+    expect(screen.getByText('Northeast Corridor')).toBeInTheDocument();
+  });
+
+  it('hides raw synthetic trip IDs on Subway and renders line + destination', async () => {
+    getTrainDetails.mockResolvedValue({
+      train: makeTrain({
+        train_id: 'S6X-L0S2-6-1091-S01_055500_6..S02R',
+        data_source: 'SUBWAY',
+        line: { code: '6X', name: '6 Pelham Express', color: '#00933C' },
+        route: {
+          origin: 'Pelham Bay Park',
+          destination: 'Brooklyn Bridge-City Hall',
+          origin_code: '601',
+          destination_code: '640',
+        },
+      }),
+    });
+
+    renderAt('/train/S6X-L0S2-6-1091-S01_055500_6..S02R?data_source=SUBWAY');
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: '6 Pelham Express to Brooklyn Bridge-City Hall' })
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/S6X-L0S2/)).not.toBeInTheDocument();
+    expect(screen.queryByText('6 Pelham Express')).not.toBeInTheDocument();
+  });
+
+  it('hides raw synthetic trip IDs on SEPTA Metro even when SCHEDULED', async () => {
+    getTrainDetails.mockResolvedValue({
+      train: makeTrain({
+        train_id: '849102',
+        data_source: 'SEPTA_METRO',
+        observation_type: 'SCHEDULED',
+        line: { code: 'SEPTA-B1', name: 'Broad Street Line Local', color: '#F26100' },
+        route: {
+          origin: 'NRG Station',
+          destination: 'Fern Rock',
+          origin_code: 'NRG',
+          destination_code: 'FRK',
+        },
+      }),
+    });
+
+    renderAt('/train/849102?data_source=SEPTA_METRO');
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: 'Broad Street Line Local to Fern Rock' })
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/849102/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Train TBD')).not.toBeInTheDocument();
   });
 });
