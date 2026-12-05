@@ -166,18 +166,17 @@ class TestAmtrakDiscoveryCollector:
 
         assert result == ["2150-5"]
 
-    async def test_discover_trains_empty_feed_error_returns_empty_list(
+    async def test_discover_trains_propagates_empty_feed_error(
         self, collector, mock_client
     ):
-        """AmtrakEmptyFeedError from the client results in an empty discovery list (#2127)."""
+        """AmtrakEmptyFeedError from the client propagates out of discover_trains (#2127/#2129)."""
         from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
 
         mock_client.get_all_trains.side_effect = AmtrakEmptyFeedError("empty")
         collector.client = mock_client
 
-        result = await collector.discover_trains()
-
-        assert result == []
+        with pytest.raises(AmtrakEmptyFeedError, match="empty"):
+            await collector.discover_trains()
 
     def test_stops_at_any_hub_true(self, collector):
         """Test _stops_at_any_hub method returns True for trains serving hub stations."""

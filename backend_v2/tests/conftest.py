@@ -96,6 +96,30 @@ def reset_njt_upstream_cooldown():
     njt_client_module._njt_cooldown_until = None
 
 
+@pytest.fixture(autouse=True)
+def reset_amtrak_client_state():
+    """Reset the Amtrak client's process-global cache, cooldown, and lock around each test.
+
+    ``collectors.amtrak.client`` shares the /v3/trains cache, fetch lock, and
+    5xx cooldown module-wide (issue #2128), so any test driving the client
+    would otherwise leak cached payloads or an armed/open cooldown into later
+    tests.
+    """
+    from trackrat.collectors.amtrak import client as amtrak_client_module
+
+    def _reset() -> None:
+        amtrak_client_module._amtrak_cache = {}
+        amtrak_client_module._amtrak_cache_time = None
+        amtrak_client_module._amtrak_recent_5xx_times.clear()
+        amtrak_client_module._amtrak_cooldown_until = None
+        amtrak_client_module._amtrak_fetch_lock = None
+        amtrak_client_module._amtrak_fetch_lock_loop = None
+
+    _reset()
+    yield
+    _reset()
+
+
 # Remove custom event_loop fixture to avoid deprecation warning
 # pytest-asyncio will provide the default one
 

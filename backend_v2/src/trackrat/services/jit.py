@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.amtrak.client import AmtrakCooldownError
 from trackrat.collectors.amtrak.journey import AmtrakJourneyCollector
 from trackrat.collectors.bart.collector import BARTCollector
 from trackrat.collectors.lirr.collector import LIRRCollector
@@ -367,6 +368,13 @@ class JustInTimeUpdateService:
                     )
                     journey = refreshed
 
+            except AmtrakCooldownError as e:
+                logger.warning(
+                    "journey_refresh_skipped_cooldown",
+                    train_id=train_id,
+                    journey_id=journey.id,
+                    error=str(e),
+                )
             except Exception as e:
                 logger.error(
                     "failed_to_refresh_journey",

@@ -12,7 +12,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from trackrat.collectors.amtrak.client import AmtrakClient
+from trackrat.collectors.amtrak.client import AmtrakClient, AmtrakCooldownError
 from trackrat.collectors.njt.client import NJTransitClient
 from trackrat.config.stations import INTERNAL_TO_AMTRAK_STATION_MAP
 from trackrat.db.engine import get_session
@@ -237,6 +237,14 @@ class TrainValidationService:
 
             return relevant_trains
 
+        except AmtrakCooldownError as e:
+            logger.warning(
+                "amtrak_route_scan_skipped_cooldown",
+                from_station=from_station,
+                to_station=to_station,
+                error=str(e),
+            )
+            raise
         except Exception as e:
             logger.error(
                 "amtrak_route_scan_failed",
@@ -487,6 +495,18 @@ class TrainValidationService:
                 result = await self._validate_source(
                     from_station, to_station, source, timestamp, db=db
                 )
+            except AmtrakCooldownError as e:
+                errors.append(e)
+                if failed_sources is not None:
+                    failed_sources.append(source)
+                logger.warning(
+                    "route_validation_skipped_cooldown",
+                    from_station=from_station,
+                    to_station=to_station,
+                    source=source,
+                    error=str(e),
+                )
+                continue
             except Exception as e:
                 errors.append(e)
                 if failed_sources is not None:

@@ -1968,10 +1968,13 @@ class SchedulerService:
             train_ids=list(unique_trains.keys()),
         )
 
-        try:
-            # Import here to avoid circular imports
-            from trackrat.collectors.amtrak.client import AmtrakClient
+        # Import here to avoid circular imports
+        from trackrat.collectors.amtrak.client import (
+            AmtrakClient,
+            AmtrakCooldownError,
+        )
 
+        try:
             # Make single API call to get all train data
             async with AmtrakClient() as client:
                 all_trains_data = await client.get_all_trains()
@@ -2064,6 +2067,12 @@ class SchedulerService:
             else:
                 logger.warning("no_valid_amtrak_trains_found_for_collection")
 
+        except AmtrakCooldownError as e:
+            logger.warning(
+                "amtrak_batch_collection_skipped_cooldown",
+                error=str(e),
+                train_count=len(unique_trains),
+            )
         except Exception as e:
             logger.error(
                 "amtrak_batch_collection_failed",
