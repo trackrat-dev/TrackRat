@@ -47,6 +47,7 @@ from trackrat.models.database import (
     JourneyStop,
     ServiceAlert,
     TrainJourney,
+    load_journey_stops,
 )
 from trackrat.services.crowding import crowding_cue
 from trackrat.services.gtfs import _subway_realtime_trip_id
@@ -78,13 +79,27 @@ from trackrat.utils.train import (
 
 logger = get_logger(__name__)
 
-_NJT_REFRESH_LOAD_OPTIONS = (
-    selectinload(TrainJourney.stops),
+_NJT_REFRESH_OTHER_LOAD_OPTIONS = (
     selectinload(TrainJourney.segment_times),
     selectinload(TrainJourney.dwell_times),
     selectinload(TrainJourney.progress),
     selectinload(TrainJourney.progress_snapshots),
 )
+
+_NJT_REFRESH_LOAD_OPTIONS = (
+    selectinload(TrainJourney.stops),
+    *_NJT_REFRESH_OTHER_LOAD_OPTIONS,
+)
+
+
+def _njt_refresh_load_options(
+    start_date: date, end_date: date | None = None
+) -> tuple[Any, ...]:
+    """Eager-load options for NJT refresh queries with pruned journey_stops."""
+    return (
+        load_journey_stops(start_date, end_date),
+        *_NJT_REFRESH_OTHER_LOAD_OPTIONS,
+    )
 
 
 def _stale_njt_station_conditions(
@@ -828,6 +843,9 @@ class DepartureService:
 
             time_to = ensure_timezone_aware(time_to)
 
+        # Default to all data sources if not specified
+        allowed_sources = active_data_sources(data_sources)
+
         # Query journeys from both NJT and Amtrak data sources
         # Determine journey_date filter based on whether a specific date was provided
         if date:
@@ -852,9 +870,13 @@ class DepartureService:
             # train departing just after midnight is stored under tomorrow
             # while it is still on tonight's board (issue #1918). PATH ids
             # embed the origin epoch, so this cannot surface a different trip.
+            min_journey_date = date - timedelta(days=1)
+            max_journey_date = (
+                date + timedelta(days=1) if "PATH" in allowed_sources else date
+            )
             journey_date_filter = or_(
                 and_(
-                    TrainJourney.journey_date >= date - timedelta(days=1),
+                    TrainJourney.journey_date >= min_journey_date,
                     TrainJourney.journey_date <= date,
                 ),
                 and_(
@@ -867,21 +889,22 @@ class DepartureService:
             # - Overnight journeys that cross date boundaries
             # - Multi-day Amtrak journeys
             # - Tests that create data slightly in the future
+            min_journey_date = time_from.date() - timedelta(days=2)
+            max_journey_date = time_to.date() + timedelta(days=1)
             journey_date_filter = and_(
-                TrainJourney.journey_date >= (time_from.date() - timedelta(days=2)),
-                TrainJourney.journey_date <= (time_to.date() + timedelta(days=1)),
+                TrainJourney.journey_date >= min_journey_date,
+                TrainJourney.journey_date <= max_journey_date,
             )
 
         # Determine the target date for prioritization
         target_date = date if date else now_et().date()
 
         # Build additional filters for hide_departed and data_sources
-        # Default to all data sources if not specified
-        allowed_sources = active_data_sources(data_sources)
-
         departure_filters = [
             JourneyStop.scheduled_departure >= time_from,
             JourneyStop.scheduled_departure <= time_to,
+            JourneyStop.journey_date >= min_journey_date,
+            JourneyStop.journey_date <= max_journey_date,
             journey_date_filter,
             # Filter by selected data sources
             TrainJourney.data_source.in_(allowed_sources),
@@ -993,11 +1016,12 @@ class DepartureService:
                 JourneyStop,
                 and_(
                     JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
                     JourneyStop.station_code.in_(from_codes),
                 ),
             )
             .where(and_(*departure_filters))
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(min_journey_date, max_journey_date))
             .order_by(
                 # Prioritize trains with the target journey_date
                 case((TrainJourney.journey_date == target_date, 0), else_=1),
@@ -1366,9 +1390,11 @@ class DepartureService:
 
         # journey_date range spans yesterday→today to handle overnight journeys
         # scheduled before midnight for trains observed past midnight.
+        min_journey_date = window_start.date() - timedelta(days=1)
+        max_journey_date = now.date()
         journey_date_filter = and_(
-            TrainJourney.journey_date >= (window_start.date() - timedelta(days=1)),
-            TrainJourney.journey_date <= now.date(),
+            TrainJourney.journey_date >= min_journey_date,
+            TrainJourney.journey_date <= max_journey_date,
         )
 
         allowed_sources = active_data_sources(data_sources)
@@ -1378,6 +1404,8 @@ class DepartureService:
         recent_filters = [
             JourneyStop.scheduled_departure >= window_start,
             JourneyStop.scheduled_departure < now,
+            JourneyStop.journey_date >= min_journey_date,
+            JourneyStop.journey_date <= max_journey_date,
             journey_date_filter,
             TrainJourney.data_source.in_(allowed_sources),
             # A train counts as "recent" if it actually left the origin or
@@ -1397,11 +1425,12 @@ class DepartureService:
                 JourneyStop,
                 and_(
                     JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
                     JourneyStop.station_code.in_(from_codes),
                 ),
             )
             .where(and_(*recent_filters))
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(min_journey_date, max_journey_date))
             .order_by(JourneyStop.scheduled_departure.desc())
         )
 
@@ -1652,10 +1681,18 @@ class DepartureService:
         # miniature, suppressing the timetable behind a row nothing is
         # updating.
         stale_before = current_time - PATH_REALTIME_STALE_AFTER
+        min_journey_date = journey_date - timedelta(days=1)
+        max_journey_date = journey_date + timedelta(days=1)
         result = await db.execute(
             select(func.max(JourneyStop.scheduled_departure))
             .select_from(JourneyStop)
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 TrainJourney.data_source == "PATH",
                 TrainJourney.observation_type == "OBSERVED",
@@ -1671,8 +1708,10 @@ class DepartureService:
                 # mirror case: a train departing just after midnight is dated
                 # tomorrow but already on tonight's board (issue #1918), so it
                 # must also suppress its own timetable row.
-                TrainJourney.journey_date >= journey_date - timedelta(days=1),
-                TrainJourney.journey_date <= journey_date + timedelta(days=1),
+                TrainJourney.journey_date >= min_journey_date,
+                TrainJourney.journey_date <= max_journey_date,
+                JourneyStop.journey_date >= min_journey_date,
+                JourneyStop.journey_date <= max_journey_date,
                 TrainJourney.last_updated_at >= stale_before,
                 JourneyStop.station_code.in_(expand_station_codes(station_code)),
                 JourneyStop.scheduled_departure > current_time,
@@ -2194,17 +2233,23 @@ class DepartureService:
                     # today, and the run's own row is picked per item below
                     # (issue #2066).
                     today = now_et().date()
+                    min_refresh_date = today - timedelta(days=1)
+                    max_refresh_date = today + timedelta(days=1)
                     stmt = (
                         select(TrainJourney)
                         .where(
                             and_(
                                 TrainJourney.train_id.in_(train_ids),
-                                TrainJourney.journey_date >= today - timedelta(days=1),
-                                TrainJourney.journey_date <= today + timedelta(days=1),
+                                TrainJourney.journey_date >= min_refresh_date,
+                                TrainJourney.journey_date <= max_refresh_date,
                                 TrainJourney.data_source == "NJT",
                             )
                         )
-                        .options(*_NJT_REFRESH_LOAD_OPTIONS)
+                        .options(
+                            *_njt_refresh_load_options(
+                                min_refresh_date, max_refresh_date
+                            )
+                        )
                         .order_by(TrainJourney.id)
                     )
                     result = await db.execute(stmt)
@@ -2350,6 +2395,7 @@ class DepartureService:
             # _stale_njt_station_conditions so yesterday-dated cross-midnight
             # runs still in progress after midnight are refreshed without
             # scanning historical weeks (issue #2066).
+            previous_date = target_date - timedelta(days=1)
             remaining_stale_result = await db.execute(
                 select(TrainJourney)
                 .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
@@ -2360,7 +2406,7 @@ class DepartureService:
                         )
                     )
                 )
-                .options(*_NJT_REFRESH_LOAD_OPTIONS)
+                .options(*_njt_refresh_load_options(previous_date, target_date))
                 .limit(50)
             )
             remaining_stale = list(remaining_stale_result.scalars().unique().all())
@@ -2377,19 +2423,23 @@ class DepartureService:
                 njt_collector = NJTJourneyCollector(njt_client)
                 individual_updated = 0
 
-                # Snapshot (journey_id, train_id) for every stale journey
-                # before the loop starts. `db.commit()` and `db.rollback()`
-                # below expire all session attributes, so reading
-                # `journey.train_id` from a later iteration would trigger a
-                # sync lazy-load that fails with MissingGreenlet in the
-                # async session.
-                stale_ids: list[tuple[int, str | None]] = [
-                    (j.id, j.train_id) for j in remaining_stale if j.id is not None
+                # Snapshot (journey_id, train_id, journey_date) for every stale
+                # journey before the loop starts. `db.commit()` and
+                # `db.rollback()` below expire all session attributes, so
+                # reading `journey.train_id` from a later iteration would
+                # trigger a sync lazy-load that fails with MissingGreenlet in
+                # the async session.
+                stale_ids: list[tuple[int, str | None, date]] = [
+                    (j.id, j.train_id, j.journey_date)
+                    for j in remaining_stale
+                    if j.id is not None and j.journey_date is not None
                 ]
 
-                for journey_id, train_id in stale_ids:
+                for journey_id, train_id, journey_date in stale_ids:
 
-                    async def refresh_journey(jid: int = journey_id) -> None:
+                    async def refresh_journey(
+                        jid: int = journey_id, jdate: date = journey_date
+                    ) -> None:
                         # Re-query to get fresh state after potential rollback.
                         # Default param captures journey_id at definition time.
                         # Use explicit query instead of db.get() because get()
@@ -2398,7 +2448,7 @@ class DepartureService:
                         result = await db.execute(
                             select(TrainJourney)
                             .where(TrainJourney.id == jid)
-                            .options(*_NJT_REFRESH_LOAD_OPTIONS)
+                            .options(*_njt_refresh_load_options(jdate))
                             .execution_options(populate_existing=True)
                         )
                         fresh = result.scalar_one_or_none()
@@ -2561,6 +2611,7 @@ class DepartureService:
                 result = await session.execute(
                     select(JourneyStop).where(
                         JourneyStop.journey_id == journey.id,
+                        JourneyStop.journey_date == journey.journey_date,
                         JourneyStop.station_code == station_code,
                     )
                 )

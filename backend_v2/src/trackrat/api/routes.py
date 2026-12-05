@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import and_, exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased
 from structlog import get_logger
 
 from trackrat.api.utils import ensure_source_enabled, handle_errors
@@ -36,7 +36,7 @@ from trackrat.models.api import (
 from trackrat.models.api import (
     SegmentCongestion as SegmentCongestionModel,
 )
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, TrainJourney, load_journey_stops
 from trackrat.services.api_cache import (
     CONGESTION_PROVIDERS,
     ROUTE_HISTORY_CACHE_TTL_SECONDS,
@@ -46,7 +46,7 @@ from trackrat.services.api_cache import (
 from trackrat.services.congestion import CongestionAnalyzer
 from trackrat.services.departure import DepartureService, active_data_sources
 from trackrat.services.summary import TrainDelaySummary
-from trackrat.utils.time import ensure_timezone_aware, now_et
+from trackrat.utils.time import ET, ensure_timezone_aware, now_et
 from trackrat.utils.train import stop_sequence_sort_key
 
 logger = get_logger()
@@ -1298,9 +1298,15 @@ async def get_segment_train_details(
 
     seg_from_codes = expand_station_codes(from_station)
     seg_to_codes = expand_station_codes(to_station)
+    min_journey_date = start_time.astimezone(ET).date() - timedelta(days=3)
+    max_journey_date = end_time.astimezone(ET).date() + timedelta(days=1)
 
     # Build base conditions
     conditions = [
+        TrainJourney.journey_date >= min_journey_date,
+        TrainJourney.journey_date <= max_journey_date,
+        from_stop.journey_date >= min_journey_date,
+        from_stop.journey_date <= max_journey_date,
         # Filter by when the train departs from_station (not journey origin)
         from_stop.scheduled_departure >= start_time,
         from_stop.scheduled_departure <= end_time,
@@ -1309,6 +1315,9 @@ async def get_segment_train_details(
             select(to_stop.id).where(
                 and_(
                     to_stop.journey_id == TrainJourney.id,
+                    to_stop.journey_date == TrainJourney.journey_date,
+                    to_stop.journey_date >= min_journey_date,
+                    to_stop.journey_date <= max_journey_date,
                     to_stop.station_code.in_(seg_to_codes),
                     to_stop.stop_sequence > from_stop.stop_sequence,
                 )
@@ -1330,11 +1339,12 @@ async def get_segment_train_details(
             from_stop,
             and_(
                 from_stop.journey_id == TrainJourney.id,
+                from_stop.journey_date == TrainJourney.journey_date,
                 from_stop.station_code.in_(seg_from_codes),
             ),
         )
         .where(and_(*conditions))
-        .options(selectinload(TrainJourney.stops))
+        .options(load_journey_stops(min_journey_date, max_journey_date))
         .order_by(from_stop.scheduled_departure.desc())
     )
 

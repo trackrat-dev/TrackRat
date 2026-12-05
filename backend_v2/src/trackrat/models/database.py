@@ -5,6 +5,7 @@ Follows the simplified single-journey design documented in backend_v2/CLAUDE.md.
 """
 
 import itertools
+from datetime import date
 from typing import Any
 
 from sqlalchemy import (
@@ -27,7 +28,14 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.engine import Connection
-from sqlalchemy.orm import Mapped, Mapper, declarative_base, relationship, validates
+from sqlalchemy.orm import (
+    Mapped,
+    Mapper,
+    declarative_base,
+    relationship,
+    selectinload,
+    validates,
+)
 
 from trackrat.db.partitioning import (
     ensure_future_partitions_sync_for_table,
@@ -372,6 +380,31 @@ def _create_journey_stops_partitions(
         return
     ensure_future_partitions_sync_for_table(
         connection, get_partitioned_table("journey_stops")
+    )
+
+
+def load_journey_stops(start_date: date, end_date: date | None = None) -> Any:
+    """Return ``selectinload(TrainJourney.stops)`` bounded to a ``journey_date`` window.
+
+    ``journey_stops`` is RANGE-partitioned by ``journey_date`` (issue #1343).
+    A plain ``selectinload(TrainJourney.stops)`` emits ``WHERE journey_id IN (...)``
+    with no partition-key predicate and probes every partition; adding
+    ``TrainJourney.journey_date == JourneyStop.journey_date`` to the relationship's
+    ``primaryjoin`` instead forces SQLAlchemy to re-join ``train_journeys`` (since
+    ``journey_date`` is not part of its PK), which Postgres can plan as a Hash Join
+    scanning every partition. Bounding the loader via ``PropComparator.and_()``
+    emits a direct ``journey_stops`` query that prunes partitions at plan time and
+    stays SQLite-compatible (issue #2089).
+    """
+    if end_date is None or end_date == start_date:
+        return selectinload(
+            TrainJourney.stops.and_(JourneyStop.journey_date == start_date)
+        )
+    return selectinload(
+        TrainJourney.stops.and_(
+            JourneyStop.journey_date >= start_date,
+            JourneyStop.journey_date <= end_date,
+        )
     )
 
 

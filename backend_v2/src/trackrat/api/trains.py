@@ -38,7 +38,7 @@ from trackrat.models.api import (
     TrainHistoryResponse,
     TrainPosition,
 )
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, TrainJourney, load_journey_stops
 from trackrat.services.api_cache import ApiCacheService
 from trackrat.services.crowding import crowding_cue
 from trackrat.services.departure import DepartureService, _detect_at_station
@@ -876,7 +876,7 @@ async def get_train_history(
                 TrainJourney.journey_date <= end_date,
             )
         )
-        .options(selectinload(TrainJourney.stops))
+        .options(load_journey_stops(start_date, end_date))
         .order_by(TrainJourney.journey_date.desc())
     )
 
@@ -908,11 +908,17 @@ async def get_train_history(
             select(from_stop_alias.id).where(
                 and_(
                     from_stop_alias.journey_id == TrainJourney.id,
+                    from_stop_alias.journey_date == TrainJourney.journey_date,
+                    from_stop_alias.journey_date >= start_date,
+                    from_stop_alias.journey_date <= end_date,
                     from_stop_alias.station_code.in_(from_codes),
                     exists(
                         select(to_stop_alias.id).where(
                             and_(
                                 to_stop_alias.journey_id == TrainJourney.id,
+                                to_stop_alias.journey_date == TrainJourney.journey_date,
+                                to_stop_alias.journey_date >= start_date,
+                                to_stop_alias.journey_date <= end_date,
                                 to_stop_alias.station_code.in_(to_codes),
                                 to_stop_alias.stop_sequence
                                 > from_stop_alias.stop_sequence,
@@ -933,7 +939,7 @@ async def get_train_history(
                     route_filter,
                 )
             )
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(start_date, end_date))
             .limit(5000)  # Safety limit to prevent memory issues
         )
 

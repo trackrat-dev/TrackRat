@@ -15,11 +15,10 @@ from typing import Literal
 
 from sqlalchemy import and_, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.config.stations import expand_station_codes
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, TrainJourney, load_journey_stops
 from trackrat.services.congestion_types import FREQUENCY_FIRST_SOURCES
 from trackrat.services.departure import REAL_TIME_DATA_SOURCES, active_data_sources
 from trackrat.utils.time import now_et
@@ -394,11 +393,20 @@ class SummaryService:
 
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=SUMMARY_TIME_WINDOW_MINUTES)
+        today = current_time.date()
+        # 3-day lookback covers multi-day Amtrak trains whose journey_date is
+        # their origin departure date (e.g. California Zephyr, Southwest Chief).
+        min_journey_date = cutoff_time.date() - timedelta(days=3)
+        max_journey_date = today + timedelta(days=1)
 
         # Query trains that departed from the origin station within the time window
         # Must be: >= cutoff_time AND <= now (already departed, not future scheduled)
         # Use actual_departure if available, otherwise scheduled_departure
         conditions = [
+            TrainJourney.journey_date >= min_journey_date,
+            TrainJourney.journey_date <= max_journey_date,
+            JourneyStop.journey_date >= min_journey_date,
+            JourneyStop.journey_date <= max_journey_date,
             or_(
                 # Has actual departure within window
                 and_(
@@ -425,7 +433,6 @@ class SummaryService:
 
         # Prioritize journeys with actual departure data over scheduled-only
         # This ensures when deduplicating by train_id, we keep the most accurate record
-        today = current_time.date()
         from_codes = expand_station_codes(from_station)
         to_codes_set = set(expand_station_codes(to_station))
         from_codes_set = set(from_codes)
@@ -435,11 +442,12 @@ class SummaryService:
                 JourneyStop,
                 and_(
                     JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
                     JourneyStop.station_code.in_(from_codes),
                 ),
             )
             .where(and_(*conditions))
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(min_journey_date, max_journey_date))
             .order_by(
                 # Prioritize today's journeys over stale records
                 case((TrainJourney.journey_date == today, 0), else_=1),
@@ -511,6 +519,10 @@ class SummaryService:
         current_time = now_et()
         today = current_time.date()
         cutoff_time = current_time - timedelta(minutes=SUMMARY_TIME_WINDOW_MINUTES)
+        # 3-day lookback covers multi-day Amtrak trains whose journey_date is
+        # their origin departure date (e.g. California Zephyr, Southwest Chief).
+        min_journey_date = cutoff_time.date() - timedelta(days=3)
+        max_journey_date = today + timedelta(days=1)
 
         # Query trains that departed from the origin station within the time window
         # Must be: >= cutoff_time AND <= now (already departed, not future scheduled)
@@ -524,12 +536,17 @@ class SummaryService:
                 JourneyStop,
                 and_(
                     JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
                     JourneyStop.station_code.in_(sim_from_codes),
                 ),
             )
             .where(
                 and_(
                     TrainJourney.data_source == data_source,
+                    TrainJourney.journey_date >= min_journey_date,
+                    TrainJourney.journey_date <= max_journey_date,
+                    JourneyStop.journey_date >= min_journey_date,
+                    JourneyStop.journey_date <= max_journey_date,
                     or_(
                         # Has actual departure within window
                         and_(
@@ -545,7 +562,7 @@ class SummaryService:
                     ),
                 )
             )
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(min_journey_date, max_journey_date))
             .order_by(
                 # Prioritize today's journeys over stale records
                 case((TrainJourney.journey_date == today, 0), else_=1),
@@ -623,7 +640,9 @@ class SummaryService:
                 return cached_data
 
         # For train summaries, look back 30 days for historical context
-        cutoff_date = now_et().date() - timedelta(days=30)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=30)
+        max_journey_date = today + timedelta(days=1)
 
         stmt = (
             select(TrainJourney)
@@ -631,9 +650,10 @@ class SummaryService:
                 and_(
                     TrainJourney.train_id == train_id,
                     TrainJourney.journey_date >= cutoff_date,
+                    TrainJourney.journey_date <= max_journey_date,
                 )
             )
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(cutoff_date, max_journey_date))
             .order_by(TrainJourney.journey_date.desc())
         )
 
