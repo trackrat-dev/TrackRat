@@ -1315,6 +1315,26 @@ async def evaluate_morning_digests(
     return digests_sent
 
 
+def _resolve_digest_endpoints(route: Route, direction: str | None) -> tuple[str, str]:
+    """Resolve `(from_station, to_station)` for a line morning digest.
+
+    Routes with `reverse_stations` (SEPTA Metro) model each direction as its
+    own forward-only sequence (`stations[0] -> stations[-1]` outbound,
+    `reverse_stations[0] -> reverse_stations[-1]` inbound). A shared terminus
+    (e.g. D1's `SEPM15497` == `stations[0]` == `reverse_stations[-1]`) matches
+    `stations` first in `sequence_containing`, and clients that only hold
+    `stations` send `stations[0]` for the reverse direction (e.g. T2's
+    `SEPM20932`), so any reverse direction on a dual-sequence route must use
+    `reverse_stations` directly rather than pairing `stations[-1]` with
+    `direction`.
+    """
+    if not direction or direction == route.stations[-1]:
+        return route.stations[0], route.stations[-1]
+    if route.reverse_stations:
+        return route.reverse_stations[0], route.reverse_stations[-1]
+    return route.stations[-1], direction
+
+
 async def _generate_digest_summary(
     db: AsyncSession,
     summary_service: "SummaryService",
@@ -1340,9 +1360,7 @@ async def _generate_digest_summary(
             route = _ROUTES_BY_ID.get(line_id)
             if not route:
                 return None
-            stations = route.stations
-            from_station = stations[0] if direction == stations[-1] else stations[-1]
-            to_station = direction or stations[-1]
+            from_station, to_station = _resolve_digest_endpoints(route, direction)
             result = await summary_service.get_route_summary(
                 db,
                 from_station=from_station,
