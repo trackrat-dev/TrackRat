@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mbta.client import MBTAClient, MbtaArrival
 from trackrat.collectors.mbta.collector import MBTACollector, _generate_train_id
 from trackrat.models.database import JourneyStop
@@ -629,3 +630,92 @@ class TestMBTASyntheticOriginNotServed:
         )
         assert journey.origin_station_code == "BOS"
         assert journey.stops_count == 3
+
+
+class TestMBTACollectorErrorPropagation:
+    """Issue #2099: feed fetch failures, timeouts, and DB errors must propagate."""
+
+    @pytest.fixture
+    def mock_session(self):
+        session = AsyncMock()
+        session.execute = AsyncMock()
+        session.commit = AsyncMock()
+        session.rollback = AsyncMock()
+        return session
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_feed_fetch_error(self, mock_session):
+        client = AsyncMock(spec=MBTAClient)
+        client.get_all_arrivals = AsyncMock(
+            side_effect=FeedFetchError("MBTA feed HTTP 503")
+        )
+        collector = MBTACollector(client=client)
+
+        with pytest.raises(FeedFetchError, match="503"):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_raises_on_feed_fetch_timeout(self, mock_session):
+        import asyncio as _asyncio
+
+        hang_event = _asyncio.Event()
+
+        async def hang_forever():
+            await hang_event.wait()
+            return []
+
+        client = AsyncMock(spec=MBTAClient)
+        client.get_all_arrivals = hang_forever
+        collector = MBTACollector(client=client)
+
+        with (
+            patch(
+                "trackrat.collectors.mbta.collector._FEED_FETCH_TIMEOUT_SECONDS",
+                0.05,
+            ),
+            pytest.raises(FeedFetchError, match="MBTA feed fetch timed out"),
+        ):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_outer_db_error(self, mock_session):
+        now = datetime.now(timezone.utc)
+        client = AsyncMock(spec=MBTAClient)
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                MbtaArrival(
+                    station_code="BOS",
+                    gtfs_stop_id="NEC-2287",
+                    trip_id="Base-1-101",
+                    route_id="CR-Providence",
+                    direction_id=0,
+                    headsign=None,
+                    arrival_time=now,
+                    departure_time=None,
+                    delay_seconds=0,
+                    track=None,
+                )
+            ]
+        )
+        stale_result = MagicMock()
+        stale_result.scalars.return_value = []
+        mock_session.execute = AsyncMock(return_value=stale_result)
+        mock_session.begin_nested = MagicMock(
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False)
+            )
+        )
+        mock_session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+        collector = MBTACollector(client=client)
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+
+        with pytest.raises(OSError, match="db connection lost"):
+            await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()

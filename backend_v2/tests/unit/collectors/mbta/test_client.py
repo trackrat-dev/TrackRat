@@ -11,6 +11,7 @@ import httpx
 import pytest
 from google.transit import gtfs_realtime_pb2
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mbta.client import (
     MBTAClient,
     MbtaArrival,
@@ -264,18 +265,20 @@ class TestMBTAClient:
         assert MBTAClient._is_commuter_rail("1") is False
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_http_error(self, client):
-        """Test HTTP error returns empty list."""
+    async def test_get_all_arrivals_http_error_raises(self, client):
+        """HTTP errors raise FeedFetchError instead of returning []."""
         mock_session = AsyncMock(spec=httpx.AsyncClient)
         mock_session.get.side_effect = httpx.HTTPError("Connection failed")
         client._session = mock_session
 
-        arrivals = await client.get_all_arrivals()
-        assert arrivals == []
+        with pytest.raises(FeedFetchError, match="MBTA"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_http_error_returns_stale_cache(self, client):
-        """Test HTTP error returns stale cached data if available."""
+    async def test_get_all_arrivals_http_error_does_not_return_stale_cache(
+        self, client
+    ):
+        """HTTP errors raise FeedFetchError rather than returning stale cached data."""
         cached = [
             MbtaArrival(
                 station_code="BOS",
@@ -297,9 +300,8 @@ class TestMBTAClient:
         mock_session.get.side_effect = httpx.HTTPError("Connection failed")
         client._session = mock_session
 
-        arrivals = await client.get_all_arrivals()
-        assert len(arrivals) == 1
-        assert arrivals[0].station_code == "BOS"
+        with pytest.raises(FeedFetchError, match="MBTA"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
     async def test_get_all_arrivals_parses_protobuf(self, client):

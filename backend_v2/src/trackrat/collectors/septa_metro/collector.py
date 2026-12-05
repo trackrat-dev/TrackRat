@@ -258,7 +258,7 @@ class SeptaMetroCollector:
         except Exception as e:
             logger.error(f"SEPTA Metro collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

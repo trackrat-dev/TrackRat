@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mnr.client import MnrArrival, MNRClient
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
@@ -258,19 +259,20 @@ class MNRCollector:
 
             # Fetch all arrivals. Wrap in wait_for so an upstream MTA outage
             # (hung connects, stalled reads beyond the phase timeouts) can't
-            # consume the whole 480s scheduler budget — we bail with empty
-            # stats and pick it up next cycle (~4 min).
+            # consume the whole 480s scheduler budget — abort with
+            # FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
                     timeout=_FEED_FETCH_TIMEOUT_SECONDS,
                 )
-            except TimeoutError:
+            except TimeoutError as e:
                 logger.warning(
                     "mnr_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("MNR feed fetch timed out") from e
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -384,7 +386,7 @@ class MNRCollector:
         except Exception as e:
             logger.error(f"MNR collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

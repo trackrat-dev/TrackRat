@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mnr.collector import (
     MNRCollector,
     _generate_train_id,
@@ -788,14 +789,63 @@ class TestMNRCollectorFailFast:
             import time
 
             t0 = time.monotonic()
-            result = await collector.collect(mock_session)
+            with pytest.raises(FeedFetchError, match="MNR feed fetch timed out"):
+                await collector.collect(mock_session)
             elapsed = time.monotonic() - t0
 
         assert elapsed < 1.0, f"collect() took {elapsed:.2f}s — fail-fast broken"
-        assert result["total_arrivals"] == 0
-        assert result["discovered"] == 0
-        assert result["updated"] == 0
         mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_feed_fetch_error(self, mock_session):
+        """FeedFetchError from client must propagate after rollback (#2099)."""
+        client = AsyncMock(spec=MNRClient)
+        client.get_all_arrivals = AsyncMock(
+            side_effect=FeedFetchError("HTTP 503 fetching MNR feed")
+        )
+        collector = MNRCollector(client=client)
+
+        with pytest.raises(FeedFetchError, match="503"):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_outer_db_error(self, mock_session):
+        """Outer DB errors must propagate after rollback instead of returning stats."""
+        now = datetime.now(timezone.utc)
+        client = AsyncMock(spec=MNRClient)
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                MnrArrival(
+                    station_code="GCT",
+                    gtfs_stop_id="1",
+                    trip_id="t1",
+                    train_number="671",
+                    route_id="1",
+                    direction_id=0,
+                    headsign=None,
+                    arrival_time=now,
+                    departure_time=None,
+                    delay_seconds=0,
+                    track=None,
+                )
+            ]
+        )
+        stale_result = MagicMock()
+        stale_result.scalars.return_value = []
+        mock_session.execute = AsyncMock(return_value=stale_result)
+        mock_session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+        collector = MNRCollector(client=client)
+        collector._resolve_service_dates = AsyncMock(return_value={"M671": now.date()})
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+
+        with pytest.raises(OSError, match="db connection lost"):
+            await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()
 
 
 class TestMNRSyntheticOriginNotServed:

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.lirr.collector import (
     LIRRCollector,
     _generate_train_id,
@@ -812,17 +813,63 @@ class TestLIRRCollectorFailFast:
             import time
 
             t0 = time.monotonic()
-            result = await collector.collect(mock_session)
+            with pytest.raises(FeedFetchError, match="LIRR feed fetch timed out"):
+                await collector.collect(mock_session)
             elapsed = time.monotonic() - t0
 
-        # Must return well within 1s, not hang forever
+        # Must abort well within 1s, not hang forever
         assert elapsed < 1.0, f"collect() took {elapsed:.2f}s — fail-fast broken"
-        # Stats should be the initial empty dict (no work was done)
-        assert result["total_arrivals"] == 0
-        assert result["discovered"] == 0
-        assert result["updated"] == 0
-        # No DB commit should be attempted when the fetch timed out
+        # No DB commit should be attempted; session must be rolled back
         mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_feed_fetch_error(self, mock_session):
+        """FeedFetchError from client must propagate after rollback (#2099)."""
+        client = AsyncMock(spec=LIRRClient)
+        client.get_all_arrivals = AsyncMock(
+            side_effect=FeedFetchError("HTTP 503 fetching LIRR feed")
+        )
+        collector = LIRRCollector(client=client)
+
+        with pytest.raises(FeedFetchError, match="503"):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_outer_db_error(self, mock_session):
+        """Outer DB errors must propagate after rollback instead of returning stats."""
+        now = datetime.now(timezone.utc)
+        client = AsyncMock(spec=LIRRClient)
+        client.get_all_arrivals = AsyncMock(
+            return_value=[
+                LirrArrival(
+                    station_code="JAM",
+                    gtfs_stop_id="102",
+                    trip_id="t1",
+                    route_id="1",
+                    direction_id=0,
+                    headsign=None,
+                    arrival_time=now,
+                    departure_time=None,
+                    delay_seconds=0,
+                    track=None,
+                )
+            ]
+        )
+        stale_result = MagicMock()
+        stale_result.scalars.return_value = []
+        mock_session.execute = AsyncMock(return_value=stale_result)
+        mock_session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+        collector = LIRRCollector(client=client)
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+
+        with pytest.raises(OSError, match="db connection lost"):
+            await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()
 
 
 class TestLIRRSyntheticOriginNotServed:

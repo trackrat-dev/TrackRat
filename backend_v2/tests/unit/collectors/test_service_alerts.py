@@ -1486,3 +1486,194 @@ class TestDeactivateDisabledSourceAlerts:
 
         second = await deactivate_disabled_source_alerts(db_session, {"SEPTA_RR"})
         assert second == 0, "Already-inactive rows must not be re-counted"
+
+
+class TestCollectServiceAlertsErrorPropagation:
+    """Issue #2099: collect_service_alerts must raise when every enabled feed fails."""
+
+    @staticmethod
+    def _mock_session_cm():
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, MagicMock
+
+        session = AsyncMock()
+        session.commit = AsyncMock()
+        session.rollback = AsyncMock()
+        session.begin_nested = MagicMock(
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False)
+            )
+        )
+
+        @asynccontextmanager
+        async def _cm():
+            yield session
+
+        return session, _cm
+
+    @pytest.mark.asyncio
+    async def test_raises_when_all_enabled_feeds_fail(self):
+        """Total upstream outage across all enabled feeds raises FeedFetchError."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import httpx
+
+        from trackrat.collectors.base import FeedFetchError
+        from trackrat.collectors.njt.client import NJTransitAPIError
+        from trackrat.collectors.service_alerts import collect_service_alerts
+
+        session, session_cm = self._mock_session_cm()
+        settings = MagicMock()
+        settings.disabled_data_source_set = set()
+        settings.is_data_source_disabled.return_value = False
+
+        with (
+            patch("trackrat.settings.get_settings", return_value=settings),
+            patch("trackrat.collectors.service_alerts.get_session", session_cm),
+            patch(
+                "trackrat.collectors.service_alerts.deactivate_disabled_source_alerts",
+                AsyncMock(return_value=0),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_alerts",
+                AsyncMock(side_effect=httpx.ConnectError("feed down")),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_njt_alerts",
+                AsyncMock(side_effect=NJTransitAPIError("njt down")),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts._fetch_and_parse_wmata_alerts",
+                AsyncMock(side_effect=httpx.ConnectError("wmata down")),
+            ),
+            pytest.raises(
+                FeedFetchError, match="All 7 enabled service alert feeds failed"
+            ),
+        ):
+            await collect_service_alerts()
+
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_raises_when_all_enabled_feeds_fail_with_wmata_upsert_error(self):
+        """WMATA upsert failure must not double-count attempted_sources."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import httpx
+
+        from trackrat.collectors.base import FeedFetchError
+        from trackrat.collectors.njt.client import NJTransitAPIError
+        from trackrat.collectors.service_alerts import collect_service_alerts
+
+        session, session_cm = self._mock_session_cm()
+        settings = MagicMock()
+        settings.disabled_data_source_set = set()
+        settings.is_data_source_disabled.return_value = False
+
+        with (
+            patch("trackrat.settings.get_settings", return_value=settings),
+            patch("trackrat.collectors.service_alerts.get_session", session_cm),
+            patch(
+                "trackrat.collectors.service_alerts.deactivate_disabled_source_alerts",
+                AsyncMock(return_value=0),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_alerts",
+                AsyncMock(side_effect=httpx.ConnectError("feed down")),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_njt_alerts",
+                AsyncMock(side_effect=NJTransitAPIError("njt down")),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts._fetch_and_parse_wmata_alerts",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.upsert_service_alerts",
+                AsyncMock(side_effect=RuntimeError("db write failed")),
+            ),
+            pytest.raises(
+                FeedFetchError, match="All 7 enabled service alert feeds failed"
+            ),
+        ):
+            await collect_service_alerts()
+
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_partial_feed_failure_still_commits_and_returns_stats(self):
+        """If at least one enabled feed succeeds, partial failures do not raise."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import httpx
+
+        from trackrat.collectors.service_alerts import collect_service_alerts
+
+        session, session_cm = self._mock_session_cm()
+        settings = MagicMock()
+        settings.disabled_data_source_set = set()
+        settings.is_data_source_disabled.return_value = False
+
+        with (
+            patch("trackrat.settings.get_settings", return_value=settings),
+            patch("trackrat.collectors.service_alerts.get_session", session_cm),
+            patch(
+                "trackrat.collectors.service_alerts.deactivate_disabled_source_alerts",
+                AsyncMock(return_value=0),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_alerts",
+                AsyncMock(side_effect=httpx.ConnectError("gtfs-rt down")),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.fetch_and_parse_njt_alerts",
+                AsyncMock(return_value=[]),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts._fetch_and_parse_wmata_alerts",
+                AsyncMock(return_value=None),
+            ),
+            patch(
+                "trackrat.collectors.service_alerts.upsert_service_alerts",
+                AsyncMock(return_value={"inserted": 0, "updated": 0, "deactivated": 0}),
+            ),
+        ):
+            result = await collect_service_alerts()
+
+        assert "error" in result["SUBWAY"]
+        assert result["NJT"]["total_parsed"] == 0
+        session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_all_sources_disabled_does_not_raise(self):
+        """When every alert source is disabled, 0 attempted feeds is not an error."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from trackrat.collectors.service_alerts import collect_service_alerts
+
+        session, session_cm = self._mock_session_cm()
+        settings = MagicMock()
+        settings.disabled_data_source_set = {
+            "SUBWAY",
+            "LIRR",
+            "MNR",
+            "SEPTA_RR",
+            "SEPTA_METRO",
+            "NJT",
+            "WMATA",
+        }
+        settings.is_data_source_disabled.return_value = True
+
+        with (
+            patch("trackrat.settings.get_settings", return_value=settings),
+            patch("trackrat.collectors.service_alerts.get_session", session_cm),
+            patch(
+                "trackrat.collectors.service_alerts.deactivate_disabled_source_alerts",
+                AsyncMock(return_value=0),
+            ),
+        ):
+            result = await collect_service_alerts()
+
+        assert result == {}
+        session.commit.assert_awaited_once()

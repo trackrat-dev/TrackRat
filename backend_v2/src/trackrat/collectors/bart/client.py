@@ -13,6 +13,7 @@ import httpx
 from google.transit import gtfs_realtime_pb2
 from pydantic import BaseModel
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.config.stations import (
     BART_GTFS_RT_FEED_URL,
     BART_GTFS_STOP_TO_INTERNAL_MAP,
@@ -192,11 +193,10 @@ class BARTClient:
 
         except httpx.HTTPError as e:
             logger.error(f"HTTP error fetching BART GTFS-RT feed: {e}")
-            # Return cached data if available, even if stale
-            return self._cache or []
+            raise FeedFetchError(f"HTTP error fetching BART GTFS-RT feed: {e}") from e
         except Exception as e:
             logger.error(f"Error parsing BART GTFS-RT feed: {e}")
-            return self._cache or []
+            raise FeedFetchError(f"Error parsing BART GTFS-RT feed: {e}") from e
 
     async def get_trip_stops(self, trip_id: str) -> list[BartArrival]:
         """

@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.metra.client import MetraArrival, MetraClient, MetraFetchError
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
@@ -150,8 +151,9 @@ class MetraCollector:
 
             # Fetch all arrivals — let MetraFetchError propagate. Also wrap in
             # wait_for so a hung request (beyond the client's own timeout)
-            # can't consume the whole 480s scheduler budget — we bail with
-            # empty stats and pick it up next cycle (~4 min).
+            # can't consume the whole 480s scheduler budget — abort with
+            # FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
@@ -160,12 +162,13 @@ class MetraCollector:
             except MetraFetchError as e:
                 _consecutive_empty_cycles = 0
                 raise RuntimeError(f"Metra feed fetch failed: {e}") from e
-            except TimeoutError:
+            except TimeoutError as e:
+                _consecutive_empty_cycles = 0
                 logger.warning(
                     "metra_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("Metra feed fetch timed out") from e
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -265,12 +268,10 @@ class MetraCollector:
                 f"{stats['errors']} errors"
             )
 
-        except RuntimeError:
-            raise
         except Exception as e:
             logger.error(f"Metra collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

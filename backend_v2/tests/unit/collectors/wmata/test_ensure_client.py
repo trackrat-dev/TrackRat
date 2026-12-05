@@ -162,3 +162,21 @@ class TestRunUsesEnsureClient:
         assert result["data_source"] == "WMATA"
         assert result["error"] == "no API key"
         assert result["arrivals_fetched"] == 0
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_predictions_api_error(self):
+        """Predictions API errors must propagate after rollback (#2099)."""
+        import httpx
+
+        client = AsyncMock(spec=WMATAClient)
+        client.get_all_predictions = AsyncMock(
+            side_effect=httpx.ConnectError("WMATA API unreachable")
+        )
+        session = AsyncMock()
+        collector = WMATACollector(client=client)
+
+        with pytest.raises(httpx.ConnectError, match="WMATA API unreachable"):
+            await collector.collect(session)
+
+        session.commit.assert_not_called()
+        session.rollback.assert_awaited()

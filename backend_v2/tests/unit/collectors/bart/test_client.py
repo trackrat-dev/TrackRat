@@ -15,6 +15,7 @@ from trackrat.collectors.bart.client import (
     BARTClient,
     BartArrival,
 )
+from trackrat.collectors.base import FeedFetchError
 
 
 class TestBartArrival:
@@ -229,8 +230,8 @@ class TestBARTClient:
         assert arrivals[0].trip_id == "cached_trip"
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_http_error_returns_stale_cache(self):
-        """Test that stale cache is returned on HTTP error."""
+    async def test_get_all_arrivals_http_error_does_not_return_stale_cache(self):
+        """HTTP errors raise FeedFetchError rather than returning stale cached data."""
         client = BARTClient()
         stale_arrival = BartArrival(
             station_code="BART_EMBR",
@@ -250,10 +251,8 @@ class TestBARTClient:
         mock_session.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
         client._session = mock_session
 
-        arrivals = await client.get_all_arrivals()
-
-        assert len(arrivals) == 1
-        assert arrivals[0].trip_id == "stale_trip"
+        with pytest.raises(FeedFetchError, match="BART"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
     async def test_get_all_arrivals_skips_unmapped_stops(self):
@@ -456,8 +455,8 @@ class TestBARTClient:
         assert arrivals[0].station_code == "BART_EMBR"
 
     @pytest.mark.asyncio
-    async def test_corrupt_protobuf_returns_stale_cache(self):
-        """Test that corrupt (non-protobuf) response returns stale cache."""
+    async def test_corrupt_protobuf_does_not_return_stale_cache(self):
+        """Corrupt (non-protobuf) response raises FeedFetchError rather than stale cache."""
         client = BARTClient()
         stale_arrival = BartArrival(
             station_code="BART_EMBR",
@@ -481,11 +480,8 @@ class TestBARTClient:
         mock_session.get = AsyncMock(return_value=mock_response)
         client._session = mock_session
 
-        arrivals = await client.get_all_arrivals()
-
-        # Should fall back to stale cache
-        assert len(arrivals) == 1
-        assert arrivals[0].trip_id == "stale"
+        with pytest.raises(FeedFetchError, match="BART"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
     async def test_empty_feed_returns_empty_list(self):

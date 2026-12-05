@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mta_common import JOURNEY_UPDATE_LOAD_OPTIONS
 from trackrat.collectors.subway.client import (
     _ROUTE_TO_FEED,
@@ -170,21 +171,49 @@ class TestSubwayCollectorCollect:
         return collector
 
     @pytest.mark.asyncio
-    async def test_collect_returns_stats_on_empty_arrivals(
+    async def test_collect_raises_when_zero_feeds_succeed(
         self, collector, mock_session
     ):
-        """Test collect returns correct stats when no arrivals."""
-        result = await collector.collect(mock_session)
+        """When 0 of 8 MTA feeds succeed, collect() must raise FeedFetchError (#2099)."""
+        with pytest.raises(FeedFetchError, match="0 of 8"):
+            await collector.collect(mock_session)
 
-        assert result["discovered"] == 0
-        assert result["updated"] == 0
-        assert result["expired"] == 0
-        assert result["errors"] == 0
-        assert result["total_arrivals"] == 0
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
 
     @pytest.mark.asyncio
-    async def test_collect_stats_include_expired_key(self, collector, mock_session):
+    async def test_collect_raises_when_zero_feeds_succeed_even_with_stale_cache(
+        self, collector, mock_client, mock_session
+    ):
+        """Stale cached arrivals must not mask a 0-of-8 feed outage."""
+        stale_arrival = SubwayArrival(
+            station_code="S127",
+            gtfs_stop_id="127S",
+            trip_id="stale_trip",
+            route_id="1",
+            direction_id=1,
+            headsign=None,
+            arrival_time=datetime.now(UTC),
+            departure_time=None,
+            delay_seconds=0,
+            track=None,
+            nyct_train_id="01 0100+ SFR",
+            is_assigned=True,
+        )
+        mock_client.get_all_arrivals.return_value = ([stale_arrival], set())
+
+        with pytest.raises(FeedFetchError, match="0 of 8"):
+            await collector.collect(mock_session)
+
+        mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_stats_include_expired_key(
+        self, collector, mock_client, mock_session
+    ):
         """Test that subway stats include 'expired' key (unique vs LIRR/MNR)."""
+        mock_client.get_all_arrivals.return_value = ([], {"1234567S"})
         result = await collector.collect(mock_session)
 
         assert "expired" in result, "Subway stats should include 'expired' key"
@@ -319,7 +348,9 @@ class TestSubwayCollectorCollect:
 
         mock_result = MagicMock()
         mock_result.scalars.return_value = [existing]
-        mock_session.execute.return_value = mock_result
+        empty_result = MagicMock()
+        empty_result.scalars.return_value = []
+        mock_session.execute.side_effect = [mock_result, empty_result]
 
         process_calls: list[tuple[str, TrainJourney | None]] = []
 
@@ -894,7 +925,7 @@ class TestSubwayCollectorRun:
     def mock_client(self):
         """Create a mock Subway client."""
         client = AsyncMock(spec=SubwayClient)
-        client.get_all_arrivals = AsyncMock(return_value=([], set()))
+        client.get_all_arrivals = AsyncMock(return_value=([], {"1234567S"}))
         client.get_feed_arrivals = AsyncMock(return_value=[])
         client.close = AsyncMock()
         return client
@@ -916,7 +947,7 @@ class TestSubwayCollectorRun:
             mock_get_session.return_value.__aenter__ = AsyncMock(
                 return_value=mock_session
             )
-            mock_get_session.return_value.__aexit__ = AsyncMock()
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
             result = await collector.run()
 
@@ -1284,14 +1315,50 @@ class TestSubwayCollectorFailFast:
             import time
 
             t0 = time.monotonic()
-            result = await collector.collect(mock_session)
+            with pytest.raises(FeedFetchError, match="Subway feed fetch timed out"):
+                await collector.collect(mock_session)
             elapsed = time.monotonic() - t0
 
         assert elapsed < 1.0, f"collect() took {elapsed:.2f}s — fail-fast broken"
-        assert result["total_arrivals"] == 0
-        assert result["discovered"] == 0
-        assert result["updated"] == 0
         mock_session.commit.assert_not_called()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_propagates_outer_db_error(self, mock_session):
+        """Outer DB errors must propagate after rollback instead of returning stats."""
+        now = datetime.now(UTC)
+        client = AsyncMock(spec=SubwayClient)
+        client.get_all_arrivals = AsyncMock(
+            return_value=(
+                [
+                    SubwayArrival(
+                        station_code="S127",
+                        gtfs_stop_id="127S",
+                        trip_id="trip_1",
+                        route_id="1",
+                        direction_id=1,
+                        headsign=None,
+                        arrival_time=now,
+                        departure_time=None,
+                        delay_seconds=0,
+                        track=None,
+                        nyct_train_id="01 0100+ SFR",
+                        is_assigned=True,
+                    )
+                ],
+                {"1234567S"},
+            )
+        )
+        client.close = AsyncMock()
+        mock_session.execute = AsyncMock(side_effect=OSError("db connection lost"))
+
+        with patch("trackrat.collectors.subway.collector.GTFSService"):
+            collector = SubwayCollector(client=client)
+
+        with pytest.raises(OSError, match="db connection lost"):
+            await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()
 
 
 def _northbound_1_train(

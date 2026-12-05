@@ -25,6 +25,7 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.njt.client import NJTransitAPIError, NJTransitClient
 from trackrat.config.stations import (
     LIRR_ALERTS_FEED_URL,
@@ -710,6 +711,8 @@ async def collect_service_alerts() -> dict[str, Any]:
 
     settings = get_settings()
     all_stats: dict[str, Any] = {}
+    attempted_sources: set[str] = set()
+    failed_sources: list[str] = []
 
     async with get_session() as session:
         # Turn off any still-active alerts for disabled sources first — their
@@ -737,6 +740,7 @@ async def collect_service_alerts() -> dict[str, Any]:
         for data_source, feed_url in MTA_ALERT_FEEDS.items():
             if settings.is_data_source_disabled(data_source):
                 continue
+            attempted_sources.add(data_source)
             try:
                 alerts = await fetch_and_parse_alerts(feed_url, data_source)
                 # Use savepoint so a DB error on one feed doesn't poison
@@ -755,6 +759,7 @@ async def collect_service_alerts() -> dict[str, Any]:
             except httpx.HTTPError as e:
                 logger.warning("Failed to fetch %s service alerts: %s", data_source, e)
                 all_stats[data_source] = {"error": str(e)}
+                failed_sources.append(data_source)
             except Exception as e:
                 logger.error(
                     "Error collecting %s service alerts: %s",
@@ -763,12 +768,14 @@ async def collect_service_alerts() -> dict[str, Any]:
                     exc_info=True,
                 )
                 all_stats[data_source] = {"error": str(e)}
+                failed_sources.append(data_source)
 
         # SEPTA feeds (GTFS-RT). Reuse the generic parser, then remap route_ids
         # to our line_codes and drop bus-only alerts from the Metro feed.
         for data_source, feed_url in SEPTA_ALERT_FEEDS.items():
             if settings.is_data_source_disabled(data_source):
                 continue
+            attempted_sources.add(data_source)
             try:
                 raw_alerts = await fetch_and_parse_alerts(feed_url, data_source)
                 alerts = [
@@ -783,6 +790,7 @@ async def collect_service_alerts() -> dict[str, Any]:
             except httpx.HTTPError as e:
                 logger.warning("Failed to fetch %s service alerts: %s", data_source, e)
                 all_stats[data_source] = {"error": str(e)}
+                failed_sources.append(data_source)
             except Exception as e:
                 logger.error(
                     "Error collecting %s service alerts: %s",
@@ -791,9 +799,11 @@ async def collect_service_alerts() -> dict[str, Any]:
                     exc_info=True,
                 )
                 all_stats[data_source] = {"error": str(e)}
+                failed_sources.append(data_source)
 
         # NJT feed (getStationMSG API)
         if not settings.is_data_source_disabled("NJT"):
+            attempted_sources.add("NJT")
             try:
                 njt_alerts = await fetch_and_parse_njt_alerts()
                 async with session.begin_nested():
@@ -806,6 +816,7 @@ async def collect_service_alerts() -> dict[str, Any]:
             except NJTransitAPIError as e:
                 logger.warning("Failed to fetch NJT service alerts: %s", e)
                 all_stats["NJT"] = {"error": str(e)}
+                failed_sources.append("NJT")
             except Exception as e:
                 logger.error(
                     "Error collecting NJT service alerts: %s",
@@ -813,12 +824,14 @@ async def collect_service_alerts() -> dict[str, Any]:
                     exc_info=True,
                 )
                 all_stats["NJT"] = {"error": str(e)}
+                failed_sources.append("NJT")
 
         # WMATA feed (Rail Incidents API)
         if not settings.is_data_source_disabled("WMATA"):
             try:
                 wmata_alerts = await _fetch_and_parse_wmata_alerts()
                 if wmata_alerts is not None:
+                    attempted_sources.add("WMATA")
                     async with session.begin_nested():
                         stats = await upsert_service_alerts(
                             session, wmata_alerts, "WMATA"
@@ -835,6 +848,14 @@ async def collect_service_alerts() -> dict[str, Any]:
                     exc_info=True,
                 )
                 all_stats["WMATA"] = {"error": str(e)}
+                attempted_sources.add("WMATA")
+                failed_sources.append("WMATA")
+
+        if attempted_sources and len(failed_sources) == len(attempted_sources):
+            raise FeedFetchError(
+                f"All {len(failed_sources)} enabled service alert feeds failed: "
+                f"{', '.join(failed_sources)}"
+            )
 
         await session.commit()
 
