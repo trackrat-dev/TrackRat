@@ -19,6 +19,7 @@ from trackrat.services.gtfs import (
     GTFS_ERROR_MESSAGE_MAX_CHARS,
     GTFS_EXPIRY_EXEMPT_SOURCES,
     GTFS_STALE_FEED_HOURS,
+    NJT_BERGEN_ONLY_STATIONS,
     NJT_LINE_CODE_MAPPING,
     GTFSFeedStatus,
     GTFSRefreshOutcome,
@@ -1008,6 +1009,56 @@ class TestGtfsRouteInfoResolution:
         )
 
         assert line_code == "METRA-UP-NW"
+
+    def test_njt_bergen_only_stations_matches_route_topology(self):
+        expected = {"RF", "WM", "GD", "PL", "BF", "FZ", "GK"}
+        print(f"NJT_BERGEN_ONLY_STATIONS: {sorted(NJT_BERGEN_ONLY_STATIONS)}")
+        assert NJT_BERGEN_ONLY_STATIONS == expected
+
+    def test_njt_mnbn_resolves_to_bergen_when_flagged(self):
+        main_info = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="5",
+            route_short="MNBN",
+            route_long="Main/Bergen County Line",
+            route_color="FFD411",
+            is_njt_bergen=False,
+        )
+        bergen_info = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="5",
+            route_short="MNBN",
+            route_long="Main/Bergen County Line",
+            route_color="FFD411",
+            is_njt_bergen=True,
+        )
+        print(f"MNBN main={main_info}, bergen={bergen_info}")
+        assert main_info == ("MA", "Main/Bergen County Line", "#FFD411")
+        assert bergen_info == ("BE", "Bergen County Line", "#FFD411")
+
+    def test_njt_mnbnp_preserves_port_jervis_name_when_bergen_flagged(self):
+        bergen_pj = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="6",
+            route_short="MNBNP",
+            route_long="Port Jervis Line",
+            route_color="F7F7F7",
+            is_njt_bergen=True,
+        )
+        print(f"MNBNP bergen={bergen_pj}")
+        assert bergen_pj == ("BE", "Port Jervis Line", "#F7F7F7")
+
+    def test_njt_non_combined_route_ignores_is_njt_bergen(self):
+        pasc = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="13",
+            route_short="PASC",
+            route_long="Pascack Valley Line",
+            route_color="90278E",
+            is_njt_bergen=True,
+        )
+        print(f"PASC with is_njt_bergen=True: {pasc}")
+        assert pasc == ("PV", "Pascack Valley Line", "#90278E")
 
 
 class TestEffectiveTrainId:

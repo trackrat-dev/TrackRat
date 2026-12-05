@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Any
 
 import httpx
-from sqlalchemy import and_, delete, exists, select
+from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -26,6 +26,7 @@ from structlog import get_logger
 from trackrat.collectors.path.segment_times import (
     clear_cache as clear_path_segment_times,
 )
+from trackrat.config.route_topology import NJT_BERGEN_COUNTY, NJT_MAIN_LINE
 from trackrat.config.stations import (
     expand_station_codes,
     get_bart_route_info,
@@ -210,6 +211,16 @@ NJT_LINE_CODE_MAPPING = {
     # Princeton Shuttle (Dinky)
     "PRIN": "PR",
 }
+
+# Stations served exclusively by the NJT Bergen County Line (not Main Line).
+# NJT's static GTFS bundle publishes both Main Line and Bergen County Line
+# under a single route (MNBN -> "MA", and Port Jervis MNBNP -> "MA"), with no
+# separate "BE" route. Checking whether a trip stops at any Bergen-only station
+# disambiguates Bergen County trips ("BE") from Main Line trips ("MA") for
+# line-scoped queries and departure/detail labeling (issue #2093).
+NJT_BERGEN_ONLY_STATIONS: frozenset[str] = frozenset(
+    NJT_BERGEN_COUNTY.stations
+) - frozenset(NJT_MAIN_LINE.stations)
 
 _ROUTE_INFO_RESOLVERS = {
     "PATH": get_path_route_info,
@@ -2344,6 +2355,8 @@ class GTFSService:
 
         if line_codes:
             requested_line_codes = set(line_codes)
+            wants_njt_bergen = data_source == "NJT" and "BE" in requested_line_codes
+            wants_njt_main = data_source == "NJT" and "MA" in requested_line_codes
             routes_result = await db.execute(
                 select(
                     GTFSRoute.id,
@@ -2353,21 +2366,47 @@ class GTFSService:
                     GTFSRoute.route_color,
                 ).where(GTFSRoute.data_source == data_source)
             )
-            matching_route_ids = [
-                route.id
-                for route in routes_result
-                if self._route_info_for_gtfs_route(
+            matching_route_ids: list[int] = []
+            njt_combined_route_ids: list[int] = []
+            for route in routes_result:
+                route_line_code = self._route_info_for_gtfs_route(
                     data_source=data_source,
                     gtfs_route_id=route.route_id,
                     route_short=route.route_short_name,
                     route_long=route.route_long_name,
                     route_color=route.route_color,
                 )[0]
-                in requested_line_codes
-            ]
+                is_njt_combined = data_source == "NJT" and route_line_code == "MA"
+                if route_line_code in requested_line_codes or (
+                    is_njt_combined and wants_njt_bergen
+                ):
+                    matching_route_ids.append(route.id)
+                    if is_njt_combined:
+                        njt_combined_route_ids.append(route.id)
             if not matching_route_ids:
                 return []
             where_clauses.append(GTFSTrip.route_id.in_(matching_route_ids))
+
+            # NJT combines Main and Bergen County onto a single GTFS route
+            # (MNBN/MNBNP -> "MA"). Push the Bergen-stop branch check into SQL
+            # before the 250-row cap when only one of MA/BE is requested so the
+            # sibling line neither leaks into the response nor consumes the cap.
+            if njt_combined_route_ids and wants_njt_bergen != wants_njt_main:
+                bergen_stop = aliased(GTFSStopTime)
+                is_bergen_trip = exists().where(
+                    bergen_stop.trip_id == GTFSTrip.id,
+                    bergen_stop.station_code.in_(NJT_BERGEN_ONLY_STATIONS),
+                )
+                branch_filter = is_bergen_trip if wants_njt_bergen else ~is_bergen_trip
+                if len(njt_combined_route_ids) == len(matching_route_ids):
+                    where_clauses.append(branch_filter)
+                else:
+                    where_clauses.append(
+                        or_(
+                            GTFSTrip.route_id.notin_(njt_combined_route_ids),
+                            branch_filter,
+                        )
+                    )
 
         # Find trips that have the from_station
         # We need to join trips -> stop_times to find matching trips
@@ -2420,6 +2459,37 @@ class GTFSService:
                 to_station_data.setdefault(dest_row[0], []).append(
                     (dest_row[1], dest_row[2], dest_row[3], dest_row[4])
                 )
+
+        # Identify NJT Main/Bergen trips that run via the Bergen County branch
+        # (only queried when NJT returned combined-route trips).
+        njt_bergen_trip_ids: set[int] = set()
+        if data_source == "NJT" and trips_data:
+            combined_trip_ids = {
+                row[0]
+                for row in trips_data
+                if self._route_info_for_gtfs_route(
+                    data_source=data_source,
+                    gtfs_route_id=row[5],
+                    route_short=row[6],
+                    route_long=row[7],
+                    route_color=row[8],
+                )[0]
+                == "MA"
+            }
+            if combined_trip_ids:
+                bergen_result = await db.execute(
+                    select(GTFSStopTime.trip_id)
+                    .where(
+                        GTFSStopTime.trip_id.in_(combined_trip_ids),
+                        GTFSStopTime.station_code.in_(NJT_BERGEN_ONLY_STATIONS),
+                    )
+                    .distinct()
+                )
+                njt_bergen_trip_ids = {
+                    trip_id
+                    for trip_id in bergen_result.scalars().all()
+                    if trip_id is not None
+                }
 
         for row in trips_data:
             (
@@ -2475,6 +2545,7 @@ class GTFSService:
                 route_short=route_short,
                 route_long=route_long,
                 route_color=route_color,
+                is_njt_bergen=db_trip_id in njt_bergen_trip_ids,
             )
 
             # Determine effective train_id:
@@ -2580,6 +2651,7 @@ class GTFSService:
         route_short: str | None,
         route_long: str | None,
         route_color: str | None,
+        is_njt_bergen: bool = False,
     ) -> tuple[str, str, str]:
         """Resolve a stored GTFS route to canonical code, name, and color."""
         resolver = _ROUTE_INFO_RESOLVERS.get(data_source)
@@ -2607,6 +2679,10 @@ class GTFSService:
                     else _FALLBACK_LINE_NAMES.get(data_source, data_source)
                 )
             )
+            if data_source == "NJT" and line_code == "MA" and is_njt_bergen:
+                line_code = "BE"
+                if route_short != "MNBNP":
+                    line_name = NJT_BERGEN_COUNTY.name
             line_color = route_color or DEFAULT_LINE_COLORS.get(data_source, "#666666")
 
         if not line_color.startswith("#"):
@@ -2951,12 +3027,16 @@ class GTFSService:
         ):
             effective_train_id = f"S{route_short or 'X'}-{effective_train_id}"
 
+        is_njt_bergen = matched_source == "NJT" and any(
+            stop.station.code in NJT_BERGEN_ONLY_STATIONS for stop in stops
+        )
         line_code, line_name, line_color = self._route_info_for_gtfs_route(
             data_source=matched_source,
             gtfs_route_id=gtfs_route_id,
             route_short=route_short,
             route_long=route_long,
             route_color=route_color,
+            is_njt_bergen=is_njt_bergen,
         )
 
         # Get origin and destination from stops
