@@ -386,6 +386,13 @@ class TestBuildSpaUrl:
         url = _build_spa_url("3957", date(2026, 4, 24), "NY", "HB")
         assert url == "https://trackrat.net/train/3957?date=2026-04-24&from=NY&to=HB"
 
+    def test_includes_data_source_when_provided(self) -> None:
+        url = _build_spa_url("3957", date(2026, 4, 24), "NY", "HB", "NJT")
+        assert (
+            url
+            == "https://trackrat.net/train/3957?date=2026-04-24&from=NY&to=HB&data_source=NJT"
+        )
+
     def test_train_id_with_special_chars_is_escaped(self) -> None:
         """A malicious train_id must not be able to inject URL structure."""
         # Path traversal attempt
@@ -407,6 +414,19 @@ class TestBuildImageUrl:
         url = _build_image_url(request, "3957", date(2026, 4, 24), "NY", "HB")
         assert url == (
             "https://apiv2.trackrat.net/share/train/3957/image?date=2026-04-24&to=HB"
+        )
+
+    def test_includes_data_source_when_provided(self) -> None:
+        from unittest.mock import MagicMock
+
+        request = MagicMock()
+        request.url.scheme = "https"
+        request.url.netloc = "apiv2.trackrat.net"
+        request.headers = {}
+        url = _build_image_url(request, "3957", date(2026, 4, 24), "NY", "HB", "NJT")
+        assert url == (
+            "https://apiv2.trackrat.net/share/train/3957/image"
+            "?date=2026-04-24&to=HB&data_source=NJT"
         )
 
     def test_honors_x_forwarded_proto_for_https_behind_lb(self) -> None:
@@ -552,3 +572,50 @@ class TestShareRoutesWithRealJourney:
         assert resp.headers["content-type"] == "image/png"
         assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
         assert "max-age=" in resp.headers.get("cache-control", "")
+
+    async def test_html_filters_by_data_source_and_forwards_param(
+        self, db_session: AsyncSession, e2e_client: TestClient
+    ) -> None:
+        njt = TrainJourney(
+            train_id="101",
+            journey_date=date(2026, 4, 24),
+            line_code="MC",
+            line_name="Morris & Essex",
+            destination="Hoboken",
+            origin_station_code="DV",
+            terminal_station_code="HB",
+            data_source="NJT",
+            observation_type="OBSERVED",
+            scheduled_departure=datetime(2026, 4, 24, 20, 30, tzinfo=UTC),
+            is_cancelled=False,
+            has_complete_journey=True,
+            stops_count=0,
+        )
+        amtrak = TrainJourney(
+            train_id="101",
+            journey_date=date(2026, 4, 24),
+            line_code="NEC",
+            line_name="Northeast Regional",
+            destination="New York Penn Station",
+            origin_station_code="PH",
+            terminal_station_code="NY",
+            data_source="AMTRAK",
+            observation_type="OBSERVED",
+            scheduled_departure=datetime(2026, 4, 24, 20, 30, tzinfo=UTC),
+            is_cancelled=False,
+            has_complete_journey=True,
+            stops_count=0,
+        )
+        db_session.add_all([njt, amtrak])
+        await db_session.commit()
+
+        resp = e2e_client.get("/share/train/101?date=2026-04-24&data_source=AMTRAK")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "AMTRAK 101" in body
+        assert "NJT 101" not in body
+        assert (
+            'http-equiv="refresh" content="0; url=https://trackrat.net/train/101?date=2026-04-24&amp;data_source=AMTRAK"'
+            in body
+        )
+        assert "/share/train/101/image?date=2026-04-24&amp;data_source=AMTRAK" in body

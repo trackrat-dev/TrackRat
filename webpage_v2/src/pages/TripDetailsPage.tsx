@@ -11,6 +11,7 @@ import { ServiceAlertBanner } from '../components/ServiceAlertBanner';
 import { TransferIndicator } from '../components/TransferTripCard';
 import { StatusBadge } from '../components/StatusBadge';
 import { formatTime } from '../utils/date';
+import { isSyntheticTrainId } from '../utils/formatting';
 import { buildTrainUrl, parseTripParam, parseTripLegsParam, TripDescriptor, TripLegDescriptor } from '../utils/routes';
 import { useBackNavigation } from '../utils/useBackNavigation';
 import { getStationByCode, SYSTEM_NAMES } from '../data/stations';
@@ -154,7 +155,7 @@ function LegDetail({ leg, train, loading, navigate }: { leg: TripLeg; train: Tra
             <div>
               <div className="font-semibold text-text-primary">
                 {leg.line.name}
-                {!leg.is_cancelled && train && (
+                {!leg.is_cancelled && train && !isSyntheticTrainId(train.data_source) && (
                   <span className="text-text-muted font-normal ml-2">
                     Train {train.observation_type === 'SCHEDULED' ? 'TBD' : train.train_id}
                   </span>

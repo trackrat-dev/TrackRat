@@ -908,24 +908,7 @@ extension TrainV2 {
     
     /// Get the train class display name for the data source
     var trainClass: String {
-        switch dataSource {
-        case "AMTRAK":
-            return "Amtrak"
-        case "PATH":
-            return "PATH"
-        case "PATCO":
-            return "PATCO"
-        case "LIRR":
-            return "LIRR"
-        case "MNR":
-            return "Metro-North"
-        case "SUBWAY":
-            return "NYC Subway"
-        case "MBTA":
-            return "MBTA"
-        default:
-            return "NJ Transit"
-        }
+        TrainSystem(rawValue: dataSource)?.displayName ?? dataSource
     }
 
     /// Check if this is a schedule-only data source (no real-time data available)

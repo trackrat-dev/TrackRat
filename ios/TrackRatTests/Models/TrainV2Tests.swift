@@ -2077,4 +2077,24 @@ class TrainV2Tests: XCTestCase {
         XCTAssertNil(decoded.crowding)
         XCTAssertNil(decoded.crowdingLine)
     }
+
+    // MARK: - Train Class Display Name
+
+    func testTrainClassMatchesEveryTrainSystemDisplayName() {
+        for system in TrainSystem.allCases {
+            let train = createTestTrainV2(dataSource: system.rawValue)
+            XCTAssertEqual(
+                train.trainClass,
+                system.displayName,
+                "trainClass for \(system.rawValue) should match TrainSystem.displayName"
+            )
+        }
+        XCTAssertEqual(createTestTrainV2(dataSource: "SEPTA_RR").trainClass, "SEPTA Regional Rail")
+        XCTAssertEqual(createTestTrainV2(dataSource: "SEPTA_METRO").trainClass, "SEPTA Metro")
+    }
+
+    func testTrainClassUnknownDataSourceDoesNotDefaultToNJTransit() {
+        let train = createTestTrainV2(dataSource: "CALTRAIN")
+        XCTAssertEqual(train.trainClass, "CALTRAIN")
+    }
 }

@@ -69,10 +69,11 @@ async def share_train_html(
     date: date_type | None = Query(None, description="Journey date (YYYY-MM-DD)"),
     from_: str | None = Query(None, alias="from", description="Origin station code"),
     to: str | None = Query(None, description="Destination station code"),
+    data_source: str | None = Query(None, description="Transit system data source"),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Return an OG-tagged HTML doc that unfurls in iMessage and redirects to the SPA."""
-    journey = await _fetch_journey(db, train_id, date or now_et().date())
+    journey = await _fetch_journey(db, train_id, date or now_et().date(), data_source)
     copy = (
         _format_share_copy(journey, from_, to)
         if journey is not None
@@ -83,9 +84,11 @@ async def share_train_html(
         )
     )
 
-    redirect_url = _build_spa_url(train_id, date, from_, to)
+    redirect_url = _build_spa_url(train_id, date, from_, to, data_source)
     image_url = (
-        _build_image_url(request, train_id, date, from_, to) if journey else None
+        _build_image_url(request, train_id, date, from_, to, data_source)
+        if journey
+        else None
     )
 
     return Response(
@@ -101,10 +104,11 @@ async def share_train_image(
     train_id: str = Path(..., description="Train ID"),
     date: date_type | None = Query(None, description="Journey date (YYYY-MM-DD)"),
     to: str | None = Query(None, description="Destination station code"),
+    data_source: str | None = Query(None, description="Transit system data source"),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Return a 1000x540 PNG OG preview rendered from current train data."""
-    journey = await _fetch_journey(db, train_id, date or now_et().date())
+    journey = await _fetch_journey(db, train_id, date or now_et().date(), data_source)
     if journey is None:
         raise HTTPException(status_code=404, detail=f"Train {train_id} not found")
 
@@ -119,17 +123,21 @@ async def share_train_image(
 
 
 async def _fetch_journey(
-    db: AsyncSession, train_id: str, journey_date: date_type
+    db: AsyncSession,
+    train_id: str,
+    journey_date: date_type,
+    data_source: str | None = None,
 ) -> TrainJourney | None:
-    """Most-recent journey for ``train_id`` on ``journey_date`` (any data source)."""
+    """Most-recent journey for ``train_id`` on ``journey_date`` (optionally filtered by data source)."""
+    conditions = [
+        TrainJourney.train_id == train_id,
+        TrainJourney.journey_date == journey_date,
+    ]
+    if data_source:
+        conditions.append(TrainJourney.data_source == data_source)
     result: TrainJourney | None = await db.scalar(
         select(TrainJourney)
-        .where(
-            and_(
-                TrainJourney.train_id == train_id,
-                TrainJourney.journey_date == journey_date,
-            )
-        )
+        .where(and_(*conditions))
         .options(selectinload(TrainJourney.stops))
         .order_by(TrainJourney.last_updated_at.desc())
         .limit(1)
@@ -286,6 +294,7 @@ def _build_spa_url(
     journey_date: date_type | None,
     from_: str | None,
     to: str | None,
+    data_source: str | None = None,
 ) -> str:
     """The trackrat.net SPA URL the share link redirects to."""
     params: dict[str, str] = {}
@@ -295,6 +304,8 @@ def _build_spa_url(
         params["from"] = from_
     if to:
         params["to"] = to
+    if data_source:
+        params["data_source"] = data_source
     suffix = f"?{urlencode(params)}" if params else ""
     # quote() with safe="" prevents a malicious train_id from injecting URL
     # structure (path traversal, query corruption, fragment injection).
@@ -307,6 +318,7 @@ def _build_image_url(
     journey_date: date_type | None,
     from_: str | None,  # accepted but unused — kept to mirror SPA URL params
     to: str | None,
+    data_source: str | None = None,
 ) -> str:
     """Absolute URL of the OG image, rooted at the host the request arrived on."""
     del from_  # Image route doesn't need ``from``; only ``to`` affects the rendered string.
@@ -321,6 +333,8 @@ def _build_image_url(
         params["date"] = journey_date.isoformat()
     if to:
         params["to"] = to
+    if data_source:
+        params["data_source"] = data_source
     suffix = f"?{urlencode(params)}" if params else ""
     return f"{base}/share/train/{quote(train_id, safe='')}/image{suffix}"
 
