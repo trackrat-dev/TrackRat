@@ -2650,7 +2650,11 @@ class DepartureService:
         cancelled_fallback: set[str] = set()
 
         for dep in realtime:
-            primary, fallbacks = self._make_dedup_keys(dep)
+            # Widen ONLY the realtime side (±1 min). The GTFS side uses an
+            # exact HH:MM key (tolerance_minutes=0) so the effective collision
+            # window is ±1 min — widening both sides would double it to ±2 min
+            # and suppress distinct trains on 2-min rush-hour headways (#2132).
+            primary, fallbacks = self._make_dedup_keys(dep, tolerance_minutes=1)
             if primary:
                 primary_keys.add(primary)
                 if dep.is_cancelled:
@@ -2666,7 +2670,7 @@ class DepartureService:
 
         # Add GTFS trains not matched in real-time
         for gtfs_dep in gtfs:
-            primary, fallbacks = self._make_dedup_keys(gtfs_dep)
+            primary, fallbacks = self._make_dedup_keys(gtfs_dep, tolerance_minutes=0)
             if gtfs_dep.data_source == "NJT":
                 for line_code in NJT_GTFS_ALTERNATE_LINE_CODES.get(
                     gtfs_dep.line.code, ()
@@ -2676,7 +2680,10 @@ class DepartureService:
                             "line": gtfs_dep.line.model_copy(update={"code": line_code})
                         }
                     )
-                    fallbacks += self._make_dedup_keys(alternate)[1]
+                    _, alt_fallbacks = self._make_dedup_keys(
+                        alternate, tolerance_minutes=0
+                    )
+                    fallbacks += alt_fallbacks
 
             # Check primary key match
             if primary and primary in primary_keys:

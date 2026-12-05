@@ -710,6 +710,95 @@ class TestMergeDepartures:
         print(f"merged: {[(d.train_id, d.line.code, d.data_source) for d in merged]}")
         assert sorted(d.train_id for d in merged) == ["1785", "3801", "X1", "X2"]
 
+    @pytest.mark.parametrize(
+        ("gtfs_minute", "should_dedup"),
+        [
+            (18, False),  # -2 min: distinct train must not be suppressed (#2132)
+            (19, True),  # -1 min: within ±1 min tolerance
+            (20, True),  # 0 min: exact match
+            (21, True),  # +1 min: within ±1 min tolerance
+            (22, False),  # +2 min: distinct train must not be suppressed (#2132)
+        ],
+    )
+    def test_issue_2132_merge_tolerance_is_exact_one_minute(
+        self, gtfs_minute: int, should_dedup: bool
+    ):
+        """A realtime train at 08:20 deduplicates GTFS at 08:19/08:20/08:21 (±1 min)
+        but must not suppress a distinct GTFS train at 08:18 or 08:22 (±2 min)."""
+        realtime = [
+            self._create_departure(
+                train_id="E_RT_0820",
+                line_code="E",
+                scheduled_time=ET.localize(datetime(2026, 12, 4, 8, 20)),
+                data_source="SUBWAY",
+            )
+        ]
+        gtfs = [
+            self._create_departure(
+                train_id=f"E_GTFS_08{gtfs_minute:02d}",
+                line_code="E",
+                scheduled_time=ET.localize(datetime(2026, 12, 4, 8, gtfs_minute)),
+                data_source="SUBWAY",
+            )
+        ]
+
+        merged = self.service._merge_departures(realtime, gtfs)
+        kept_ids = [d.train_id for d in merged]
+        print(
+            f"gtfs_minute=08:{gtfs_minute:02d}, should_dedup={should_dedup}, "
+            f"kept_ids={kept_ids}"
+        )
+
+        if should_dedup:
+            assert kept_ids == ["E_RT_0820"]
+        else:
+            assert sorted(kept_ids) == sorted(
+                ["E_RT_0820", f"E_GTFS_08{gtfs_minute:02d}"]
+            )
+
+    @pytest.mark.parametrize(
+        ("gtfs_minute", "should_dedup"),
+        [
+            (18, False),  # -2 min on NJT alternate line code must not be suppressed
+            (19, True),  # -1 min on NJT alternate line code deduplicates
+            (21, True),  # +1 min on NJT alternate line code deduplicates
+            (22, False),  # +2 min on NJT alternate line code must not be suppressed
+        ],
+    )
+    def test_issue_2132_njt_alternate_line_code_tolerance_is_exact_one_minute(
+        self, gtfs_minute: int, should_dedup: bool
+    ):
+        """NJT alternate line-code lookups (MA -> BE) also use exact HH:MM keys
+        so the effective collision window stays ±1 min rather than ±2 min."""
+        realtime = [
+            self._create_departure(
+                train_id="1785",
+                line_code="BC",
+                scheduled_time=ET.localize(datetime(2026, 12, 4, 8, 20)),
+                data_source="NJT",
+            )
+        ]
+        gtfs = [
+            self._create_departure(
+                train_id=f"GTFS_MA_08{gtfs_minute:02d}",
+                line_code="MA",
+                scheduled_time=ET.localize(datetime(2026, 12, 4, 8, gtfs_minute)),
+                data_source="NJT",
+            )
+        ]
+
+        merged = self.service._merge_departures(realtime, gtfs)
+        kept_ids = [d.train_id for d in merged]
+        print(
+            f"njt_alt gtfs_minute=08:{gtfs_minute:02d}, "
+            f"should_dedup={should_dedup}, kept_ids={kept_ids}"
+        )
+
+        if should_dedup:
+            assert kept_ids == ["1785"]
+        else:
+            assert sorted(kept_ids) == sorted(["1785", f"GTFS_MA_08{gtfs_minute:02d}"])
+
 
 class TestDedupeScheduledObservedCollisions:
     """Tests for _dedupe_scheduled_observed_collisions.
