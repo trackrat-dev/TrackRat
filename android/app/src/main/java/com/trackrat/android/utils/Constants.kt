@@ -66,6 +66,7 @@ object Constants {
     const val SHIMMER_COUNT_TRAIN_DETAIL_STOPS = 12
     
     // Date/Time Formats
+    val EASTERN_ZONE: java.time.ZoneId = java.time.ZoneId.of("America/New_York")
     const val DATE_FORMAT_API = "yyyy-MM-dd"
     const val TIME_FORMAT_DISPLAY = "h:mm a"
     const val DATETIME_FORMAT_ISO = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"

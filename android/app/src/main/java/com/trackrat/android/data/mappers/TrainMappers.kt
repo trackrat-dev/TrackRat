@@ -3,6 +3,8 @@ package com.trackrat.android.data.mappers
 import com.trackrat.android.data.models.DepartureV2
 import com.trackrat.android.data.models.StatusV2
 import com.trackrat.android.data.models.TrainV2
+import com.trackrat.android.utils.Constants
+import java.time.Duration
 import java.time.ZonedDateTime
 
 /**
@@ -10,12 +12,30 @@ import java.time.ZonedDateTime
  * This centralizes mapping logic that was previously scattered across ViewModels
  */
 object TrainMappers {
-    
+
+    internal fun calculateDelayMinutes(departure: DepartureV2): Long {
+        val scheduled = departure.departure.scheduledTime ?: return 0L
+        val effective = departure.departure.actualTime ?: departure.departure.updatedTime ?: return 0L
+        return Duration.between(scheduled, effective).toMinutes().coerceAtLeast(0L)
+    }
+
     /**
      * Convert DepartureV2 from API to TrainV2 for UI compatibility
      * Originally from TrainListViewModel.convertDepartureToTrain()
      */
     fun departureToTrain(departure: DepartureV2, fromStationCode: String): TrainV2 {
+        val delayMinutes = calculateDelayMinutes(departure)
+        val status = when {
+            departure.isCancelled -> Constants.TrainStatus.CANCELLED
+            delayMinutes > 0 -> Constants.TrainStatus.DELAYED
+            else -> Constants.TrainStatus.ON_TIME
+        }
+        val enhancedStatus = when {
+            departure.isCancelled -> "Cancelled"
+            delayMinutes > 0 -> "Delayed $delayMinutes min"
+            else -> "On Time"
+        }
+
         return TrainV2(
             trainId = departure.trainId,
             trainNumber = departure.trainId, // Use trainId as trainNumber
@@ -27,26 +47,24 @@ object TrainMappers {
             terminalStationCode = departure.arrival.code,
             terminalStationName = departure.arrival.name,
             destination = departure.destination ?: departure.arrival.name,
-            scheduledDeparture = departure.departure.scheduledTime 
-                ?: departure.departure.updatedTime 
-                ?: departure.departure.actualTime 
-                ?: ZonedDateTime.now(),
+            scheduledDeparture = departure.departure.scheduledTime
+                ?: departure.departure.updatedTime
+                ?: departure.departure.actualTime
+                ?: ZonedDateTime.now(Constants.EASTERN_ZONE),
             scheduledArrival = departure.arrival.scheduledTime,
-            status = if (departure.isCancelled) "CANCELLED" else "ON TIME", // Simple status
-            statusV2 = departure.departure.actualTime?.let {
-                StatusV2(
-                    status = if (departure.isCancelled) "CANCELLED" else "ON TIME",
-                    enhancedStatus = if (departure.isCancelled) "Cancelled" else "On Time",
-                    location = departure.trainPosition?.let { pos ->
-                        when {
-                            pos.atStationCode != null -> "At ${pos.atStationCode}"
-                            pos.betweenStations -> "Between ${pos.lastDepartedStationCode} and ${pos.nextStationCode}"
-                            else -> null
-                        }
-                    },
-                    lastUpdate = departure.dataFreshness.lastUpdated.toString()
-                )
-            },
+            status = status,
+            statusV2 = StatusV2(
+                status = status,
+                enhancedStatus = enhancedStatus,
+                location = departure.trainPosition?.let { pos ->
+                    when {
+                        pos.atStationCode != null -> "At ${pos.atStationCode}"
+                        pos.betweenStations -> "Between ${pos.lastDepartedStationCode} and ${pos.nextStationCode}"
+                        else -> null
+                    }
+                },
+                lastUpdate = departure.dataFreshness.lastUpdated.toString()
+            ),
             progress = departure.progress,
             track = departure.departure.track,
             trackChange = false,

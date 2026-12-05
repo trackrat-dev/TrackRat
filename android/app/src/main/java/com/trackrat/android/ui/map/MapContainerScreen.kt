@@ -25,6 +25,7 @@ import com.trackrat.android.ui.destinationselection.DestinationSelectionScreen
 import com.trackrat.android.ui.stationselection.StationSelectionScreen
 import com.trackrat.android.ui.trainlist.TrainListScreen
 import com.trackrat.android.ui.traindetail.TrainDetailScreen
+import com.trackrat.android.utils.Constants
 import java.time.LocalDate
 
 /**
@@ -59,7 +60,7 @@ fun MapContainerScreen(
                     // Extract train number from path: trackrat://train/3515
                     val trainNumber = uri.pathSegments.firstOrNull()
                     if (trainNumber != null) {
-                        val today = LocalDate.now().toString()
+                        val today = LocalDate.now(Constants.EASTERN_ZONE).toString()
                         sheetNavController.navigate("train_details/$trainNumber/$today")
                     }
                 }
@@ -193,7 +194,7 @@ fun StationSelectionContent(
                 },
                 onNavigateToTrainDetail = { trainId ->
                     // Navigate to train details by ID
-                    val today = LocalDate.now().toString()
+                    val today = LocalDate.now(Constants.EASTERN_ZONE).toString()
                     sheetNavController.navigate("train_details/$trainId/$today")
                 },
                 onNavigateToProfile = {
@@ -246,7 +247,7 @@ fun StationSelectionContent(
                 },
                 onTrainClicked = { trainId ->
                     // Navigate to train details
-                    val today = LocalDate.now().toString()
+                    val today = LocalDate.now(Constants.EASTERN_ZONE).toString()
                     sheetNavController.navigate(
                         "train_details/$trainId/$today?from=$fromStation&to=$toStation"
                     )
@@ -273,7 +274,7 @@ fun StationSelectionContent(
             )
         ) { backStackEntry ->
             val trainId = backStackEntry.arguments?.getString("trainId") ?: ""
-            val date = backStackEntry.arguments?.getString("date") ?: LocalDate.now().toString()
+            val date = backStackEntry.arguments?.getString("date") ?: LocalDate.now(Constants.EASTERN_ZONE).toString()
             val originCode = backStackEntry.arguments?.getString("from")
             val destinationCode = backStackEntry.arguments?.getString("to")
 

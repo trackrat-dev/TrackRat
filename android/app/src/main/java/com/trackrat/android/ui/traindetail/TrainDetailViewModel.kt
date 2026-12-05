@@ -10,6 +10,7 @@ import com.trackrat.android.data.models.TrainDetailV2
 import com.trackrat.android.data.repository.TrackRatRepository
 import com.trackrat.android.services.TrackingStateRepository
 import com.trackrat.android.services.TrainTrackingService
+import com.trackrat.android.utils.Constants
 import com.trackrat.android.utils.ErrorUtils.shouldStopAutoRefresh
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
@@ -228,7 +229,7 @@ class TrainDetailViewModel @Inject constructor(
      * Get current date as string in API format
      */
     private fun getCurrentDateString(): String {
-        return LocalDate.now().toString() // YYYY-MM-DD format
+        return LocalDate.now(Constants.EASTERN_ZONE).toString() // YYYY-MM-DD format
     }
     
     /**
