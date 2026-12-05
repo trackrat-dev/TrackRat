@@ -365,3 +365,92 @@ class TestAmtrakClient:
             if "error" in entry or "failed" in entry.get("event", "")
         ]
         assert len(error_entries) > 0, f"Expected error-related event in {cap.entries}"
+
+    @pytest.mark.parametrize("empty_payload", [{}, [], None])
+    async def test_empty_payload_raises_and_does_not_cache(self, client, empty_payload):
+        """Empty HTTP 200 payloads must raise AmtrakEmptyFeedError and not cache (#2127)."""
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
+        mock_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=empty_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_session.get.return_value = mock_resp
+        client._session = mock_session
+
+        with pytest.raises(AmtrakEmptyFeedError):
+            await client.get_all_trains()
+
+        assert not client._cache
+        assert client._cache_time is None
+
+    async def test_via_and_brightline_only_payload_raises_and_does_not_cache(
+        self, client
+    ):
+        """A payload with only VIA Rail / Brightline trains has 0 Amtrak trains and must raise (#2127)."""
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
+        via_train = {
+            **AMTRAK_FULL_RESPONSE["2150"][0],
+            "trainNum": "v45",
+            "trainID": "v45-5",
+            "provider": "Via",
+            "providerShort": "VIA",
+        }
+        brightline_train = {
+            **AMTRAK_FULL_RESPONSE["141"][0],
+            "trainNum": "701",
+            "trainID": "701-5",
+            "provider": "Brightline",
+            "providerShort": "BL",
+        }
+
+        mock_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(
+            return_value={"v45": [via_train], "701": [brightline_train]}
+        )
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_session.get.return_value = mock_resp
+        client._session = mock_session
+
+        with pytest.raises(AmtrakEmptyFeedError):
+            await client.get_all_trains()
+
+        assert not client._cache
+        assert client._cache_time is None
+
+    async def test_filters_out_non_amtrak_providers(self, client):
+        """Mixed payloads must drop VIA Rail and Brightline trains (#2127)."""
+        via_train = {
+            **AMTRAK_FULL_RESPONSE["2150"][0],
+            "trainNum": "v45",
+            "trainID": "v45-5",
+            "provider": "Via",
+            "providerShort": "VIA",
+        }
+        brightline_train = {
+            **AMTRAK_FULL_RESPONSE["141"][0],
+            "trainNum": "2150",  # Same train number as an Amtrak train
+            "trainID": "b2150-5",
+            "provider": "Brightline",
+            "providerShort": "BL",
+        }
+        mixed_payload = {
+            "2150": [AMTRAK_FULL_RESPONSE["2150"][0], brightline_train],
+            "v45": [via_train],
+        }
+
+        mock_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=mixed_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_session.get.return_value = mock_resp
+        client._session = mock_session
+
+        result = await client.get_all_trains()
+
+        assert list(result.keys()) == ["2150"]
+        assert len(result["2150"]) == 1
+        assert result["2150"][0].trainID == "2150-5"
+        assert result["2150"][0].provider == "Amtrak"

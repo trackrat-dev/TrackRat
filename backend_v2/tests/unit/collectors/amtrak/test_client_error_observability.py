@@ -124,7 +124,10 @@ class TestParseFailuresAreBounded:
         session.get = AsyncMock(return_value=response)
         client._session = session
 
-        await client.get_all_trains()
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
+        with pytest.raises(AmtrakEmptyFeedError):
+            await client.get_all_trains()
 
         entry = _entry(log_output, "failed_to_parse_train")
         assert (

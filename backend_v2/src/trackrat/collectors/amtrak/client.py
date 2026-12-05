@@ -25,6 +25,16 @@ logger = get_logger(__name__)
 AMTRAK_PARSE_ERROR_MAX_CHARS = 500
 
 
+class AmtrakEmptyFeedError(Exception):
+    """Raised when Amtraker returns an empty payload or zero Amtrak trains.
+
+    Amtraker's /v3/trains endpoint serves Amtrak nationwide 24/7 alongside VIA
+    Rail and Brightline. An empty body or a response containing only
+    VIA/Brightline rows indicates Amtraker's Amtrak scraper returned no data —
+    not that every Amtrak train vanished simultaneously (issue #2127).
+    """
+
+
 class AmtrakClient(BaseClient):
     """Client for interacting with the Amtrak API."""
 
@@ -84,14 +94,19 @@ class AmtrakClient(BaseClient):
 
     @track_api_call(api_name="amtrak", endpoint="all_trains")
     async def get_all_trains(self) -> dict[str, list[AmtrakTrainData]]:
-        """Fetch all active trains from Amtrak API.
+        """Fetch all active Amtrak-operated trains from Amtraker API.
 
         Uses the dateless API endpoint which returns all currently active trains.
         The dated API endpoint has been unreliable, returning empty data even when
-        trains are running.
+        trains are running. Non-Amtrak providers (VIA Rail, Brightline) are
+        filtered out.
 
         Returns:
-            Dictionary mapping train numbers to lists of train data
+            Dictionary mapping train numbers to lists of Amtrak train data
+
+        Raises:
+            AmtrakEmptyFeedError: When Amtraker returns an empty payload or zero
+                Amtrak-operated trains.
         """
         # Check cache first
         if self._is_cache_valid():
@@ -124,21 +139,39 @@ class AmtrakClient(BaseClient):
             raise
 
         # Parse the response into our models
-        if not raw_data:
-            logger.error("no_amtrak_data_received")
-            return {}
+        if not isinstance(raw_data, dict) or not raw_data:
+            logger.error(
+                "no_amtrak_data_received",
+                reason="empty_payload",
+                payload_type=type(raw_data).__name__,
+            )
+            raise AmtrakEmptyFeedError("Amtraker API returned an empty payload")
 
-        parsed_data = {}
+        parsed_data: dict[str, list[AmtrakTrainData]] = {}
+        non_amtrak_count = 0
+        parse_error_count = 0
+
         for train_num, train_list in raw_data.items():
             if not isinstance(train_list, list):
                 continue
 
             parsed_trains = []
             for train_dict in train_list:
+                # Amtraker mixes VIA Rail and Brightline into /v3/trains.
+                # Filter them out before validation so they never mask an empty
+                # Amtrak scrape or collide with Amtrak train numbers (#2127).
+                if (
+                    isinstance(train_dict, dict)
+                    and train_dict.get("provider", "Amtrak") != "Amtrak"
+                ):
+                    non_amtrak_count += 1
+                    continue
+
                 try:
                     train = AmtrakTrainData(**train_dict)
                     parsed_trains.append(train)
                 except Exception as e:
+                    parse_error_count += 1
                     # Pydantic ValidationError stringifies to a multi-line
                     # report that echoes the offending payload, so bound it
                     # the same way the upstream error bodies are (issue #1725).
@@ -154,6 +187,19 @@ class AmtrakClient(BaseClient):
 
             if parsed_trains:
                 parsed_data[train_num] = parsed_trains
+
+        if not parsed_data:
+            logger.error(
+                "no_amtrak_data_received",
+                reason="no_amtrak_trains",
+                raw_keys=len(raw_data),
+                non_amtrak_count=non_amtrak_count,
+                parse_error_count=parse_error_count,
+            )
+            raise AmtrakEmptyFeedError(
+                f"Amtraker payload contained 0 Amtrak trains "
+                f"(non_amtrak={non_amtrak_count}, parse_errors={parse_error_count})"
+            )
 
         # Update cache
         self._cache = parsed_data

@@ -135,6 +135,44 @@ class TestAmtrakDiscoveryCollector:
         ), f"Expected 'amtrak_discovery_failed' event in {cap.entries}"
         assert error_entry["error"] == "API Error"
 
+    async def test_discover_trains_skips_non_amtrak_providers(
+        self, collector, mock_client
+    ):
+        """Non-Amtrak trains (VIA Rail / Brightline) are ignored even if stopping at a hub (#2127)."""
+        amtrak_train = create_amtrak_train_data(
+            train_id="2150-5", train_num="2150", stops_at_nyp=True
+        )
+        via_train = create_amtrak_train_data(
+            train_id="v45-5", train_num="v45", stops_at_nyp=True
+        ).model_copy(update={"provider": "Via", "providerShort": "VIA"})
+        brightline_train = create_amtrak_train_data(
+            train_id="701-5", train_num="701", stops_at_nyp=True
+        ).model_copy(update={"provider": "Brightline", "providerShort": "BL"})
+
+        mock_client.get_all_trains.return_value = {
+            "2150": [amtrak_train],
+            "v45": [via_train],
+            "701": [brightline_train],
+        }
+        collector.client = mock_client
+
+        result = await collector.discover_trains()
+
+        assert result == ["2150-5"]
+
+    async def test_discover_trains_empty_feed_error_returns_empty_list(
+        self, collector, mock_client
+    ):
+        """AmtrakEmptyFeedError from the client results in an empty discovery list (#2127)."""
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
+        mock_client.get_all_trains.side_effect = AmtrakEmptyFeedError("empty")
+        collector.client = mock_client
+
+        result = await collector.discover_trains()
+
+        assert result == []
+
     def test_stops_at_any_hub_true(self, collector):
         """Test _stops_at_any_hub method returns True for trains serving hub stations."""
         train = create_amtrak_train_data(stops_at_nyp=True)

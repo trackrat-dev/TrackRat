@@ -71,6 +71,8 @@ class AmtrakDiscoveryCollector(BaseDiscoveryCollector):
             # Check each train to see if it stops at any discovery hub
             for train_list in all_trains.values():
                 for train in train_list:
+                    if train.provider != "Amtrak":
+                        continue
                     if self._stops_at_any_hub(train):
                         discovered_train_ids.append(train.trainID)
                         discovered_trains.append(train)
