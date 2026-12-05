@@ -57,9 +57,12 @@ class TestDepartureFiltering:
         journey.first_seen_at = now
         journey.update_count = 1
         journey.stops_count = 2
+        journey.car_count = None
+        journey.crowding = None
 
         # Create mock stops
         from_stop = Mock(spec=JourneyStop)
+        from_stop.crowding_forecast = None
         from_stop.station_code = "TR"
         from_stop.station_name = "Trenton"
         from_stop.stop_sequence = 1
@@ -559,8 +562,11 @@ class TestHideDepartedTimeFallback:
         journey.first_seen_at = now - timedelta(minutes=max(2, hours_ago * 60 + 60))
         journey.update_count = 5
         journey.stops_count = 5
+        journey.car_count = None
+        journey.crowding = None
 
         from_stop = Mock(spec=JourneyStop)
+        from_stop.crowding_forecast = None
         from_stop.station_code = "HA"
         from_stop.station_name = "Hamilton"
         from_stop.stop_sequence = 0
