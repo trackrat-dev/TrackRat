@@ -2491,13 +2491,15 @@ export const ALERT_CAPABLE_SYSTEMS: TransitSystem[] = (
 // scope alerts to one line.
 //
 // NJT alerts are parsed from MSG_LINE_SCOPE into our own two-letter codes ("MA"),
-// and SUBWAY route_ids are the line letter/number ("1"), so both match topology.
-// LIRR and MNR do NOT: their alerts carry the raw MTA GTFS route_id ("1", "2",
-// ...) while topology uses "LIRR-BB" / "MNR-HUD", so filtering by line code
-// there would match nothing and silently hide every route-scoped alert, leaving
-// only system-wide ones. Those systems intentionally stay unscoped (showing all
-// of the system's alerts) until a code -> GTFS route_id map exists (issue #1625).
-export const LINE_SCOPED_ALERT_SYSTEMS: TransitSystem[] = ['NJT', 'SUBWAY'];
+// SUBWAY route_ids are the line letter/number ("1"), and SEPTA alerts are
+// remapped by the backend into our line codes ("SEPTA-TRE", "SEPTA-L1"), so all
+// four match topology and train line codes. LIRR and MNR do NOT: their alerts
+// carry the raw MTA GTFS route_id ("1", "2", ...) while topology and trains use
+// "LIRR-BB" / "MNR-HUD", so filtering by line code there would match nothing and
+// silently hide every route-scoped alert, leaving only system-wide ones. Those
+// systems intentionally stay unscoped (showing all of the system's alerts) until
+// a code -> GTFS route_id map exists (issues #1625, #2097).
+export const LINE_SCOPED_ALERT_SYSTEMS: TransitSystem[] = ['NJT', 'SUBWAY', 'SEPTA_RR', 'SEPTA_METRO'];
 
 // Aliases for codes that share a physical station with another system's code.
 // The duplicate entry is hidden from the picker, but route data and shareable
