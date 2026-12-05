@@ -36,6 +36,7 @@ from trackrat.models.database import (
     RouteAlertSubscription,
     ServiceAlert,
     TrainJourney,
+    load_journey_stops,
 )
 from trackrat.services.apns import ApnsSendResult, SimpleAPNSService
 from trackrat.services.congestion_types import (
@@ -698,7 +699,7 @@ async def _query_journeys_for_subscription(
         # Station-pair mode: match origin/destination or journey stops
         # Eagerly load stops so _is_significantly_delayed can check
         # arrival delay at the destination station.
-        eager_opts = [selectinload(TrainJourney.stops)]
+        eager_opts = [load_journey_stops(today)]
         from_codes = expand_station_codes(sub.from_station_code)
         to_codes = expand_station_codes(sub.to_station_code)
 
@@ -725,11 +726,14 @@ async def _query_journeys_for_subscription(
                 to_stop,
                 and_(
                     from_stop.c.journey_id == to_stop.c.journey_id,
+                    from_stop.c.journey_date == to_stop.c.journey_date,
                     from_stop.c.stop_sequence < to_stop.c.stop_sequence,
                 ),
             )
             .where(
                 and_(
+                    from_stop.c.journey_date == today,
+                    to_stop.c.journey_date == today,
                     from_stop.c.station_code.in_(from_codes),
                     to_stop.c.station_code.in_(to_codes),
                     from_stop.c.stop_sequence.isnot(None),

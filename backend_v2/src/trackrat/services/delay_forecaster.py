@@ -431,7 +431,9 @@ class DelayForecaster:
         data_source: str,
     ) -> DelayStats | None:
         """Get delay stats for a specific train ID at a specific stop."""
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
         cols = self._delay_stats_columns(
             JourneyStop.actual_departure,
             JourneyStop.scheduled_departure,
@@ -441,13 +443,21 @@ class DelayForecaster:
         query = (
             select(*cols)
             .select_from(JourneyStop)
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.train_id == train_id,
                     TrainJourney.data_source == data_source,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                 )
             )
         )
@@ -463,7 +473,9 @@ class DelayForecaster:
         data_source: str,
     ) -> DelayStats | None:
         """Get delay stats for a line code at a specific stop."""
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
         cols = self._delay_stats_columns(
             JourneyStop.actual_departure,
             JourneyStop.scheduled_departure,
@@ -473,13 +485,21 @@ class DelayForecaster:
         query = (
             select(*cols)
             .select_from(JourneyStop)
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.line_code == line_code,
                     TrainJourney.data_source == data_source,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                 )
             )
         )
@@ -494,7 +514,9 @@ class DelayForecaster:
         data_source: str,
     ) -> DelayStats | None:
         """Get delay stats for a data source at a specific stop."""
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
         cols = self._delay_stats_columns(
             JourneyStop.actual_departure,
             JourneyStop.scheduled_departure,
@@ -504,12 +526,20 @@ class DelayForecaster:
         query = (
             select(*cols)
             .select_from(JourneyStop)
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.data_source == data_source,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                 )
             )
         )
@@ -532,28 +562,31 @@ class DelayForecaster:
         """
         Get adjustment multiplier based on hour and day of week.
 
-        Compares delay rate at this hour/day vs overall average.
+        Compares delay rate at this hour/day vs overall average in a single pass.
         Returns multiplier > 1.0 if delays are more common at this time.
         """
-        cutoff_date = now_et().date() - timedelta(
-            days=90
-        )  # Use 90 days for time patterns
+        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
 
-        # Get overall delay rate
-        overall_query = select(
+        delayed_filter = and_(
+            TrainJourney.is_cancelled.is_not(True),
+            TrainJourney.actual_departure.is_not(None),
+            TrainJourney.scheduled_departure.is_not(None),
+            func.extract("epoch", TrainJourney.actual_departure)
+            - func.extract("epoch", TrainJourney.scheduled_departure)
+            > ON_TIME_THRESHOLD * 60,
+        )
+        hourday_filter = and_(
+            func.extract("hour", TrainJourney.scheduled_departure) == hour,
+            func.extract("isodow", TrainJourney.scheduled_departure) == day_of_week,
+        )
+
+        query = select(
             func.count(TrainJourney.id).label("total"),
+            func.count(TrainJourney.id).filter(delayed_filter).label("delayed"),
+            func.count(TrainJourney.id).filter(hourday_filter).label("hourday_total"),
             func.count(TrainJourney.id)
-            .filter(
-                and_(
-                    TrainJourney.is_cancelled.is_not(True),
-                    TrainJourney.actual_departure.is_not(None),
-                    TrainJourney.scheduled_departure.is_not(None),
-                    func.extract("epoch", TrainJourney.actual_departure)
-                    - func.extract("epoch", TrainJourney.scheduled_departure)
-                    > ON_TIME_THRESHOLD * 60,
-                )
-            )
-            .label("delayed"),
+            .filter(and_(hourday_filter, delayed_filter))
+            .label("hourday_delayed"),
         ).where(
             and_(
                 TrainJourney.origin_station_code == station_code,
@@ -562,46 +595,14 @@ class DelayForecaster:
             )
         )
 
-        overall_result = await db.execute(overall_query)
-        overall_row = overall_result.one_or_none()
+        result = await db.execute(query)
+        row = result.one_or_none()
 
-        if not overall_row or overall_row.total < 100:
+        if not row or row.total < 100 or row.hourday_total < 20:
             return 1.0
 
-        overall_delay_rate = overall_row.delayed / overall_row.total
-
-        # Get delay rate at this hour/day
-        hourday_query = select(
-            func.count(TrainJourney.id).label("total"),
-            func.count(TrainJourney.id)
-            .filter(
-                and_(
-                    TrainJourney.is_cancelled.is_not(True),
-                    TrainJourney.actual_departure.is_not(None),
-                    TrainJourney.scheduled_departure.is_not(None),
-                    func.extract("epoch", TrainJourney.actual_departure)
-                    - func.extract("epoch", TrainJourney.scheduled_departure)
-                    > ON_TIME_THRESHOLD * 60,
-                )
-            )
-            .label("delayed"),
-        ).where(
-            and_(
-                TrainJourney.origin_station_code == station_code,
-                TrainJourney.data_source == data_source,
-                TrainJourney.journey_date >= cutoff_date,
-                func.extract("hour", TrainJourney.scheduled_departure) == hour,
-                func.extract("isodow", TrainJourney.scheduled_departure) == day_of_week,
-            )
-        )
-
-        hourday_result = await db.execute(hourday_query)
-        hourday_row = hourday_result.one_or_none()
-
-        if not hourday_row or hourday_row.total < 20:
-            return 1.0
-
-        hourday_delay_rate = hourday_row.delayed / hourday_row.total
+        overall_delay_rate = row.delayed / row.total
+        hourday_delay_rate = row.hourday_delayed / row.hourday_total
 
         # Calculate adjustment (cap at 2.0 to prevent extreme values)
         if overall_delay_rate > 0:
