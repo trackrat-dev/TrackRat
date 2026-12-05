@@ -6,9 +6,8 @@ WORKDIR /build
 # Copy dependency files
 COPY pyproject.toml poetry.lock README.md ./
 
-# Install poetry and export dependencies to requirements.txt
-RUN pip install --no-cache-dir poetry-plugin-export && \
-    pip install --no-cache-dir poetry && \
+# Install poetry (pinned to match poetry.lock and CI) and export dependencies
+RUN pip install --no-cache-dir poetry==2.5.1 poetry-plugin-export && \
     poetry export -f requirements.txt --output requirements.txt --without-hashes --only main
 
 # Runtime stage - using Debian slim for better compatibility with ML libraries
