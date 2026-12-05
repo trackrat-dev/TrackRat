@@ -27,6 +27,7 @@ from trackrat.collectors.path.segment_times import (
     clear_cache as clear_path_segment_times,
 )
 from trackrat.config.stations import (
+    data_sources_for_station,
     expand_station_codes,
     get_bart_route_info,
     get_lirr_route_info,
@@ -2254,12 +2255,18 @@ class GTFSService:
             "SEPTA_METRO",
         ]
 
-        # Filter to requested sources if specified
+        # Filter to requested sources if specified, then prune to sources that
+        # serve from_station (and to_station when provided) so unscoped boards
+        # don't fan out across non-serving systems (issue #2084).
         sources_to_query = (
             [s for s in all_source_names if s in data_sources]
             if data_sources
             else all_source_names
         )
+        serving_sources = data_sources_for_station(from_station)
+        if to_station:
+            serving_sources = serving_sources & data_sources_for_station(to_station)
+        sources_to_query = [s for s in sources_to_query if s in serving_sources]
 
         # Get active service IDs only for requested sources
         all_services: dict[str, set[str]] = {}
@@ -2341,18 +2348,23 @@ class GTFSService:
             else None
         )
         later_stop = aliased(GTFSStopTime)
+        to_codes = expand_station_codes(to_station) if to_station else None
+        later_stop_conditions = [
+            later_stop.trip_id == GTFSStopTime.trip_id,
+            later_stop.stop_sequence > GTFSStopTime.stop_sequence,
+        ]
+        if to_codes is not None:
+            later_stop_conditions.append(later_stop.station_code.in_(to_codes))
         where_clauses = [
             GTFSTrip.data_source == data_source,
             GTFSTrip.service_id.in_(service_ids),
             GTFSStopTime.station_code.in_(expand_station_codes(from_station)),
-            # A trip's last stop is where it arrives and terminates, not a
-            # departure (issue #1882). Filtered in SQL so terminating trips
-            # can't consume the row cap below at terminals (GCT, Hoboken,
-            # SEPTA's Center City handover stations).
-            exists().where(
-                later_stop.trip_id == GTFSStopTime.trip_id,
-                later_stop.stop_sequence > GTFSStopTime.stop_sequence,
-            ),
+            # Without to_station: a trip's last stop is where it terminates, not
+            # a departure (issue #1882). With to_station: requiring a later stop
+            # at to_codes both excludes terminating trips and keeps non-matching
+            # branches at hubs (NY, GCT, JAM, S127) from consuming the 250-row
+            # cap before Python filters to_station (issue #2084).
+            exists().where(*later_stop_conditions),
         ]
         if time_from_cutoff is not None:
             where_clauses.append(GTFSStopTime.departure_time >= time_from_cutoff)
@@ -2415,7 +2427,7 @@ class GTFSService:
 
         # Pre-fetch destination station data in one query to avoid N+1 problem
         to_station_data: dict[int, list[tuple[str | None, str | None, int, str]]] = {}
-        if to_station and trips_data:
+        if to_codes is not None and trips_data:
             trip_ids = [row[0] for row in trips_data]
             dest_result = await db.execute(
                 select(
@@ -2427,7 +2439,7 @@ class GTFSService:
                 ).where(
                     and_(
                         GTFSStopTime.trip_id.in_(trip_ids),
-                        GTFSStopTime.station_code.in_(expand_station_codes(to_station)),
+                        GTFSStopTime.station_code.in_(to_codes),
                     )
                 )
             )
