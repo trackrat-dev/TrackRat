@@ -88,6 +88,11 @@ class TrainJourney(Base):
     discovery_track = Column(String(5))
     discovery_station_code = Column(String(10))
 
+    # Crowding (services/crowding.py): cars in the train, and the latest live
+    # reading {"observed_at", "level", "quieter_section"}
+    car_count = Column(Integer)
+    crowding = Column(JSON)
+
     # Relationships — use lazy="raise_on_sql" to prevent accidental lazy loads
     # in async context, which cause greenlet_spawn errors (sqlalche.me/e/20/xd2s).
     # All access must use explicit eager loading (selectinload) or direct queries.
@@ -248,6 +253,11 @@ class JourneyStop(Base):
     # Stop characteristics
     pickup_only = Column(Boolean, default=False, nullable=False)
     dropoff_only = Column(Boolean, default=False, nullable=False)
+
+    # Crowding levels (services/crowding.py): the agency's forecast at this
+    # stop, and the train's level just after it left this stop
+    crowding_forecast = Column(String(15))
+    crowding_observed = Column(String(15))
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(

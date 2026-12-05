@@ -31,6 +31,7 @@ from trackrat.collectors.septa_metro.collector import SeptaMetroCollector
 from trackrat.collectors.septa_rr.collector import SeptaRailCollector
 from trackrat.collectors.service_alerts import collect_service_alerts
 from trackrat.collectors.subway.collector import SubwayCollector
+from trackrat.collectors.traintime import TrainTimeCollector
 from trackrat.collectors.wmata.collector import WMATACollector
 from trackrat.db.engine import (
     _is_postgresql_concurrency_error,
@@ -322,6 +323,19 @@ class SchedulerService:
             ),
             id="septa_metro_collection",
             name="SEPTA Metro Collection",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=120,
+        )
+
+        self.scheduler.add_job(
+            self.run_traintime_collection,
+            # Starts after the LIRR/MNR collectors have created today's journeys.
+            trigger=IntervalTrigger(
+                minutes=2, start_date=now + timedelta(seconds=300), jitter=30
+            ),
+            id="traintime_collection",
+            name="TrainTime Crowding Collection",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=120,
@@ -1169,6 +1183,32 @@ class SchedulerService:
             )
             if not executed:
                 logger.debug("septa_rr_collection_skipped_still_fresh")
+
+    async def run_traintime_collection(self) -> None:
+        """Collect Metro-North and LIRR crowding and car counts from TrainTime."""
+        if all(self.settings.is_data_source_disabled(s) for s in ("MNR", "LIRR")):
+            return
+        task_id = f"traintime_collection_{now_et().isoformat()}"
+
+        async def do_traintime_collection_work() -> dict[str, Any]:
+            task = asyncio.current_task()
+            if task:
+                self._running_tasks[task_id] = task
+            try:
+                return await TrainTimeCollector().run()
+            finally:
+                self._running_tasks.pop(task_id, None)
+
+        async with get_session() as db:
+            executed = await run_with_freshness_check(
+                db=db,
+                task_name="traintime_collection",
+                minimum_interval_seconds=calculate_safe_interval(2),
+                task_func=do_traintime_collection_work,
+                timeout_seconds=calculate_task_timeout(2),
+            )
+            if not executed:
+                logger.debug("traintime_collection_skipped_still_fresh")
 
     async def run_septa_metro_collection(self) -> None:
         """Run unified SEPTA Metro collection (subway + trolley)."""
