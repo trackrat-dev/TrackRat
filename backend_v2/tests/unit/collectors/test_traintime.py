@@ -71,6 +71,7 @@ class _Journey:
 
     def __init__(self, **values: Any) -> None:
         self.id = values.get("id", 1)
+        self.train_id = values.get("train_id")
         self.data_source = values.get("data_source", "LIRR")
         self.scheduled_departure = values.get("scheduled_departure")
         self.scheduled_arrival = values.get("scheduled_arrival")
@@ -212,6 +213,62 @@ class TestMatchJourneys:
         matched, outcomes = match_journeys([_run("mnr_1582")], journeys)
         assert matched == {}
         assert outcomes == {"MNR_ambiguous": 1}
+
+    def test_train_number_settles_trains_a_minute_apart(self) -> None:
+        # Staging, 2026-12-05: M8819 (GCT 10:56 -> 12:58) and M3527 (10:57 ->
+        # 12:57) each fit both runs' times, so neither got crowding. Here 1582
+        # (20:07 -> 22:06) and 1584 (20:08 -> 22:05) are the same shape.
+        run_1582 = _run("mnr_1582")
+        run_1584 = _run("mnr_1582")
+        run_1584["train_id"] = "MNR_2026-12-04_1584"
+        run_1584["train_num"] = "1584"
+        run_1584["details"]["stops"][0]["sched_time"] = int(_et(20, 8).timestamp())
+        run_1584["details"]["stops"][-1]["sched_time"] = int(_et(22, 5).timestamp())
+        journeys = [
+            _Journey(
+                id=8,
+                train_id="M1582",
+                data_source="MNR",
+                scheduled_departure=_et(20, 7),
+                scheduled_arrival=_et(22, 6),
+            ),
+            _Journey(
+                id=9,
+                train_id="M1584",
+                data_source="MNR",
+                scheduled_departure=_et(20, 8),
+                scheduled_arrival=_et(22, 5),
+            ),
+        ]
+        matched, outcomes = match_journeys([run_1582, run_1584], journeys)
+        print(f"matched={ {k: v['train_num'] for k, v in matched.items()} } {outcomes}")
+        assert {k: v["train_num"] for k, v in matched.items()} == {
+            8: "1582",
+            9: "1584",
+        }
+        assert outcomes == {"MNR_matched": 2}
+
+    def test_train_number_outranks_a_known_terminal_arrival(self) -> None:
+        # 1582's own journey has no terminal arrival yet; the other train's does.
+        journeys = [
+            _Journey(
+                id=8,
+                train_id="M1582",
+                data_source="MNR",
+                scheduled_departure=_et(20, 7),
+            ),
+            _Journey(
+                id=9,
+                train_id="M1584",
+                data_source="MNR",
+                scheduled_departure=_et(20, 8),
+                scheduled_arrival=_et(22, 6),
+            ),
+        ]
+        matched, outcomes = match_journeys([_run("mnr_1582")], journeys)
+        print(f"matched={list(matched)} {outcomes}")
+        assert list(matched) == [8]
+        assert outcomes == {"MNR_matched": 1}
 
     def test_adjacent_departure_with_different_arrival_does_not_overwrite_match(
         self,
