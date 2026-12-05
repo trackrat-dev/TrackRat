@@ -1024,21 +1024,25 @@ class TestSubwayFeedResilience:
 
         result = await collector.collect(mock_session)
 
-        # The N train should NOT be expired since NQRW feed failed
+        # The N train should NOT be expired or accrue a strike since NQRW feed failed
         assert (
             stale_journey.is_expired is False
         ), "Journey from failed feed should NOT be expired"
+        assert (
+            stale_journey.api_error_count == 0
+        ), "Journey from failed feed should NOT accrue an omission strike"
         assert result["expired"] == 0
 
     @pytest.mark.asyncio
     async def test_expiration_applied_for_succeeded_feed(
         self, collector, mock_client, mock_session
     ):
-        """Trains from a succeeded feed that are missing SHOULD be expired.
+        """Recently active trains missing from a succeeded feed expire on 2nd miss.
 
-        Scenario: 1234567S feed succeeds, a route 1 train is not in the
-        current arrivals and was recently active. It should be expired
-        (full-replacement semantics).
+        Scenario: 1234567S feed succeeds, a route 1 train is missing from two
+        consecutive snapshots while within _REPLACEMENT_WINDOW. The first miss
+        accrues a strike without expiring (preventing single-flicker blackouts,
+        issue #2130); the second consecutive miss expires it.
         """
         now = datetime.now(UTC)
 
@@ -1081,10 +1085,8 @@ class TestSubwayFeedResilience:
         # Recently active: 2 minutes ago (within 30-min replacement window)
         stale_journey.last_updated_at = now - timedelta(minutes=2)
 
-        # collect() now runs two session.execute queries that iterate
-        # .scalars(): a bulk-load for existing journeys (new in A.1 perf
-        # fix) and the stale-expiration query. Use a list so each call
-        # gets a fresh iterator.
+        # collect() runs two session.execute queries that iterate .scalars():
+        # bulk-load for existing journeys and stale-expiration query.
         mock_stale_result = MagicMock()
         mock_stale_result.scalars.return_value = [stale_journey]
         # No recorded live estimate, so expire_unseen_journey expires without
@@ -1093,13 +1095,74 @@ class TestSubwayFeedResilience:
         mock_stale_result.one.return_value = (None, None, None)
         mock_session.execute.return_value = mock_stale_result
 
-        result = await collector.collect(mock_session)
+        first = await collector.collect(mock_session)
+        assert (
+            stale_journey.is_expired is False
+        ), "Single missed snapshot must not expire a recently active journey"
+        assert stale_journey.api_error_count == 1
+        assert first["expired"] == 0
 
-        # The route-1 train SHOULD be expired since 1234567S feed succeeded
+        second = await collector.collect(mock_session)
         assert (
             stale_journey.is_expired is True
-        ), "Journey from succeeded feed should be expired when missing from feed"
-        assert result["expired"] == 1
+        ), "Second consecutive missed snapshot should expire the journey"
+        assert stale_journey.api_error_count == 2
+        assert second["expired"] == 1
+
+    @pytest.mark.asyncio
+    async def test_stale_journey_outside_replacement_window_requires_three_misses(
+        self, collector, mock_client, mock_session
+    ):
+        """Journeys outside _REPLACEMENT_WINDOW keep the 3-strike threshold."""
+        now = datetime.now(UTC)
+
+        arrivals = [
+            SubwayArrival(
+                station_code="SA41",
+                gtfs_stop_id="A41S",
+                trip_id="trip_A",
+                route_id="A",
+                direction_id=1,
+                headsign=None,
+                arrival_time=now,
+                departure_time=None,
+                delay_seconds=0,
+                track=None,
+                nyct_train_id="05 0500+ FAR",
+                is_assigned=True,
+            ),
+        ]
+        mock_client.get_all_arrivals.return_value = (arrivals, {"1234567S", "ACE"})
+
+        async def mock_process_trip(session, trip_id, trip_arrivals, existing):
+            return "discovered", 300
+
+        collector._process_trip = mock_process_trip
+
+        old_journey = MagicMock(spec=TrainJourney)
+        old_journey.id = 401
+        old_journey.line_code = "1"
+        old_journey.is_expired = False
+        old_journey.is_completed = False
+        old_journey.is_cancelled = False
+        old_journey.api_error_count = 0
+        old_journey.last_updated_at = now - timedelta(minutes=45)
+
+        mock_stale_result = MagicMock()
+        mock_stale_result.scalars.return_value = [old_journey]
+        mock_stale_result.one.return_value = (None, None, None)
+        mock_session.execute.return_value = mock_stale_result
+
+        for expected_strikes in (1, 2):
+            res = await collector.collect(mock_session)
+            assert old_journey.api_error_count == expected_strikes
+            assert old_journey.is_expired is False
+            assert res["expired"] == 0
+
+        third = await collector.collect(mock_session)
+        assert old_journey.api_error_count == 3
+        assert old_journey.is_expired is True
+        assert third["expired"] == 1
 
     def test_route_to_feed_mapping_coverage(self):
         """Verify _ROUTE_TO_FEED covers all commonly used subway routes."""
@@ -2093,18 +2156,18 @@ class TestSubwaySyntheticOriginRealDatabase:
 
 
 class TestSubwayReappearingTripRealDatabase:
-    """Issue #1982 — a trip NYCT drops for one snapshot must come back.
+    """Issues #1982 & #2130 — Subway snapshot-omission expiry & recovery.
 
-    The full-replacement pass expires any OBSERVED journey missing from a
-    single snapshot. NYCT routinely drops a not-yet-assigned trip at its
-    origin terminal and re-adds it a cycle later; before the fix the update
-    branch refreshed that row but left ``is_expired=True``, and
-    ``DepartureService`` excludes expired rows, so the train stayed off every
-    board for the rest of its run while its neighbours showed as OBSERVED.
+    NYCT routinely drops a not-yet-assigned trip at its origin terminal for a
+    single snapshot and re-adds it a cycle later. Requiring 2 consecutive missed
+    snapshots before expiring a recently active journey prevents a single drop
+    from blacking out an imminent departure for a full 4-minute poll cycle
+    (#2130), while trips that do expire after 2 consecutive misses are unexpired
+    when they reappear (#1982).
 
-    Runs three real ``collect()`` cycles against PostgreSQL. Only the MTA feed
-    fetch is substituted (it is the network boundary); the collector, the
-    GTFS service, the expiry pass and the persisted rows are all real.
+    Runs real ``collect()`` cycles against PostgreSQL. Only the MTA feed fetch
+    is substituted (it is the network boundary); the collector, the GTFS
+    service, the expiry pass and the persisted rows are all real.
     """
 
     @staticmethod
@@ -2112,6 +2175,44 @@ class TestSubwayReappearingTripRealDatabase:
         return [
             a.model_copy(update={"trip_id": trip_id})
             for a in _northbound_1_train(first_stop_minutes_out=2)
+        ]
+
+    @staticmethod
+    def _origin_terminal_trip(
+        trip_id: str, minutes_until_departure: int = 3
+    ) -> list[SubwayArrival]:
+        """A northbound 1 trip waiting to depart its South Ferry origin terminal."""
+        now = datetime.now(UTC)
+        origin_dep = now + timedelta(minutes=minutes_until_departure)
+        return [
+            SubwayArrival(
+                station_code="S142",  # South Ferry (origin terminal)
+                gtfs_stop_id="142N",
+                trip_id=trip_id,
+                route_id="1",
+                direction_id=0,
+                headsign=None,
+                arrival_time=origin_dep,
+                departure_time=origin_dep,
+                delay_seconds=0,
+                track="1",
+                nyct_train_id=None,
+                is_assigned=False,
+            ),
+            SubwayArrival(
+                station_code="S101",  # Van Cortlandt Park-242 St
+                gtfs_stop_id="101N",
+                trip_id=trip_id,
+                route_id="1",
+                direction_id=0,
+                headsign=None,
+                arrival_time=origin_dep + timedelta(minutes=55),
+                departure_time=None,
+                delay_seconds=0,
+                track="1",
+                nyct_train_id=None,
+                is_assigned=False,
+            ),
         ]
 
     @staticmethod
@@ -2126,11 +2227,81 @@ class TestSubwayReappearingTripRealDatabase:
         ).scalar_one()
 
     @pytest.mark.asyncio
+    async def test_single_missed_snapshot_keeps_imminent_origin_trip_live(
+        self, db_session
+    ):
+        """Issue #2130: a single missed snapshot at an origin terminal inside
+        T-5 min must not expire the journey or black out the departure board,
+        and reobservation resets the strike counter so later non-consecutive
+        flickers do not accumulate to expiry."""
+        flapping, steady = "091200_1..N03R", "091500_1..N03R"
+        client = AsyncMock(spec=SubwayClient)
+        client.get_all_arrivals.side_effect = [
+            (
+                self._origin_terminal_trip(flapping)
+                + self._origin_terminal_trip(steady, minutes_until_departure=10),
+                {"1234567S"},
+            ),
+            # Cycle 2: flapping flickers out for one poll
+            (
+                self._origin_terminal_trip(steady, minutes_until_departure=10),
+                {"1234567S"},
+            ),
+            # Cycle 3: flapping returns
+            (
+                self._origin_terminal_trip(flapping)
+                + self._origin_terminal_trip(steady, minutes_until_departure=10),
+                {"1234567S"},
+            ),
+            # Cycle 4: second non-consecutive flicker must also survive
+            (
+                self._origin_terminal_trip(steady, minutes_until_departure=10),
+                {"1234567S"},
+            ),
+        ]
+        collector = SubwayCollector(client=client)
+
+        first = await collector.collect(db_session)
+        assert first["discovered"] == 2
+
+        second = await collector.collect(db_session)
+        after_first_miss = await self._journey(db_session, flapping)
+        print(
+            f"after 1st miss: stats={second} is_expired={after_first_miss.is_expired} "
+            f"api_error_count={after_first_miss.api_error_count}"
+        )
+        assert second["expired"] == 0, f"Single miss must not expire: {second}"
+        assert after_first_miss.is_expired is False
+        assert after_first_miss.api_error_count == 1
+
+        third = await collector.collect(db_session)
+        after_return = await self._journey(db_session, flapping)
+        print(
+            f"after return: stats={third} is_expired={after_return.is_expired} "
+            f"api_error_count={after_return.api_error_count}"
+        )
+        assert third["updated"] == 2 and third["discovered"] == 0
+        assert after_return.is_expired is False
+        assert after_return.api_error_count == 0
+
+        fourth = await collector.collect(db_session)
+        after_nonconsecutive_miss = await self._journey(db_session, flapping)
+        print(
+            f"after non-consecutive miss: stats={fourth} "
+            f"is_expired={after_nonconsecutive_miss.is_expired} "
+            f"api_error_count={after_nonconsecutive_miss.api_error_count}"
+        )
+        assert fourth["expired"] == 0
+        assert after_nonconsecutive_miss.is_expired is False
+        assert after_nonconsecutive_miss.api_error_count == 1
+
+    @pytest.mark.asyncio
     async def test_trip_back_in_feed_is_unexpired(self, db_session):
         flapping, steady = "091150_1..N03R", "091400_1..N03R"
         client = AsyncMock(spec=SubwayClient)
         client.get_all_arrivals.side_effect = [
             (self._trip(flapping) + self._trip(steady), {"1234567S"}),
+            (self._trip(steady), {"1234567S"}),
             (self._trip(steady), {"1234567S"}),
             (self._trip(flapping) + self._trip(steady), {"1234567S"}),
         ]
@@ -2142,25 +2313,33 @@ class TestSubwayReappearingTripRealDatabase:
 
         second = await collector.collect(db_session)
         print(f"cycle 2 stats: {second}")
-        dropped = await self._journey(db_session, flapping)
-        print(
-            f"after drop: is_expired={dropped.is_expired} "
-            f"api_error_count={dropped.api_error_count}"
-        )
-        assert second["expired"] == 1, f"Only the dropped trip expires: {second}"
-        assert dropped.is_expired is True, "Precondition: one missed snapshot expires"
-        update_count_when_expired = dropped.update_count
+        after_one_miss = await self._journey(db_session, flapping)
+        assert second["expired"] == 0, f"Single miss must not expire: {second}"
+        assert after_one_miss.is_expired is False
+        assert after_one_miss.api_error_count == 1
 
         third = await collector.collect(db_session)
         print(f"cycle 3 stats: {third}")
+        dropped = await self._journey(db_session, flapping)
+        print(
+            f"after 2nd drop: is_expired={dropped.is_expired} "
+            f"api_error_count={dropped.api_error_count}"
+        )
+        assert third["expired"] == 1, f"Only the dropped trip expires: {third}"
+        assert dropped.is_expired is True, "Precondition: 2 consecutive misses expire"
+        assert dropped.api_error_count == 2
+        update_count_when_expired = dropped.update_count
+
+        fourth = await collector.collect(db_session)
+        print(f"cycle 4 stats: {fourth}")
         back = await self._journey(db_session, flapping)
         print(
             f"after return: is_expired={back.is_expired} "
             f"api_error_count={back.api_error_count} update_count={back.update_count}"
         )
-        assert third["updated"] == 2 and third["discovered"] == 0, (
+        assert fourth["updated"] == 2 and fourth["discovered"] == 0, (
             "The returning trip must reuse its existing row, not create a "
-            f"second one: {third}"
+            f"second one: {fourth}"
         )
         assert back.update_count == update_count_when_expired + 1
         assert back.is_expired is False, (
@@ -2173,6 +2352,57 @@ class TestSubwayReappearingTripRealDatabase:
         )
         steady_journey = await self._journey(db_session, "091400_1..N03R")
         assert steady_journey.is_expired is False
+
+    @pytest.mark.asyncio
+    async def test_failed_feed_does_not_accrue_second_strike(self, db_session):
+        """A feed failure between misses must not push a 1-strike journey to
+        expiry; only succeeded snapshots count toward the 2-strike threshold."""
+        flapping, steady = "091250_1..N03R", "091550_1..N03R"
+        ace_arrival = SubwayArrival(
+            station_code="SA41",
+            gtfs_stop_id="A41S",
+            trip_id="091600_A..S01R",
+            route_id="A",
+            direction_id=1,
+            headsign=None,
+            arrival_time=datetime.now(UTC) + timedelta(minutes=5),
+            departure_time=None,
+            delay_seconds=0,
+            track=None,
+            nyct_train_id="05 0500+ FAR",
+            is_assigned=True,
+        )
+        client = AsyncMock(spec=SubwayClient)
+        client.get_all_arrivals.side_effect = [
+            (self._trip(flapping) + self._trip(steady), {"1234567S"}),
+            # Miss 1 on succeeded 1234567S feed
+            (self._trip(steady), {"1234567S"}),
+            # 1234567S feed fails (only ACE succeeds) — must NOT add strike 2
+            ([ace_arrival], {"ACE"}),
+            # 1234567S feed succeeds again, flapping still absent -> expires
+            (self._trip(steady), {"1234567S"}),
+        ]
+        collector = SubwayCollector(client=client)
+
+        await collector.collect(db_session)
+
+        miss1 = await collector.collect(db_session)
+        j1 = await self._journey(db_session, flapping)
+        assert miss1["expired"] == 0
+        assert j1.api_error_count == 1
+        assert j1.is_expired is False
+
+        failed_feed = await collector.collect(db_session)
+        j2 = await self._journey(db_session, flapping)
+        assert failed_feed["expired"] == 0
+        assert j2.api_error_count == 1
+        assert j2.is_expired is False
+
+        miss2 = await collector.collect(db_session)
+        j3 = await self._journey(db_session, flapping)
+        assert miss2["expired"] == 1
+        assert j3.api_error_count == 2
+        assert j3.is_expired is True
 
     @pytest.mark.asyncio
     async def test_strike_counter_resets_on_reobservation(self, db_session):

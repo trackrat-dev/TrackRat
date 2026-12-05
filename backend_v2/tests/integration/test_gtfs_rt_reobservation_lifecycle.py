@@ -546,9 +546,11 @@ class TestSubwayJITReobservationLifecycle:
         client.arrivals = _subway_trip(target) + _subway_trip(steady)
         await collector.collect(db_session)
 
-        # Subway expires on the first missed snapshot when its feed group succeeded
+        # Subway expires on the second consecutive missed snapshot when its
+        # feed group succeeded (#2130)
         client.arrivals = _subway_trip(steady)
-        await collector.collect(db_session)
+        for _ in range(2):
+            await collector.collect(db_session)
         expired_row = await _fetch_journey(db_session, "SUBWAY", tid)
         print(
             f"Subway expired mid-route: expired={expired_row.is_expired} "
