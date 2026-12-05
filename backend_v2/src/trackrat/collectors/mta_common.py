@@ -607,7 +607,13 @@ def update_stop_departure_status(stops: list[JourneyStop], now: datetime) -> Non
 def update_journey_metadata(
     journey: TrainJourney, now: datetime, stops: list[JourneyStop] | None = None
 ) -> None:
-    """Update journey freshness tracking fields.
+    """Update journey freshness tracking fields on real-time observation.
+
+    Every GTFS-RT collector calls this on both periodic feed updates and JIT
+    refreshes. Reobserving a live (non-completed, non-cancelled) journey clears
+    transient omission expiry and resets ``api_error_count`` so non-consecutive
+    feed blips cannot accumulate to 3 strikes and permanently hide a running
+    train (issues #1489, #1982, #2088). Completed and cancelled rows stay final.
 
     Args:
         journey: The journey to update.
@@ -616,6 +622,9 @@ def update_journey_metadata(
     """
     journey.last_updated_at = now
     journey.update_count = (journey.update_count or 0) + 1
+    if journey.is_completed is not True and journey.is_cancelled is not True:
+        journey.is_expired = False
+        journey.api_error_count = 0
     if stops is not None:
         journey.stops_count = len(stops)
 
