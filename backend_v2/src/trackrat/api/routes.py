@@ -273,6 +273,7 @@ async def compute_route_history(
         to_codes,
         hours,
         now,
+        days=days,
         line_codes=line_codes,
     )
 
@@ -368,34 +369,55 @@ async def _calculate_route_stats_sql(
     # destination stop (the normal case) or a cancelled journey whose stop
     # list never finished backfilling (origin-only allowed so disruptions
     # still register in cancellation_rate).
-    route_journeys_cte = f"""
-        SELECT tj.id AS journey_id, tj.is_cancelled
-        FROM train_journeys tj
-        WHERE tj.data_source = :data_source
+    # Split into two mutually exclusive UNION ALL branches so Postgres flattens
+    # each EXISTS into a Semi-Join instead of running a correlated SubPlan per
+    # train_journeys row (issue #2090; an OR around EXISTS blocks pull-up).
+    journey_where = f"""
+        tj.data_source = :data_source
           AND tj.journey_date >= :start_date
           AND tj.journey_date <= :end_date
           {train_filter}
           {line_filter}
-          AND EXISTS (
-              SELECT 1 FROM journey_stops fs
-              WHERE fs.journey_id = tj.id
-                AND fs.journey_date = tj.journey_date
-                {stop_window("fs")}
-                AND fs.station_code = ANY(:from_codes)
-                {origin_time_filter}
-                AND (
-                    EXISTS (
-                        SELECT 1 FROM journey_stops ts
-                        WHERE ts.journey_id = tj.id
-                          AND ts.journey_date = tj.journey_date
-                          {stop_window("ts")}
-                          AND ts.station_code = ANY(:to_codes)
-                          AND ts.stop_sequence > fs.stop_sequence
-                    )
-                    OR (tj.is_cancelled AND NOT tj.has_complete_journey)
-                )
-          )
-        ORDER BY tj.journey_date DESC
+    """
+    route_journeys_cte = f"""
+        SELECT journey_id, journey_date, is_cancelled
+        FROM (
+            SELECT tj.id AS journey_id, tj.journey_date, tj.is_cancelled
+            FROM train_journeys tj
+            WHERE {journey_where}
+              AND NOT (tj.is_cancelled AND NOT tj.has_complete_journey)
+              AND EXISTS (
+                  SELECT 1
+                  FROM journey_stops fs
+                  INNER JOIN journey_stops ts
+                      ON ts.journey_id = fs.journey_id
+                     AND ts.journey_date = fs.journey_date
+                  WHERE fs.journey_id = tj.id
+                    AND fs.journey_date = tj.journey_date
+                    {stop_window("fs")}
+                    {stop_window("ts")}
+                    AND fs.station_code = ANY(:from_codes)
+                    {origin_time_filter}
+                    AND ts.station_code = ANY(:to_codes)
+                    AND ts.stop_sequence > fs.stop_sequence
+              )
+            UNION ALL
+            SELECT tj.id AS journey_id, tj.journey_date, tj.is_cancelled
+            FROM train_journeys tj
+            WHERE {journey_where}
+              AND tj.is_cancelled
+              AND NOT tj.has_complete_journey
+              AND EXISTS (
+                  SELECT 1
+                  FROM journey_stops fs
+                  WHERE fs.journey_id = tj.id
+                    AND fs.journey_date = tj.journey_date
+                    {stop_window("fs")}
+                    AND fs.station_code = ANY(:from_codes)
+                    {origin_time_filter}
+              )
+        ) matched_journeys
+        ORDER BY journey_date DESC
         LIMIT 5000
     """
 
@@ -412,8 +434,9 @@ async def _calculate_route_stats_sql(
                 EXTRACT(EPOCH FROM (js.actual_arrival - js.scheduled_arrival)) / 60.0
                     AS arrival_delay_minutes
             FROM journey_stops js
-            INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
-            INNER JOIN train_journeys tj ON tj.id = rj.journey_id
+            INNER JOIN route_journeys rj
+                ON rj.journey_id = js.journey_id
+               AND js.journey_date = rj.journey_date
             WHERE js.station_code = ANY(:to_codes)
               {stop_window("js")}
               AND js.actual_arrival IS NOT NULL
@@ -431,7 +454,9 @@ async def _calculate_route_stats_sql(
                 EXTRACT(EPOCH FROM (js.actual_departure - js.scheduled_departure)) / 60.0
                     AS departure_delay_minutes
             FROM journey_stops js
-            INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
+            INNER JOIN route_journeys rj
+                ON rj.journey_id = js.journey_id
+               AND js.journey_date = rj.journey_date
             WHERE js.station_code = ANY(:from_codes)
               {stop_window("js")}
               AND js.actual_departure IS NOT NULL
@@ -499,7 +524,9 @@ async def _calculate_route_stats_sql(
         track_counts AS (
             SELECT js.track, COUNT(*) AS cnt
             FROM journey_stops js
-            INNER JOIN route_journeys rj ON rj.journey_id = js.journey_id
+            INNER JOIN route_journeys rj
+                ON rj.journey_id = js.journey_id
+               AND js.journey_date = rj.journey_date
             WHERE js.station_code = ANY(:from_codes)
               {stop_window("js")}
               AND js.track IS NOT NULL
@@ -611,6 +638,7 @@ async def _calculate_baseline_train_count(
     to_codes: list[str],
     hours: int | None,
     now: datetime,
+    days: int = 30,
     line_codes: list[str] | None = None,
 ) -> float | None:
     """Calculate expected train count for frequency baseline comparison.
@@ -619,9 +647,10 @@ async def _calculate_baseline_train_count(
     trains typically run on this route during an equivalent time window.
 
     Matching strategy (mirrors congestion service):
-    - hours=1: same hour-of-day + weekday/weekend pattern
-    - hours=24: weekday/weekend pattern only (all hours)
-    - hours=None (days-based) or hours>=168: no time/day filter (weekly average)
+    - hours <= 1: same hour-of-day + weekday/weekend pattern (1-hour average)
+    - 1 < hours <= 24: weekday/weekend pattern (all hours), scaled by hours / 24
+    - hours > 24: no time/day filter, scaled by hours / 24
+    - hours is None (days-based): no time/day filter, scaled by days
 
     Returns None if no historical data exists.
     """
@@ -647,22 +676,25 @@ async def _calculate_baseline_train_count(
             OR (NOT :is_weekend AND stt.day_of_week NOT IN (5, 6))
         )"""
     elif hours is not None and hours <= 24:
-        # 24-hour window: match weekday/weekend only
+        # Sub-day / 24-hour window: match weekday/weekend only
         day_filter = """AND (
             (:is_weekend AND stt.day_of_week IN (5, 6))
             OR (NOT :is_weekend AND stt.day_of_week NOT IN (5, 6))
         )"""
     else:
-        # 7+ day window: no time/day filter
+        # Multi-day window: no time/day filter
         pass
 
-    # Use per-day averaging: count trains per day, then average across days.
-    # For weekly+ windows, multiply by 7 to get per-week baseline.
+    # Use per-day averaging: count trains per day, then average across days
+    # and scale to the requested window length. Bound departure_time on both
+    # stt and stt2 so Postgres prunes historical, future, and default
+    # partitions of segment_transit_times (issue #2090).
     sql = text(f"""
         WITH matching_journeys AS (
             SELECT DISTINCT stt.journey_id, stt.departure_time::date AS journey_day
             FROM segment_transit_times stt
             WHERE stt.departure_time >= :baseline_start
+              AND stt.departure_time <= :baseline_end
               AND stt.from_station_code = ANY(:from_codes)
               AND stt.data_source = :data_source
               {baseline_line_filter}
@@ -673,6 +705,8 @@ async def _calculate_baseline_train_count(
                   WHERE stt2.journey_id = stt.journey_id
                     AND stt2.to_station_code = ANY(:to_codes)
                     AND stt2.departure_time > stt.departure_time
+                    AND stt2.departure_time >= :baseline_start
+                    AND stt2.departure_time <= :baseline_end
               )
         ),
         daily_counts AS (
@@ -687,6 +721,7 @@ async def _calculate_baseline_train_count(
 
     params: dict[str, Any] = {
         "baseline_start": now - timedelta(days=30),
+        "baseline_end": now + timedelta(days=1),
         "from_codes": from_codes,
         "to_codes": to_codes,
         "data_source": data_source,
@@ -705,13 +740,16 @@ async def _calculate_baseline_train_count(
             return None
 
         avg_per_day = float(row["avg_per_day"])
-        if hours is not None and hours >= 168:
-            # Scale daily average to weekly for 7+ day windows
-            avg_per_day *= 7.0
-        elif hours is None:
-            avg_per_day *= 7.0
+        if hours is None:
+            baseline = avg_per_day * days
+        elif hours <= 1:
+            # Query already filtered to a single hour_of_day.
+            baseline = avg_per_day
+        else:
+            baseline = avg_per_day * (hours / 24.0)
 
-        return round(avg_per_day, 1) if avg_per_day > 0 else None
+        rounded = round(baseline, 1)
+        return rounded if rounded > 0 else None
     except Exception as e:
         logger.warning("baseline_train_count_query_failed", error=str(e))
         return None
