@@ -1611,6 +1611,151 @@ class TestProbeLineDeparturesLineCodeFilter:
         assert errors == []
 
 
+class TestProbeLineDeparturesObservedPreference:
+    """Real-time lines must not short-circuit on off-peak SCHEDULED rows (#2133).
+
+    Peak-direction subway express routes (6X, 7X, Z) are ordered Manhattan ->
+    outer borough, so the first probe ``(stations[-2], stations[-1])`` checks
+    the outbound PM-peak direction. During AM peak, outbound still returns
+    later-day ``SCHEDULED`` rows from the 26h GTFS merge, while the reverse
+    direction carries live ``OBSERVED`` trains.
+    """
+
+    STATIONS = ["S726", "S710", "S702", "S701"]
+
+    @staticmethod
+    def _patch_fetch(monkeypatch, segment_deps):
+        calls: list[tuple[str, str]] = []
+
+        def fake_fetch(client, base_url, origin, dest, source, lines=None):
+            calls.append((origin, dest))
+            return list(segment_deps.get((origin, dest), []))
+
+        monkeypatch.setattr(gtv, "fetch_trackrat_departures", fake_fetch)
+        return calls
+
+    def test_peak_direction_line_probes_reverse_for_observed(self, monkeypatch):
+        seg = {
+            ("S702", "S701"): [
+                _tr(train_id="pm_sched", line_code="7X", observation_type="SCHEDULED")
+            ],
+            ("S701", "S702"): [
+                _tr(train_id="am_live", line_code="7X", observation_type="OBSERVED")
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["am_live"]
+        assert direction == "S701->S702"
+        assert errors == []
+        assert calls == [("S702", "S701"), ("S701", "S702")]
+
+    def test_observed_on_later_candidate_beats_earlier_scheduled_only(
+        self, monkeypatch
+    ):
+        seg = {
+            ("S702", "S701"): [
+                _tr(train_id="pm_sched", line_code="7X", observation_type="SCHEDULED")
+            ],
+            ("S726", "S710"): [
+                _tr(train_id="inner_live", line_code="7X", observation_type="OBSERVED")
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["inner_live"]
+        assert direction == "S726->S710"
+        assert errors == []
+        assert calls == [("S702", "S701"), ("S701", "S702"), ("S726", "S710")]
+
+    def test_falls_back_to_first_scheduled_when_no_segment_is_observed(
+        self, monkeypatch
+    ):
+        seg = {
+            ("S702", "S701"): [
+                _tr(
+                    train_id="first_sched",
+                    line_code="7X",
+                    observation_type="SCHEDULED",
+                )
+            ],
+            ("S726", "S710"): [
+                _tr(
+                    train_id="later_sched",
+                    line_code="7X",
+                    observation_type="SCHEDULED",
+                )
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["first_sched"]
+        assert direction == "S702->S701"
+        assert errors == []
+
+    def test_schedule_only_line_short_circuits_on_first_scheduled_response(
+        self, monkeypatch
+    ):
+        # SEPTA Metro Market-Frankford (SEPTA-L1) is schedule-only; probing
+        # additional segments looking for OBSERVED rows would waste HTTP calls.
+        line_codes = frozenset({"SEPTA-L1"})
+        assert not gtv.expects_real_time_departures("SEPTA_METRO", line_codes)
+        seg = {
+            ("S702", "S701"): [
+                _tr(
+                    train_id="l1_sched",
+                    line_code="SEPTA-L1",
+                    observation_type="SCHEDULED",
+                )
+            ],
+            ("S701", "S702"): [
+                _tr(
+                    train_id="l1_obs",
+                    line_code="SEPTA-L1",
+                    observation_type="OBSERVED",
+                )
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SEPTA_METRO", self.STATIONS, line_codes
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["l1_sched"]
+        assert direction == "S702->S701"
+        assert errors == []
+        assert calls == [("S702", "S701")]
+
+
 class TestCoverageProbeScope:
     """``coverage_probe_scope`` must let the sweep see Port Jervis service (#1999).
 
