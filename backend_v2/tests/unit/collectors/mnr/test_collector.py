@@ -297,6 +297,8 @@ class TestMNRCollectorProcessTrip:
         existing_journey.id = 1
         existing_journey.train_id = "M671"
         existing_journey.data_source = "MNR"
+        existing_journey.is_completed = False
+        existing_journey.is_cancelled = False
         existing_journey.stops = [mock_stop_gct, mock_stop_m125]
 
         journey_result = MagicMock()

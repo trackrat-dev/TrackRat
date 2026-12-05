@@ -7,7 +7,7 @@ Follows the same pattern as the LIRR collector for consistency.
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -38,7 +38,7 @@ from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
-from trackrat.utils.time import ET, now_et
+from trackrat.utils.time import ET, normalize_to_et, now_et
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,18 @@ logger = logging.getLogger(__name__)
 # MNRClient, but still leaves the bulk of the 480s scheduler budget for DB
 # work when the upstream MTA endpoint is degraded.
 _FEED_FETCH_TIMEOUT_SECONDS = 60.0
+
+# Max acceptable divergence between live RT arrival times and a candidate
+# journey or static schedule. Wide enough to absorb severe commuter-rail delays
+# while rejecting wrong-day matches (~23-24h apart).
+_MAX_TIME_DRIFT = timedelta(hours=5)
+
+# Early-morning ET hour cutoff below which an unmatched trip checks the
+# previous service day's GTFS static schedule. Live MNR static GTFS encodes
+# late-night runs up to 24:10-26:01 (00:10-02:01 ET) on the previous service
+# day alongside pre-midnight runs that cross midnight; 04:00 sits cleanly in
+# the overnight dead zone before morning service begins.
+_EARLY_MORNING_ROLLOVER_HOUR = 4
 
 
 def _generate_train_id(train_number: str) -> str:
@@ -57,6 +69,69 @@ def _generate_train_id(train_number: str) -> str:
     links a train to its own history.
     """
     return f"M{train_number}"
+
+
+def _is_plausible_continuation(
+    arrival_time: datetime,
+    scheduled_departure: Any,
+    scheduled_arrival: Any,
+    actual_arrival: Any,
+) -> bool:
+    """Whether ``arrival_time`` lies within a plausible window of a journey.
+
+    Guards cross-midnight service-day resolution and JIT matching against
+    attaching a live run to a different day's journey with the same train_id.
+    """
+    ref_times = [
+        normalize_to_et(t)
+        for t in (scheduled_departure, scheduled_arrival, actual_arrival)
+        if isinstance(t, datetime)
+    ]
+    if not ref_times:
+        return True
+    arrival_et = normalize_to_et(arrival_time)
+    return (
+        min(ref_times) - _MAX_TIME_DRIFT
+        <= arrival_et
+        <= max(ref_times) + _MAX_TIME_DRIFT
+    )
+
+
+def _static_stops_match_arrivals(
+    arrivals: list[MnrArrival], static_stops: list[dict[str, Any]]
+) -> bool:
+    """Whether GTFS static stop times plausibly belong to the same run as RT.
+
+    Rejects wrong-day static schedules (e.g. Tuesday night's 23:45 schedule or
+    a 24:xx trip parsed on the wrong service day, ~23-24h away from live RT).
+    """
+    static_by_station: dict[str, datetime] = {}
+    static_times: list[datetime] = []
+    for stop in static_stops:
+        code = stop.get("station_code")
+        arr_time = stop.get("arrival_time")
+        if code and isinstance(arr_time, datetime):
+            arr_et = normalize_to_et(arr_time)
+            static_by_station.setdefault(code, arr_et)
+            static_times.append(arr_et)
+
+    if not static_times:
+        return False
+
+    shared_diffs = [
+        abs(normalize_to_et(arr.arrival_time) - static_by_station[arr.station_code])
+        for arr in arrivals
+        if arr.station_code in static_by_station
+    ]
+    if shared_diffs:
+        return max(shared_diffs) <= _MAX_TIME_DRIFT
+
+    first_et = normalize_to_et(arrivals[0].arrival_time)
+    return (
+        min(static_times) - _MAX_TIME_DRIFT
+        <= first_et
+        <= max(static_times) + _MAX_TIME_DRIFT
+    )
 
 
 class MNRCollector:
@@ -95,6 +170,66 @@ class MNRCollector:
         finally:
             if self._owns_client:
                 await self.client.close()
+
+    async def _resolve_service_dates(
+        self, session: AsyncSession, feed_arrivals: dict[str, datetime]
+    ) -> dict[str, date]:
+        """Pin each trip to the service day its live journey row is filed under.
+
+        GTFS-RT prunes stops a train has already passed, so partway through a
+        cross-midnight run (e.g. 23:45 Mon -> 00:45 Tue) the earliest remaining
+        arrival rolls to Tuesday. Keying blindly on that date misses Monday's
+        row, merges Monday's live arrivals onto Tuesday night's static schedule,
+        and leaves a dead (train_id, Tue) row that poisons Tuesday's real run.
+
+        A trip keeps its feed date unless an active (not completed, cancelled,
+        or expired) previous-day row for the same train_id exists whose time
+        span is plausibly this run, in which case it stays on feed_date - 1.
+        """
+        if not feed_arrivals:
+            return {}
+
+        feed_dates = {
+            train_id: normalize_to_et(ts).date()
+            for train_id, ts in feed_arrivals.items()
+        }
+        earliest = min(feed_dates.values()) - timedelta(days=1)
+        latest = max(feed_dates.values())
+        result = await session.execute(
+            select(
+                TrainJourney.train_id,
+                TrainJourney.journey_date,
+                TrainJourney.scheduled_departure,
+                TrainJourney.scheduled_arrival,
+                TrainJourney.actual_arrival,
+            ).where(
+                TrainJourney.data_source == "MNR",
+                TrainJourney.train_id.in_(feed_dates.keys()),
+                TrainJourney.journey_date >= earliest,
+                TrainJourney.journey_date <= latest,
+                TrainJourney.is_completed.is_not(True),
+                TrainJourney.is_cancelled.is_not(True),
+                TrainJourney.is_expired.is_not(True),
+            )
+        )
+        live_rows: dict[
+            tuple[str, date], tuple[datetime | None, datetime | None, datetime | None]
+        ] = {}
+        for train_id, jdate, sched_dep, sched_arr, act_arr in result.all():
+            live_rows[(train_id, jdate)] = (sched_dep, sched_arr, act_arr)
+
+        resolved: dict[str, date] = {}
+        for train_id, feed_date in feed_dates.items():
+            prev_date = feed_date - timedelta(days=1)
+            if (train_id, feed_date) in live_rows:
+                resolved[train_id] = feed_date
+            elif (train_id, prev_date) in live_rows and _is_plausible_continuation(
+                feed_arrivals[train_id], *live_rows[(train_id, prev_date)]
+            ):
+                resolved[train_id] = prev_date
+            else:
+                resolved[train_id] = feed_date
+        return resolved
 
     async def collect(self, session: AsyncSession) -> dict[str, Any]:
         """
@@ -150,6 +285,17 @@ class MNRCollector:
                     trips[arrival.trip_id] = []
                 trips[arrival.trip_id].append(arrival)
 
+            # Resolve service dates once up front so _process_trip and the
+            # unseen-journey expiry pass agree on every trip's key.
+            feed_arrivals = {
+                _generate_train_id(trip_arrivals[0].train_number): min(
+                    a.arrival_time for a in trip_arrivals
+                )
+                for trip_arrivals in trips.values()
+            }
+            service_dates = await self._resolve_service_dates(session, feed_arrivals)
+            present_journey_keys: set[tuple[str, date]] = set(service_dates.items())
+
             logger.info(f"Found {len(trips)} MNR trips in GTFS-RT feed")
 
             # Process each trip inside a savepoint, committing in batches
@@ -158,17 +304,29 @@ class MNRCollector:
             trips_in_batch = 0
             analyzed_journeys: list[TrainJourney] = []
             for trip_id, trip_arrivals in trips.items():
+                train_id = _generate_train_id(trip_arrivals[0].train_number)
                 try:
                     async with session.begin_nested():
                         result, journey = await self._process_trip(
-                            session, trip_id, trip_arrivals
+                            session,
+                            trip_id,
+                            trip_arrivals,
+                            service_dates[train_id],
                         )
                         if result == "discovered":
                             stats["discovered"] += 1
                         elif result == "updated":
                             stats["updated"] += 1
-                        if journey is not None and journey.id is not None:
-                            analyzed_journeys.append(journey)
+                        if journey is not None:
+                            if (
+                                journey.train_id is not None
+                                and journey.journey_date is not None
+                            ):
+                                present_journey_keys.add(
+                                    (journey.train_id, journey.journey_date)
+                                )
+                            if journey.id is not None:
+                                analyzed_journeys.append(journey)
                 except Exception as e:
                     logger.error(f"Error processing MNR trip {trip_id}: {e}")
                     stats["errors"] += 1
@@ -205,6 +363,8 @@ class MNRCollector:
                 )
             )
             for journey in stale_result.scalars():
+                if (journey.train_id, journey.journey_date) in present_journey_keys:
+                    continue
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
                     await expire_unseen_journey(session, journey, collection_start)
@@ -229,7 +389,11 @@ class MNRCollector:
         return stats
 
     async def _process_trip(
-        self, session: AsyncSession, trip_id: str, arrivals: list[MnrArrival]
+        self,
+        session: AsyncSession,
+        trip_id: str,
+        arrivals: list[MnrArrival],
+        journey_date: date | None = None,
     ) -> tuple[str | None, TrainJourney | None]:
         """
         Process a single trip from the GTFS-RT feed.
@@ -241,6 +405,8 @@ class MNRCollector:
             session: Database session
             trip_id: GTFS trip_id
             arrivals: List of arrivals for this trip
+            journey_date: Resolved service date (from :meth:`_resolve_service_dates`).
+                Defaults to the ET date of the earliest arrival when omitted.
 
         Returns:
             Tuple of (result_type, journey) where result_type is
@@ -277,7 +443,8 @@ class MNRCollector:
 
         # Determine journey date (in Eastern time)
         arrival_et = first_arrival.arrival_time.astimezone(ET)
-        journey_date = arrival_et.date()
+        if journey_date is None:
+            journey_date = arrival_et.date()
 
         # Check if journey already exists
         existing = await session.execute(
@@ -291,12 +458,61 @@ class MNRCollector:
         )
         journey = existing.scalar_one_or_none()
 
+        if journey is not None and (journey.is_completed or journey.is_cancelled):
+            return None, None
+
+        static_stops: list[dict[str, Any]] | None = None
         if journey is None:
             # Backfill missing stops from GTFS static (e.g., RT feed may
             # drop origin terminal from outbound trips)
             static_stops = await self._gtfs_service.get_static_stop_times(
                 session, "MNR", first_arrival.train_number, journey_date
             )
+            if static_stops and not _static_stops_match_arrivals(
+                arrivals, static_stops
+            ):
+                logger.warning(
+                    "MNR GTFS static backfill time mismatch for trip %s "
+                    "(train %s on %s); rejecting mismatched schedule",
+                    trip_id,
+                    train_id,
+                    journey_date,
+                )
+                static_stops = None
+
+            # MNR encodes some post-midnight departures (24:xx/25:xx) and all
+            # pre-midnight cross-midnight runs on the previous service day.
+            # When an early-morning trip has no matching schedule on
+            # journey_date, check journey_date - 1 before falling back to RT.
+            if (
+                static_stops is None
+                and journey_date == arrival_et.date()
+                and arrival_et.hour < _EARLY_MORNING_ROLLOVER_HOUR
+            ):
+                prev_date = journey_date - timedelta(days=1)
+                prev_static = await self._gtfs_service.get_static_stop_times(
+                    session, "MNR", first_arrival.train_number, prev_date
+                )
+                if prev_static and _static_stops_match_arrivals(arrivals, prev_static):
+                    prev_existing = await session.execute(
+                        select(TrainJourney)
+                        .where(
+                            TrainJourney.train_id == train_id,
+                            TrainJourney.journey_date == prev_date,
+                            TrainJourney.data_source == "MNR",
+                        )
+                        .options(*JOURNEY_UPDATE_LOAD_OPTIONS)
+                    )
+                    prev_journey = prev_existing.scalar_one_or_none()
+                    journey_date = prev_date
+                    if prev_journey is not None:
+                        if prev_journey.is_completed or prev_journey.is_cancelled:
+                            return None, None
+                        journey = prev_journey
+                    else:
+                        static_stops = prev_static
+
+        if journey is None:
             if static_stops:
                 merged_stops, origin_code, terminal_code = build_complete_stops(
                     arrivals, static_stops
@@ -501,7 +717,10 @@ class MNRCollector:
             return "discovered", journey
 
         else:
-            # Update existing journey — arrival_time is already the predicted time
+            # Update existing journey — arrival_time is already the predicted time.
+            # Clear transient omission expiry when a running trip reappears.
+            journey.is_expired = False
+            journey.api_error_count = 0
             journey.actual_arrival = last_arrival.arrival_time
 
             # Use in-memory lookup from eagerly-loaded stops (avoids N+1 queries).
@@ -547,6 +766,8 @@ class MNRCollector:
         """
         if journey.data_source != "MNR":
             return
+        if journey.is_completed is True or journey.is_cancelled is True:
+            return
 
         # Fetch latest arrivals for all stops of this journey
         arrivals = await self.client.get_all_arrivals()
@@ -570,6 +791,21 @@ class MNRCollector:
 
         if not best_trip:
             logger.debug(f"No matching MNR trip found for journey {journey.train_id}")
+            return
+
+        earliest_arrival = min(best_trip, key=lambda a: a.arrival_time).arrival_time
+        if not _is_plausible_continuation(
+            earliest_arrival,
+            journey.scheduled_departure,
+            journey.scheduled_arrival,
+            journey.actual_arrival,
+        ):
+            logger.debug(
+                "Skipping JIT update for MNR journey %s (%s): candidate trip "
+                "arrivals do not match journey time window",
+                journey.train_id,
+                journey.journey_date,
+            )
             return
 
         # Update journey with latest data

@@ -146,8 +146,9 @@ class MNRClient:
 
                 trip_id = trip.trip_id if trip.HasField("trip_id") else ""
                 # MTA keys each entity by the public train number ("671"),
-                # which is GTFS static's trip_short_name.
-                train_number = entity.id
+                # which is GTFS static's trip_short_name. Fall back to trip_id
+                # if entity.id is blank so unrelated trips can't collapse to "M".
+                train_number = entity.id.strip() or trip_id
                 route_id = trip.route_id if trip.HasField("route_id") else ""
                 direction_id = trip.direction_id if trip.HasField("direction_id") else 0
 
@@ -193,7 +194,7 @@ class MNRClient:
                         station_code,
                         extract_mta_track(stu),
                         data_source="MNR",
-                        train_id=trip_id,
+                        train_id=f"M{train_number}" if train_number else trip_id,
                     )
 
                     arrivals.append(
