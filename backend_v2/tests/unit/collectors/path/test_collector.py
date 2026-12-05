@@ -8,26 +8,26 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.path.collector import (
     PathCollector,
     _assign_arrivals_to_journeys,
     _build_train_candidate,
-    _match_in_order,
     _cluster_sightings,
+    _expected_stop_time,
     _generate_path_train_id,
     _get_destination_station_from_headsign,
     _get_line_info_from_headsign,
     _headsign_matches_station,
     _infer_origin_station,
+    _match_in_order,
     _normalize_headsign,
     _normalize_line_color,
     _projected_pass_time,
 )
-from trackrat.config.stations.path import get_path_route_and_stops
 from trackrat.collectors.path.ridepath_client import PathArrival
+from trackrat.config.stations.path import get_path_route_and_stops
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.utils.time import normalize_to_et, now_et
 
@@ -1513,6 +1513,9 @@ class TestStopUpdateLogic:
 
         stop = MagicMock(spec=JourneyStop)
         stop.scheduled_arrival = scheduled_arrival
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
         stop.station_code = "PJS"
 
         result = collector._find_best_matching_arrival(stop, arrivals)
@@ -1520,7 +1523,7 @@ class TestStopUpdateLogic:
         assert result.minutes_away == 9
 
     def test_find_best_matching_arrival_no_scheduled_time_returns_none(self, collector):
-        """Test returns None when no scheduled time (can't reliably match)."""
+        """Test returns None when no expected time (can't reliably match)."""
         now = datetime.now()
 
         arrivals = [
@@ -1546,9 +1549,12 @@ class TestStopUpdateLogic:
 
         stop = MagicMock(spec=JourneyStop)
         stop.scheduled_arrival = None
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
         stop.station_code = "PJS"
 
-        # Without scheduled_arrival, we can't reliably match to a specific train
+        # Without any expected time, we can't reliably match to a specific train
         result = collector._find_best_matching_arrival(stop, arrivals)
         assert result is None
 
@@ -1580,6 +1586,9 @@ class TestStopUpdateLogic:
 
         stop = MagicMock(spec=JourneyStop)
         stop.scheduled_arrival = scheduled_arrival
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
         stop.station_code = "PJS"
 
         # Both arrivals are >10 min from scheduled - don't match to wrong train
@@ -1590,6 +1599,9 @@ class TestStopUpdateLogic:
         """Test returns None when no arrivals at station."""
         stop = MagicMock(spec=JourneyStop)
         stop.scheduled_arrival = datetime.now()
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
         stop.station_code = "PJS"
 
         result = collector._find_best_matching_arrival(stop, [])
@@ -1623,11 +1635,17 @@ class TestStopUpdateLogic:
         # Train A stop - scheduled at 8 min
         stop_a = MagicMock(spec=JourneyStop)
         stop_a.scheduled_arrival = now + timedelta(minutes=8)
+        stop_a.scheduled_departure = None
+        stop_a.updated_arrival = None
+        stop_a.updated_departure = None
         stop_a.station_code = "PJS"
 
         # Train B stop - scheduled at 15 min
         stop_b = MagicMock(spec=JourneyStop)
         stop_b.scheduled_arrival = now + timedelta(minutes=15)
+        stop_b.scheduled_departure = None
+        stop_b.updated_arrival = None
+        stop_b.updated_departure = None
         stop_b.station_code = "PJS"
 
         # Train A should match to 7-min arrival (closest to 8)
@@ -2741,6 +2759,10 @@ class TestLineColorFiltering:
         stop.station_code = "PGR"
         stop.stop_sequence = 2
         stop.scheduled_arrival = now + timedelta(minutes=5)
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
+        stop.has_departed_station = False
 
         # Call _update_journeys
         with patch.object(
@@ -2780,6 +2802,9 @@ class TestTighterTolerance:
         stop = MagicMock(spec=JourneyStop)
         stop.station_code = station_code
         stop.scheduled_arrival = scheduled
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
         return stop
 
     def test_matches_within_5_minutes(self, collector):
@@ -3255,13 +3280,11 @@ class TestDepartedStopsNeverCarryFutureTimes:
     async def test_sequential_inference_does_not_stamp_future_schedule(
         self, collector, mock_session, journey, mock_transit_analyzer
     ):
-        """The in-loop twin of the pass above carries the same guard.
+        """Out-of-order stop lists carry the same future-schedule guard.
 
-        Reaching this branch needs a stop whose sequence is lower than one
-        already visited, so the list has to arrive out of order.
-        ``_get_journey_stops`` orders by ``stop_sequence`` and never does, which
-        is why the post-loop pass exists — this test pins the guard on the
-        branch rather than a live code path.
+        Previously handled by a separate in-loop branch; now unified into the
+        sequential-consistency pass so out-of-order stop lists still clamp
+        future schedules to ``now``.
         """
         now = datetime.now()
         passed = self._stop("PGR", 3, now + timedelta(minutes=4, seconds=50))
@@ -3292,7 +3315,7 @@ class TestDepartedStopsNeverCarryFutureTimes:
 
         assert passed.has_departed_station is True, "PGR was observed as passed"
         assert earlier.has_departed_station is True
-        assert earlier.departure_source == "sequential_inference"
+        assert earlier.departure_source == "sequential_consistency"
         assert (
             earlier.actual_departure <= now
         ), f"PHR was stamped {earlier.actual_departure}, in the future"
@@ -3560,10 +3583,14 @@ class TestAssignArrivalsToJourneys:
         journey.line_color = line_color
         return journey
 
-    def _stop(self, station_code, scheduled_arrival):
+    def _stop(self, station_code, scheduled_arrival, *, has_departed=False):
         stop = MagicMock(spec=JourneyStop)
         stop.station_code = station_code
         stop.scheduled_arrival = scheduled_arrival
+        stop.scheduled_departure = None
+        stop.updated_arrival = None
+        stop.updated_departure = None
+        stop.has_departed_station = has_departed
         return stop
 
     def test_one_arrival_cannot_land_on_two_journeys(self):
@@ -3683,6 +3710,28 @@ class TestAssignArrivalsToJourneys:
 
         assert assigned == {}
 
+    def test_departed_stop_does_not_claim_following_trains_arrival(self):
+        """An already-departed stop must never claim the next train's arrival (#2091)."""
+        base = now_et()
+        journey = self._journey()
+        departed_origin = JourneyStop(
+            station_code="PJS",
+            stop_sequence=1,
+            scheduled_arrival=None,
+            scheduled_departure=base,
+            updated_arrival=None,
+            updated_departure=base,
+            has_departed_station=True,
+        )
+        next_train_at_origin = _jsq_arrival("PJS", 4, base)
+
+        assigned = _assign_arrivals_to_journeys(
+            [(journey, [departed_origin])],
+            [next_train_at_origin],
+        )
+
+        assert assigned == {}
+
 
 class TestProjectedPassTime:
     """The time a passed stop is inferred at, origin included (#2043)."""
@@ -3755,3 +3804,79 @@ class TestPathCollectorErrorPropagation:
 
         session.commit.assert_not_called()
         session.rollback.assert_awaited()
+
+
+class TestExpectedStopTime:
+    """Tests for _expected_stop_time and live-estimate Phase 2 matching (#2091)."""
+
+    def test_prefers_updated_arrival_over_scheduled(self):
+        scheduled = now_et()
+        updated = scheduled + timedelta(minutes=7)
+        stop = JourneyStop(
+            station_code="PGR",
+            stop_sequence=2,
+            scheduled_arrival=scheduled,
+            updated_arrival=updated,
+        )
+        assert _expected_stop_time(stop) == updated
+
+    def test_origin_stop_falls_back_to_departure_side(self):
+        scheduled = now_et()
+        updated = scheduled + timedelta(minutes=2)
+        origin = JourneyStop(
+            station_code="PJS",
+            stop_sequence=1,
+            scheduled_arrival=None,
+            updated_arrival=None,
+            scheduled_departure=scheduled,
+            updated_departure=updated,
+        )
+        assert _expected_stop_time(origin) == updated
+
+        origin.updated_departure = None
+        assert _expected_stop_time(origin) == scheduled
+
+    def test_no_times_returns_none(self):
+        assert _expected_stop_time(JourneyStop(station_code="PJS")) is None
+
+    def test_assign_and_match_origin_stop_with_none_scheduled_arrival(self):
+        """Origin stops (scheduled_arrival=None) must claim and match RidePATH countdowns."""
+        base = now_et()
+        journey = MagicMock(spec=TrainJourney)
+        journey.destination = "33rd Street"
+        journey.line_color = "#ff9900"
+        origin = JourneyStop(
+            station_code="PJS",
+            stop_sequence=1,
+            scheduled_arrival=None,
+            scheduled_departure=base + timedelta(minutes=2),
+            updated_arrival=None,
+            updated_departure=base + timedelta(minutes=2),
+        )
+        arrival = _jsq_arrival("PJS", 3, base)
+
+        assigned = _assign_arrivals_to_journeys([(journey, [origin])], [arrival])
+        assert assigned == {0: [arrival]}
+
+        matched = PathCollector()._find_best_matching_arrival(origin, assigned[0])
+        assert matched == arrival
+
+    def test_assign_and_match_delayed_stop_beyond_5m_from_scheduled(self):
+        """A stop delayed +7 min matches against updated_arrival, not frozen scheduled_arrival."""
+        base = now_et()
+        journey = MagicMock(spec=TrainJourney)
+        journey.destination = "33rd Street"
+        journey.line_color = "#ff9900"
+        stop = JourneyStop(
+            station_code="P14",
+            stop_sequence=6,
+            scheduled_arrival=base,
+            updated_arrival=base + timedelta(minutes=6),
+        )
+        arrival = _jsq_arrival("P14", 7, base)
+
+        assigned = _assign_arrivals_to_journeys([(journey, [stop])], [arrival])
+        assert assigned == {0: [arrival]}
+
+        matched = PathCollector()._find_best_matching_arrival(stop, assigned[0])
+        assert matched == arrival

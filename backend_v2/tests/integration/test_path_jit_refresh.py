@@ -247,9 +247,11 @@ class TestPathJitRefreshMatchesCollector:
         print(f"after unmatched refresh: api_error_count={journey.api_error_count}")
         assert journey.api_error_count == 2
 
-        # A sighting of the train itself clears them.
-        jsq = journey.scheduled_departure + timedelta(minutes=6)
-        await _refresh(db_session, journey, [_wtc_bound("PJS", jsq)])
+        # A sighting of the train itself at an upcoming stop clears them.
+        # (At now-8m origin, PJS at +6m has already crossed the 2-min grace
+        # period on the prior refresh; PGR at +9m is the next un-departed stop.)
+        pgr = journey.scheduled_departure + timedelta(minutes=9)
+        await _refresh(db_session, journey, [_wtc_bound("PGR", pgr)])
         await db_session.refresh(journey)
         print(f"after matched refresh: api_error_count={journey.api_error_count}")
         assert journey.api_error_count == 0
