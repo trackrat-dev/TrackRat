@@ -395,6 +395,15 @@ class TestBuildSpaUrl:
         url2 = _build_spa_url("3957?x=evil", date(2026, 4, 24), None, None)
         assert url2 == "https://trackrat.net/train/3957%3Fx%3Devil?date=2026-04-24"
 
+    def test_forwards_data_source(self) -> None:
+        url = _build_spa_url(
+            "409", date(2026, 4, 24), "TR", "PH", data_source="SEPTA_RR"
+        )
+        assert (
+            url
+            == "https://trackrat.net/train/409?date=2026-04-24&from=TR&to=PH&data_source=SEPTA_RR"
+        )
+
 
 class TestBuildImageUrl:
     def test_uses_request_host_and_drops_from_param(self) -> None:
@@ -407,6 +416,21 @@ class TestBuildImageUrl:
         url = _build_image_url(request, "3957", date(2026, 4, 24), "NY", "HB")
         assert url == (
             "https://apiv2.trackrat.net/share/train/3957/image?date=2026-04-24&to=HB"
+        )
+
+    def test_forwards_data_source(self) -> None:
+        from unittest.mock import MagicMock
+
+        request = MagicMock()
+        request.url.scheme = "https"
+        request.url.netloc = "apiv2.trackrat.net"
+        request.headers = {}
+        url = _build_image_url(
+            request, "409", date(2026, 4, 24), "TR", "PH", data_source="SEPTA_RR"
+        )
+        assert url == (
+            "https://apiv2.trackrat.net/share/train/409/image"
+            "?date=2026-04-24&to=PH&data_source=SEPTA_RR"
         )
 
     def test_honors_x_forwarded_proto_for_https_behind_lb(self) -> None:
@@ -446,6 +470,21 @@ class TestShareRoutes:
     def test_image_returns_404_when_train_not_found(self, client: TestClient) -> None:
         resp = client.get("/share/train/UNKNOWN/image")
         assert resp.status_code == 404
+
+    def test_disabled_explicit_data_source_returns_404(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from trackrat.settings import get_settings
+
+        monkeypatch.setenv("TRACKRAT_DISABLED_DATA_SOURCES", "BART")
+        get_settings.cache_clear()
+        try:
+            html_resp = client.get("/share/train/123?data_source=BART")
+            assert html_resp.status_code == 404
+            image_resp = client.get("/share/train/123/image?data_source=BART")
+            assert image_resp.status_code == 404
+        finally:
+            get_settings.cache_clear()
 
 
 class TestAppleAppSiteAssociation:
@@ -552,3 +591,122 @@ class TestShareRoutesWithRealJourney:
         assert resp.headers["content-type"] == "image/png"
         assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
         assert "max-age=" in resp.headers.get("cache-control", "")
+
+    async def test_data_source_disambiguates_colliding_train_ids(
+        self, db_session: AsyncSession, e2e_client: TestClient
+    ) -> None:
+        """NJT and SEPTA_RR sharing train_id 409 are disambiguated by ?data_source=."""
+        journey_date = date(2026, 4, 24)
+        njt = TrainJourney(
+            train_id="409",
+            journey_date=journey_date,
+            line_code="NE",
+            line_name="Northeast Corridor",
+            destination="New York Penn",
+            origin_station_code="TR",
+            terminal_station_code="NY",
+            data_source="NJT",
+            observation_type="OBSERVED",
+            scheduled_departure=datetime(2026, 4, 24, 20, 0, tzinfo=UTC),
+            last_updated_at=datetime(2026, 4, 24, 20, 5, tzinfo=UTC),
+            is_cancelled=False,
+            has_complete_journey=True,
+            stops_count=1,
+        )
+        septa = TrainJourney(
+            train_id="409",
+            journey_date=journey_date,
+            line_code="TRE",
+            line_name="Trenton Line",
+            destination="Philadelphia",
+            origin_station_code="TR",
+            terminal_station_code="PH",
+            data_source="SEPTA_RR",
+            observation_type="OBSERVED",
+            scheduled_departure=datetime(2026, 4, 24, 20, 10, tzinfo=UTC),
+            last_updated_at=datetime(2026, 4, 24, 20, 1, tzinfo=UTC),
+            is_cancelled=False,
+            has_complete_journey=True,
+            stops_count=1,
+        )
+        db_session.add_all([njt, septa])
+        await db_session.flush()
+        db_session.add_all(
+            [
+                JourneyStop(
+                    journey_id=njt.id,
+                    journey_date=journey_date,
+                    station_code="NY",
+                    station_name="New York Penn",
+                    stop_sequence=1,
+                    actual_arrival=datetime(2026, 4, 24, 21, 15, tzinfo=UTC),
+                ),
+                JourneyStop(
+                    journey_id=septa.id,
+                    journey_date=journey_date,
+                    station_code="PH",
+                    station_name="30th Street Station",
+                    stop_sequence=1,
+                    actual_arrival=datetime(2026, 4, 24, 21, 0, tzinfo=UTC),
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        # Without data_source, NJT has the newer last_updated_at; with
+        # data_source=SEPTA_RR, SEPTA_RR must be served and forwarded.
+        resp = e2e_client.get("/share/train/409?date=2026-04-24&data_source=SEPTA_RR")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "SEPTA_RR 409" in body
+        assert "NJT 409" not in body
+        assert "data_source=SEPTA_RR" in body
+        assert "/share/train/409/image?date=2026-04-24&amp;data_source=SEPTA_RR" in body
+
+        img_resp = e2e_client.get(
+            "/share/train/409/image?date=2026-04-24&data_source=SEPTA_RR"
+        )
+        assert img_resp.status_code == 200
+        assert img_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    async def test_resolved_disabled_source_returns_404(
+        self,
+        db_session: AsyncSession,
+        e2e_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Even without ?data_source=, a residual disabled-source row returns 404."""
+        from trackrat.settings import get_settings
+
+        journey_date = date(2026, 4, 24)
+        bart = TrainJourney(
+            train_id="BART999",
+            journey_date=journey_date,
+            line_code="YELLOW",
+            line_name="Yellow Line",
+            destination="Antioch",
+            origin_station_code="SFO",
+            terminal_station_code="ANTC",
+            data_source="BART",
+            observation_type="OBSERVED",
+            scheduled_departure=datetime(2026, 4, 24, 20, 0, tzinfo=UTC),
+            is_cancelled=False,
+            has_complete_journey=True,
+            stops_count=0,
+        )
+        db_session.add(bart)
+        await db_session.commit()
+
+        monkeypatch.setenv("TRACKRAT_DISABLED_DATA_SOURCES", "BART")
+        get_settings.cache_clear()
+        try:
+            assert (
+                e2e_client.get("/share/train/BART999?date=2026-04-24").status_code
+                == 404
+            )
+            assert (
+                e2e_client.get("/share/train/BART999/image?date=2026-04-24").status_code
+                == 404
+            )
+        finally:
+            get_settings.cache_clear()
