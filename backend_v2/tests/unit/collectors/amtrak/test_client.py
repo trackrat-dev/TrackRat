@@ -8,6 +8,7 @@ import pytest
 import httpx
 from unittest.mock import AsyncMock, Mock
 from datetime import datetime, timedelta
+from structlog.testing import capture_logs
 
 from trackrat.collectors.amtrak.client import AmtrakClient
 from trackrat.models.api import AmtrakTrainData
@@ -207,12 +208,6 @@ class TestAmtrakClient:
 
     async def test_null_timestamps_no_warning_logged(self, client):
         """Verify null-timestamp trains don't trigger failed_to_parse_train warnings."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         response_with_null_timestamps = {"50": [TRAIN_NULL_TIMESTAMPS]}
 
         mock_session = AsyncMock()
@@ -223,10 +218,11 @@ class TestAmtrakClient:
         mock_session.get.return_value = mock_resp
         client._session = mock_session
 
-        await client.get_all_trains()
+        with capture_logs() as entries:
+            await client.get_all_trains()
 
         parse_failures = [
-            e for e in cap.entries if e.get("event") == "failed_to_parse_train"
+            e for e in entries if e.get("event") == "failed_to_parse_train"
         ]
         assert len(parse_failures) == 0, (
             f"Null-timestamp trains should not emit failed_to_parse_train; "
@@ -301,67 +297,53 @@ class TestAmtrakClient:
         assert session.headers["User-Agent"] == "TrackRat-V2/1.0"
         assert session.headers["Accept"] == "application/json"
 
-    async def test_logging_on_success(self, client, mock_response, caplog):
+    async def test_logging_on_success(self, client, mock_response):
         """Test that successful requests are logged."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         mock_session = AsyncMock()
         mock_session.get.return_value = mock_response
         client._session = mock_session
 
-        await client.get_all_trains()
+        with capture_logs() as entries:
+            await client.get_all_trains()
 
         # Should log fetching and success messages
-        assert len(cap.entries) > 0, "Expected log entries"
+        assert len(entries) > 0, "Expected log entries"
         fetching_entry = next(
             (
                 entry
-                for entry in cap.entries
+                for entry in entries
                 if entry.get("event") == "fetching_amtrak_trains"
             ),
             None,
         )
         assert (
             fetching_entry is not None
-        ), f"Expected 'fetching_amtrak_trains' event in {cap.entries}"
+        ), f"Expected 'fetching_amtrak_trains' event in {entries}"
 
         # Also check for success message
         success_entries = [
-            entry
-            for entry in cap.entries
-            if entry.get("event") == "amtrak_data_fetched"
+            entry for entry in entries if entry.get("event") == "amtrak_data_fetched"
         ]
         assert (
             len(success_entries) > 0
-        ), f"Expected 'amtrak_data_fetched' event in {cap.entries}"
+        ), f"Expected 'amtrak_data_fetched' event in {entries}"
 
-    async def test_logging_on_error(self, client, caplog):
+    async def test_logging_on_error(self, client):
         """Test that errors are logged."""
-        from structlog.testing import LogCapture
-        import structlog
-
-        # Use structlog's testing capability
-        cap = LogCapture()
-        structlog.configure(processors=[cap])
-
         mock_session = AsyncMock()
         mock_session.get.side_effect = httpx.TimeoutException("Timeout")
         client._session = mock_session
 
-        with pytest.raises(httpx.TimeoutException):
-            await client.get_all_trains()
+        with capture_logs() as entries:
+            with pytest.raises(httpx.TimeoutException):
+                await client.get_all_trains()
 
         # Should log error - now uses different event names due to fallback logic
-        assert len(cap.entries) > 0, "Expected log entries"
+        assert len(entries) > 0, "Expected log entries"
         # Check for any error-related event (dated_api_failed or amtrak_api_fallback_failed)
         error_entries = [
             entry
-            for entry in cap.entries
+            for entry in entries
             if "error" in entry or "failed" in entry.get("event", "")
         ]
-        assert len(error_entries) > 0, f"Expected error-related event in {cap.entries}"
+        assert len(error_entries) > 0, f"Expected error-related event in {entries}"

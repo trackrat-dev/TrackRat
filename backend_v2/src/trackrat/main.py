@@ -49,25 +49,6 @@ setup_logging()
 logger = get_logger(__name__)
 
 
-# Configure structlog
-structlog.configure(
-    processors=[
-        structlog.stdlib.filter_by_level,
-        structlog.stdlib.add_logger_name,
-        structlog.stdlib.add_log_level,
-        structlog.stdlib.PositionalArgumentsFormatter(),
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.processors.StackInfoRenderer(),
-        structlog.processors.format_exc_info,
-        structlog.processors.UnicodeDecoder(),
-        structlog.processors.JSONRenderer(),
-    ],
-    context_class=dict,
-    logger_factory=structlog.stdlib.LoggerFactory(),
-    cache_logger_on_first_use=True,
-)
-
-
 _STAGING_DEVICE_TOKEN_THRESHOLD = 50
 
 # Query fields the http_request log keeps (the route searched). Everything else
@@ -325,8 +306,8 @@ async def request_stats_middleware(
     Each request is also logged as one ``http_request`` event: the durable,
     fleet-wide traffic record ``scripts/server-usage.py`` reads, since requests
     arrive through the Cloudflare Tunnel and no load balancer logs them (#1759).
-    ``environment`` is bound explicitly because the module-level structlog
-    config does not add it.
+    ``environment`` is bound explicitly so it is always present on the event
+    even when processors like ``add_app_context`` are bypassed in tests.
     """
     start = time.time()
     # An unhandled exception propagates out of call_next; record it as the 500
