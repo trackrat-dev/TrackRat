@@ -1186,7 +1186,9 @@ class SchedulerService:
 
     async def run_traintime_collection(self) -> None:
         """Collect Metro-North and LIRR crowding and car counts from TrainTime."""
-        if all(self.settings.is_data_source_disabled(s) for s in ("MNR", "LIRR")):
+        if self.settings.is_data_source_disabled("TRAINTIME") or all(
+            self.settings.is_data_source_disabled(s) for s in ("MNR", "LIRR")
+        ):
             return
         task_id = f"traintime_collection_{now_et().isoformat()}"
 

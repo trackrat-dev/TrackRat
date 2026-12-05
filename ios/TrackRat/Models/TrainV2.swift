@@ -107,7 +107,7 @@ struct TrainV2: Identifiable, Codable {
     /// the web's formatCrowdingLine.
     var crowdingLine: String? {
         let cars = carCount.flatMap { $0 > 0 ? "\($0) \($0 == 1 ? "car" : "cars")" : nil }
-        let parts = [cars, crowding?.summary].compactMap { $0 }
+        let parts = [cars, crowding?.summary].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 

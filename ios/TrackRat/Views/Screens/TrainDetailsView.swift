@@ -511,13 +511,14 @@ struct CombinedDetailsCard: View {
                         .padding(.top, 8)
                     }
 
-                    // Train length and how full it is, with the live reading's age
+                    // Train length and how full it is, with when a live reading was taken
                     if contextStatus != .cancelled, !train.isCompleted,
                        let crowdingLine = train.crowdingLine {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "person.3.fill")
+                                .accessibilityHidden(true)
                             if let observedAt = train.crowding?.observedAt {
-                                Text("\(crowdingLine) · \(Text(observedAt, style: .relative)) ago")
+                                Text("\(crowdingLine) · as of \(DateFormatter.easternTimeShort.string(from: observedAt))")
                             } else {
                                 Text(crowdingLine)
                             }
@@ -526,6 +527,7 @@ struct CombinedDetailsCard: View {
                         .foregroundColor(.black.opacity(0.7))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 8)
+                        .accessibilityElement(children: .combine)
                     }
                 }
                 

@@ -2018,6 +2018,16 @@ class TrainV2Tests: XCTestCase {
         XCTAssertNil(train.crowdingLine)
         train.carCount = 0
         XCTAssertNil(train.crowdingLine)
+        train.crowding = V2Crowding(
+            level: "MANY_SEATS",
+            quieterSection: nil,
+            source: "live",
+            observedAt: nil,
+            summary: ""
+        )
+        XCTAssertNil(train.crowdingLine)
+        train.carCount = 8
+        XCTAssertEqual(train.crowdingLine, "8 cars")
     }
 
     func testDirectTripCarriesCrowdingToTrain() {
@@ -2049,5 +2059,22 @@ class TrainV2Tests: XCTestCase {
         let decoded = try JSONDecoder().decode(TrainV2.self, from: JSONEncoder().encode(train))
         XCTAssertEqual(decoded.carCount, 6)
         XCTAssertEqual(decoded.crowding?.summary, fewSeats.summary)
+    }
+
+    func testLegacyCachedTrainWithoutCrowdingKeysDecodesCleanly() throws {
+        // Cached JSON written before car_count / crowding existed omits both keys.
+        let train = createTestTrainV2()
+        let encoded = try JSONEncoder().encode(train)
+        let rawObject = try JSONSerialization.jsonObject(with: encoded)
+        var jsonObject = try XCTUnwrap(rawObject as? [String: Any])
+        jsonObject.removeValue(forKey: "car_count")
+        jsonObject.removeValue(forKey: "crowding")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+
+        let decoded = try JSONDecoder().decode(TrainV2.self, from: legacyData)
+        XCTAssertEqual(decoded.trainId, train.trainId)
+        XCTAssertNil(decoded.carCount)
+        XCTAssertNil(decoded.crowding)
+        XCTAssertNil(decoded.crowdingLine)
     }
 }

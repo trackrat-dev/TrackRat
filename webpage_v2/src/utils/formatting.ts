@@ -44,7 +44,9 @@ export function formatCrowdingLine(
   crowding?: Crowding | null
 ): string | null {
   const parts = [
-    carCount ? `${carCount} ${carCount === 1 ? 'car' : 'cars'}` : null,
+    carCount != null && carCount > 0
+      ? `${carCount} ${carCount === 1 ? 'car' : 'cars'}`
+      : null,
     crowding?.summary,
   ].filter(Boolean);
   return parts.length ? parts.join(' · ') : null;

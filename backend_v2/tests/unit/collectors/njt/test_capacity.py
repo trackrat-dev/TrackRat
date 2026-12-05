@@ -144,12 +144,51 @@ class TestApplyNjtCapacity:
     async def test_no_block_changes_nothing(self, db_session: AsyncSession) -> None:
         journey = await _add_3872(db_session)
         await apply_njt_capacity(db_session, journey, [])
+        await apply_njt_capacity(db_session, journey, None)
         assert journey.crowding is None
+
+    async def test_malformed_entry_and_overflow_timestamp_are_ignored(
+        self, db_session: AsyncSession
+    ) -> None:
+        journey = await _add_3872(db_session)
+        await apply_njt_capacity(db_session, journey, ["not a dict"])  # type: ignore[list-item]
+        assert journey.crowding is None
+
+        capacity = _capacity("3872")
+        capacity[0]["CREATED_TIME"] = "99999999999999999999"
+        await apply_njt_capacity(db_session, journey, capacity)
+        assert journey.crowding is None
+
+        capacity[0]["CREATED_TIME"] = 12345  # non-string timestamp
+        await apply_njt_capacity(db_session, journey, capacity)
+        assert journey.crowding is None
+
+    async def test_preloaded_stops_are_reused_directly(
+        self, db_session: AsyncSession
+    ) -> None:
+        journey = await _add_3872(db_session)
+        preloaded = list(
+            await db_session.scalars(
+                select(JourneyStop).where(JourneyStop.journey_id == journey.id)
+            )
+        )
+        await apply_njt_capacity(
+            db_session, journey, _capacity("3872"), stops=preloaded
+        )
+        observed = {stop.station_code: stop.crowding_observed for stop in preloaded}
+        print(f"preloaded observed={observed}")
+        assert observed == {"MP": None, "RH": "MANY_SEATS", "LI": None}
 
 
 def test_stop_list_parses_with_and_without_capacity() -> None:
     empty = NJTransitTrainData(**FIXTURE["3883_stop_list"])
     assert empty.CAPACITY == []
+    null_cap = NJTransitTrainData(**{**FIXTURE["3883_stop_list"], "CAPACITY": None})
+    assert null_cap.CAPACITY == []
+    bad_cap = NJTransitTrainData(
+        **{**FIXTURE["3883_stop_list"], "CAPACITY": ["not a dict"]}
+    )
+    assert bad_cap.CAPACITY == []
     counted = NJTransitTrainData(
         **{**FIXTURE["3883_stop_list"], "CAPACITY": _capacity("5150")}
     )

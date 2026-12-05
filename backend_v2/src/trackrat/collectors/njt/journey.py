@@ -935,7 +935,7 @@ class JourneyCollector:
 
         # Update stops
         await self.update_journey_stops(session, journey, train_data.STOPS)
-        await apply_njt_capacity(session, journey, train_data.CAPACITY)
+        await apply_njt_capacity(session, journey, train_data.CAPACITY or [])
 
         # Analyze any newly completed segments (for real-time predictions)
         # This runs immediately without waiting for journey completion

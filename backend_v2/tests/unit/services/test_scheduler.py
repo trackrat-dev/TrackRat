@@ -135,12 +135,13 @@ class TestSchedulerService:
                 assert call_obj.kwargs["max_instances"] == 1
 
     @pytest.mark.parametrize(
-        ("disabled", "runs"), [("MNR,LIRR", False), ("MNR", True), ("", True)]
+        ("disabled", "runs"),
+        [("TRAINTIME", False), ("MNR,LIRR", False), ("MNR", True), ("", True)],
     )
     async def test_traintime_collection_runs_while_mnr_or_lirr_is_enabled(
         self, mock_apns_service, disabled: str, runs: bool
     ):
-        """TrainTime serves both railroads, so only disabling both skips it."""
+        """TrainTime skips when TRAINTIME is disabled or both railroads are disabled."""
         settings = Settings(njt_api_token="test_token", disabled_data_sources=disabled)
         with patch("trackrat.services.scheduler.NJTransitClient"):
             service = SchedulerService(

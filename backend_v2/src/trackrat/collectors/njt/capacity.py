@@ -8,6 +8,7 @@ captured while building this, six of seven trains listed a car twice or
 skipped positions, so it gives neither a car count nor a quieter section.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import select
@@ -30,20 +31,35 @@ CAPACITY_COLORS = {"#0B6623": "MANY_SEATS", "#FFD300": "FEW_SEATS"}
 
 
 async def apply_njt_capacity(
-    session: AsyncSession, journey: TrainJourney, capacity: list[dict[str, Any]]
+    session: AsyncSession,
+    journey: TrainJourney,
+    capacity: list[dict[str, Any]] | None,
+    stops: Sequence[JourneyStop] | None = None,
 ) -> None:
     """Store the train's load from a CAPACITY block as its live reading, and
     on the stop the train had just left. Call it after updating the stops."""
-    if not capacity:
+    if not capacity or not isinstance(capacity, list):
         return
     entry = capacity[0]  # one entry per train
-    color = (entry.get("CUR_CAPACITY_COLOR") or "").strip().upper()
+    if not isinstance(entry, dict):
+        logger.warning(
+            "njt_capacity_unreadable",
+            train_id=journey.train_id,
+            entry_type=type(entry).__name__,
+        )
+        return
+    raw_color = entry.get("CUR_CAPACITY_COLOR")
+    color = raw_color.strip().upper() if isinstance(raw_color, str) else ""
     counted_at = entry.get("CREATED_TIME")
     level = CAPACITY_COLORS.get(color)
     try:
         # Crowding is optional: a bad count must not fail the train's update.
-        observed_at = parse_njt_time(counted_at) if level and counted_at else None
-    except ValueError:
+        observed_at = (
+            parse_njt_time(counted_at)
+            if level and isinstance(counted_at, str) and counted_at
+            else None
+        )
+    except (ValueError, TypeError, OverflowError):
         observed_at = None
     if level is None or observed_at is None:
         logger.warning(
@@ -56,10 +72,15 @@ async def apply_njt_capacity(
     if not is_newer_reading(journey.crowding, observed_at):
         return
     journey.crowding = live_reading(level, observed_at, None)
-    stops = await session.scalars(
-        select(JourneyStop).where(
-            JourneyStop.journey_id == journey.id,
-            JourneyStop.journey_date == journey.journey_date,
+    if stops is not None:
+        journey_stops = list(stops)
+    else:
+        journey_stops = list(
+            await session.scalars(
+                select(JourneyStop).where(
+                    JourneyStop.journey_id == journey.id,
+                    JourneyStop.journey_date == journey.journey_date,
+                )
+            )
         )
-    )
-    record_departure_crowding(list(stops), level, observed_at)
+    record_departure_crowding(journey_stops, level, observed_at)

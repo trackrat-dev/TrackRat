@@ -1,8 +1,8 @@
 """Tests for the TrainTime crowding collector (collectors/traintime.py).
 
 Runs are real TrainTime board entries (tests/fixtures/traintime/runs.json),
-captured 2026-12-03/04 with their unused ``location`` / ``status`` blocks
-removed. The collect() tests run against real PostgreSQL.
+captured 2026-12-03/04 with their unused ``location`` / ``status`` / ``events``
+blocks removed. The collect() tests run against real PostgreSQL.
 """
 
 import json
@@ -110,6 +110,27 @@ class TestFetchRuns:
             assert request.headers["user-agent"].startswith("python-httpx/")
             assert request.headers["accept-version"] == "3.0"
 
+    async def test_non_list_board_and_malformed_entries_do_not_abort_batch(
+        self,
+    ) -> None:
+        # 0NY returns an error dict instead of a list; NYK mixes bad entries with a valid run.
+        boards: dict[str, Any] = {
+            "0NY": {"error": "temporarily unavailable"},
+            "NYK": [None, "not-a-dict", {"railroad": "LIRR"}, RUNS["lirr_1978"]],
+            "JAM": [RUNS["lirr_20"]],
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            board = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=boards[board])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            runs, _ = await fetch_runs(client)
+
+        ids = sorted(run["train_id"] for run in runs)
+        print(f"ids={ids}")
+        assert ids == ["LIRR_2026-12-04_1978", "LIRR_2026-12-04_20"]
+
 
 class TestUnknownRatings:
     def test_real_boards_use_only_known_ratings(self) -> None:
@@ -121,6 +142,14 @@ class TestUnknownRatings:
         _passenger_cars(run)[0]["loading"] = "CRUSH"
         run["details"]["stops"][1]["occupancy"] = "SARDINES"
         assert unknown_ratings([run, _run("mnr_1582")]) == ["CRUSH", "SARDINES"]
+
+    def test_malformed_runs_do_not_crash_unknown_ratings(self) -> None:
+        bad_runs: list[Any] = [
+            "not-a-dict",
+            {"consist": None, "details": None},
+            {"consist": {"cars": [None, {"loading": 123}]}, "details": {"stops": None}},
+        ]
+        assert unknown_ratings(bad_runs) == []
 
 
 class TestMatchJourneys:
@@ -184,6 +213,74 @@ class TestMatchJourneys:
         assert matched == {}
         assert outcomes == {"MNR_ambiguous": 1}
 
+    def test_adjacent_departure_with_different_arrival_does_not_overwrite_match(
+        self,
+    ) -> None:
+        # Train A (20:07 -> 22:06) is in train_journeys; Train B (20:08 -> 20:55)
+        # is not yet in train_journeys. Train B is 60s from Train A's origin, so
+        # checking scheduled_arrival even on a single candidate prevents Train B
+        # from stealing/overwriting Journey A.
+        run_a = _run("mnr_1582")
+        run_b = _run("mnr_1582")
+        run_b["train_id"] = "MNR_2026-12-04_9999"
+        run_b["train_num"] = "9999"
+        run_b["details"]["stops"][0]["sched_time"] = int(_et(20, 8).timestamp())
+        run_b["details"]["stops"][-1]["sched_time"] = int(_et(20, 55).timestamp())
+
+        journeys = [
+            _Journey(
+                id=8,
+                data_source="MNR",
+                scheduled_departure=_et(20, 7),
+                scheduled_arrival=_et(22, 6),
+            )
+        ]
+        matched, outcomes = match_journeys([run_a, run_b], journeys)
+        print(f"matched={ {k: v['train_num'] for k, v in matched.items()} } {outcomes}")
+        assert {k: v["train_num"] for k, v in matched.items()} == {8: "1582"}
+        assert outcomes == {"MNR_matched": 1, "MNR_unmatched": 1}
+
+    def test_two_runs_claiming_same_journey_are_both_dropped_as_ambiguous(
+        self,
+    ) -> None:
+        run_a = _run("mnr_1582")
+        run_b = _run("mnr_1582")
+        run_b["train_id"] = "MNR_2026-12-04_9999"
+        run_b["train_num"] = "9999"
+        run_b["details"]["stops"][0]["sched_time"] = int(_et(20, 8).timestamp())
+
+        # Journey lacks scheduled_arrival, so both 20:07 and 20:08 runs match it.
+        journeys = [
+            _Journey(
+                id=8,
+                data_source="MNR",
+                scheduled_departure=_et(20, 7),
+                scheduled_arrival=None,
+            )
+        ]
+        matched, outcomes = match_journeys([run_a, run_b], journeys)
+        print(f"matched={matched} {outcomes}")
+        assert matched == {}
+        assert outcomes == {"MNR_ambiguous": 2}
+
+    def test_malformed_run_is_skipped_without_affecting_valid_runs(self) -> None:
+        bad_runs: list[Any] = [
+            {"train_id": "BAD_1", "railroad": "LIRR", "details": None},
+            {
+                "train_id": "BAD_2",
+                "railroad": "LIRR",
+                "details": {"stops": [{"code": "NYK"}, {"code": "RON"}]},
+            },
+        ]
+        journeys = [
+            _Journey(
+                id=1, scheduled_departure=_et(20, 21), scheduled_arrival=_et(21, 42)
+            )
+        ]
+        matched, outcomes = match_journeys([*bad_runs, _run("lirr_1978")], journeys)
+        assert list(matched) == [1]
+        assert outcomes == {"LIRR_matched": 1}
+
 
 class TestCarLevels:
     def test_first_reading_sets_the_order(self) -> None:
@@ -236,6 +333,19 @@ class TestCarLevels:
         assert levels is None
         assert order == [car["number"] for car in cars]
 
+    def test_transient_empty_cars_preserves_existing_car_order(self) -> None:
+        existing_order = [4043, 4042, 4092, 4093]
+        levels, kept = car_levels([], existing_order)
+        assert levels is None
+        assert kept == existing_order
+
+        # Also preserves order when a car entry is malformed (missing number).
+        levels_bad, kept_bad = car_levels(
+            [{"revenue": True, "loading": "EMPTY"}], existing_order
+        )
+        assert levels_bad is None
+        assert kept_bad == existing_order
+
 
 class TestApplyRun:
     def test_new_journey_gets_car_count_and_live_reading(self) -> None:
@@ -268,7 +378,8 @@ class TestApplyRun:
 class TestApplyStopForecasts:
     def test_forecasts_land_on_stops_with_the_same_scheduled_time(self) -> None:
         stops = [
-            JourneyStop(station_code="NY", scheduled_departure=_et(20, 21)),
+            # Penn Station GTFS departure is 20:22, 60s after details.stops[0] (20:21).
+            JourneyStop(station_code="NY", scheduled_departure=_et(20, 22)),
             JourneyStop(station_code="WDD", scheduled_arrival=_et(20, 33)),
             JourneyStop(station_code="MIN", scheduled_departure=_et(20, 58, 20)),
             # Ronkonkoma's forecast is NO_DATA, so it stays empty.
@@ -289,10 +400,17 @@ class TestApplyStopForecasts:
         assert count == 3
 
 
-async def _add_lirr_1978(session: AsyncSession) -> TrainJourney:
+async def _add_lirr_1978(
+    session: AsyncSession,
+    *,
+    train_id: str = "L1978",
+    is_expired: bool = False,
+    is_cancelled: bool = False,
+    is_completed: bool = False,
+) -> TrainJourney:
     """LIRR 1978 as the GTFS-RT collector stores it: departed Penn 20:22:20."""
     journey = TrainJourney(
-        train_id="L1978",
+        train_id=train_id,
         journey_date=date(2026, 12, 4),
         data_source="LIRR",
         observation_type="OBSERVED",
@@ -302,6 +420,9 @@ async def _add_lirr_1978(session: AsyncSession) -> TrainJourney:
         terminal_station_code="RON",
         scheduled_departure=_et(20, 21),
         scheduled_arrival=_et(21, 42),
+        is_expired=is_expired,
+        is_cancelled=is_cancelled,
+        is_completed=is_completed,
     )
     session.add(journey)
     for sequence, (code, scheduled, departed) in enumerate(
@@ -391,6 +512,72 @@ class TestCollect:
         db_session.expire_all()
         stored = await db_session.get(TrainJourney, journey_id)
         assert stored is not None and stored.crowding is None
+
+    async def test_traintime_disable_flag_skips_collection(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        journey_id = (await _add_lirr_1978(db_session)).id
+        monkeypatch.setenv("TRACKRAT_DISABLED_DATA_SOURCES", "TRAINTIME")
+        get_settings.cache_clear()
+        try:
+            stats = await TrainTimeCollector().collect(db_session, [_run("lirr_1978")])
+        finally:
+            monkeypatch.delenv("TRACKRAT_DISABLED_DATA_SOURCES")
+            get_settings.cache_clear()
+        assert stats == {"runs": 0, "unknown_ratings": []}
+        db_session.expire_all()
+        stored = await db_session.get(TrainJourney, journey_id)
+        assert stored is not None and stored.crowding is None
+
+    async def test_expired_cancelled_and_completed_journeys_are_excluded(
+        self, db_session: AsyncSession
+    ) -> None:
+        active_id = (await _add_lirr_1978(db_session, train_id="L1978")).id
+        expired_id = (
+            await _add_lirr_1978(db_session, train_id="L1978_EXP", is_expired=True)
+        ).id
+        cancelled_id = (
+            await _add_lirr_1978(db_session, train_id="L1978_CANC", is_cancelled=True)
+        ).id
+        completed_id = (
+            await _add_lirr_1978(db_session, train_id="L1978_DONE", is_completed=True)
+        ).id
+
+        stats = await TrainTimeCollector().collect(db_session, [_run("lirr_1978")])
+        print(f"stats={stats}")
+        assert stats["LIRR_matched"] == 1
+        assert stats.get("LIRR_ambiguous", 0) == 0
+
+        db_session.expire_all()
+        active = await db_session.get(TrainJourney, active_id)
+        assert active is not None and active.car_count == 10
+        for inactive_id in (expired_id, cancelled_id, completed_id):
+            inactive = await db_session.get(TrainJourney, inactive_id)
+            assert inactive is not None and inactive.crowding is None
+
+    async def test_malformed_run_does_not_abort_valid_batch(
+        self, db_session: AsyncSession
+    ) -> None:
+        journey_id = (await _add_lirr_1978(db_session)).id
+        malformed_runs: list[dict[str, Any]] = [
+            {"train_id": "BAD_DATE", "railroad": "LIRR", "run_date": "not-a-date"},
+            {"train_id": "NO_DETAILS", "railroad": "LIRR", "run_date": "2026-12-04"},
+            {
+                "train_id": "BAD_STOP_TIME",
+                "railroad": "LIRR",
+                "run_date": "2026-12-04",
+                "details": {"stops": [{"sched_time": "nope"}]},
+            },
+        ]
+        stats = await TrainTimeCollector().collect(
+            db_session, [*malformed_runs, _run("lirr_1978")]
+        )
+        print(f"stats={stats}")
+        assert stats["LIRR_matched"] == 1
+        assert stats["changed_journeys"] == 1
+        db_session.expire_all()
+        stored = await db_session.get(TrainJourney, journey_id)
+        assert stored is not None and stored.car_count == 10
 
     async def test_reading_from_another_day_matches_nothing(
         self, db_session: AsyncSession

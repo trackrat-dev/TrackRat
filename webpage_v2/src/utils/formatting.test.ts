@@ -114,5 +114,6 @@ describe('formatCrowdingLine', () => {
   it('returns null when nothing is known', () => {
     expect(formatCrowdingLine(undefined, undefined)).toBeNull();
     expect(formatCrowdingLine(0, null)).toBeNull();
+    expect(formatCrowdingLine(-1, null)).toBeNull();
   });
 });

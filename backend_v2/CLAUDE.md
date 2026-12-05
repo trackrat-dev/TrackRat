@@ -389,7 +389,7 @@ The APScheduler runs in-process and handles:
 - **Every 3 min**: WMATA/DC Metro collection (REST API, requires API key)
 - **Every 2 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT; 2 min because a delay-only feed drifts a full cycle on a train losing time, #2001)
 - **Every 4 min**: SEPTA Metro collection (unified, route-filtered GTFS-RT, schedule-first)
-- **Every 2 min**: TrainTime crowding collection (Metro-North + LIRR car counts and crowding; skipped only when both are disabled)
+- **Every 2 min**: TrainTime crowding collection (Metro-North + LIRR car counts and crowding; skipped when `TRAINTIME` is disabled or both `MNR` and `LIRR` are disabled)
 - **Every 5 min**: Journey update checks for active trains
 - **Every 15 min**: NJT journey maintenance (silent-cancellation reconcile + old-journey expiry sweeps, re-homed from the dead `JourneyCollector.collect()` pipeline, #1497)
 - **Every 2 min**: Legacy partition backfill (`journey_stops`/`segment_transit_times`; no-ops once the `*_legacy` tables are dropped — see "Partitioning")

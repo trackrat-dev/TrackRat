@@ -9,7 +9,7 @@ from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, inspect, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -1958,8 +1958,17 @@ class DepartureService:
                             await self._update_stops_from_embedded_data(
                                 db, journey, stops_data
                             )
+                            journey_state = inspect(journey)
                             await apply_njt_capacity(
-                                db, journey, train_data.get("CAPACITY") or []
+                                db,
+                                journey,
+                                train_data.get("CAPACITY") or [],
+                                stops=(
+                                    journey.stops
+                                    if journey_state is not None
+                                    and "stops" not in journey_state.unloaded
+                                    else None
+                                ),
                             )
                             journey.has_complete_journey = True
                             journey.stops_count = len(stops_data)

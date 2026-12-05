@@ -110,6 +110,8 @@ def crowding_cue(
 ) -> Crowding | None:
     """Pick what to tell a rider: a fresh live reading, else the forecast for
     their stop, else nothing."""
+    if journey.is_cancelled or journey.is_completed:
+        return None
     live = journey.crowding
     if live:
         observed_at = datetime.fromisoformat(live["observed_at"])

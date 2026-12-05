@@ -182,3 +182,19 @@ class TestCrowdingCue:
         assert cue is not None
         assert cue.observed_at == NOW - timedelta(minutes=1)
         assert cue.model_dump(mode="json")["observed_at"] == "2026-12-03T17:29:00-05:00"
+
+    def test_cancelled_train_gets_no_cue(self) -> None:
+        journey = self._journey(NOW - timedelta(minutes=1))
+        journey.is_cancelled = True
+        stop = JourneyStop(station_code="MKAT", crowding_forecast="MANY_SEATS")
+        assert crowding_cue(journey, stop, NOW) is None
+
+    def test_completed_train_gets_no_cue_even_after_live_reading_ages_out(self) -> None:
+        stop = JourneyStop(station_code="MKAT", crowding_forecast="MANY_SEATS")
+        fresh = self._journey(NOW - timedelta(minutes=1))
+        fresh.is_completed = True
+        assert crowding_cue(fresh, stop, NOW) is None
+
+        stale = self._journey(NOW - LIVE_MAX_AGE - timedelta(minutes=5))
+        stale.is_completed = True
+        assert crowding_cue(stale, stop, NOW) is None

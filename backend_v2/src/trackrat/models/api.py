@@ -397,7 +397,14 @@ class NJTransitTrainData(BaseModel):
     TRANSFERAT: str = ""
     STOPS: list[NJTransitStopData]
     # Passenger counts for trains with counters (collectors/njt/capacity.py).
-    CAPACITY: list[dict[str, Any]] = []
+    CAPACITY: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("CAPACITY", mode="before")
+    @classmethod
+    def coerce_capacity(cls, v: Any) -> list[dict[str, Any]]:
+        if not isinstance(v, list):
+            return []
+        return [item for item in v if isinstance(item, dict)]
 
 
 # Amtrak API Models
