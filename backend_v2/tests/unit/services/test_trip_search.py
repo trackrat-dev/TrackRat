@@ -24,6 +24,7 @@ from trackrat.config.transfer_points import (
     get_transfer_points,
 )
 from trackrat.models.api import (
+    Crowding,
     DataFreshness,
     LineInfo,
     SimpleStationInfo,
@@ -153,6 +154,24 @@ class TestDepartureToLeg:
         dep = _make_departure()
         leg = _departure_to_leg(dep)
         assert leg.train_position is not None
+
+    def test_carries_car_count_and_crowding(self):
+        dep = _make_departure()
+        dep.car_count = 10
+        dep.crowding = Crowding(
+            level="FEW_SEATS",
+            quieter_section="rear",
+            source="live",
+            observed_at=datetime.now(ET),
+            summary="Few seats left · more room in the back",
+        )
+        leg = _departure_to_leg(dep)
+        assert leg.car_count == 10
+        assert leg.crowding == dep.crowding
+
+    def test_unknown_crowding_stays_empty(self):
+        leg = _departure_to_leg(_make_departure())
+        assert leg.car_count is None and leg.crowding is None
 
 
 class TestMakeDirectTrip:

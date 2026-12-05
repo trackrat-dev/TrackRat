@@ -891,6 +891,8 @@ class TripLeg(BaseModel):
     observation_type: str = "OBSERVED"
     is_cancelled: bool = False
     train_position: TrainPosition | None = None
+    car_count: int | None = None
+    crowding: Crowding | None = None  # at the boarding stop
 
     @field_serializer("journey_date")
     def serialize_journey_date(self, journey_date: date) -> str:
