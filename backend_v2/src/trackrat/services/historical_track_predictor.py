@@ -268,17 +268,27 @@ class HistoricalTrackPredictor:
     ) -> dict[str, Any] | None:
         """Get track distribution for specific train ID."""
 
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
 
         # Query historical track assignments for this train
         query = (
             select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.train_id == train_id,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                     JourneyStop.track.is_not(None),
                 )
             )
@@ -331,16 +341,26 @@ class HistoricalTrackPredictor:
             else_=1440 - raw_diff,
         )
 
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
 
         query = (
             select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.line_code == line_code,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                     JourneyStop.track.is_not(None),
                     JourneyStop.scheduled_departure.is_not(None),
                     circular_diff <= TIME_WINDOW_MINUTES,
@@ -374,16 +394,26 @@ class HistoricalTrackPredictor:
     ) -> dict[str, Any] | None:
         """Get track distribution for trains on this line."""
 
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
 
         query = (
             select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.line_code == line_code,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                     JourneyStop.track.is_not(None),
                 )
             )
@@ -414,16 +444,26 @@ class HistoricalTrackPredictor:
     ) -> dict[str, Any] | None:
         """Get track distribution for service provider."""
 
-        cutoff_date = now_et().date() - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        today = now_et().date()
+        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+        max_date = today + timedelta(days=1)
 
         query = (
             select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.data_source == data_source,
                     TrainJourney.journey_date >= cutoff_date,
+                    JourneyStop.journey_date >= cutoff_date,
+                    JourneyStop.journey_date <= max_date,
                     JourneyStop.track.is_not(None),
                 )
             )

@@ -251,7 +251,10 @@ class DirectArrivalForecaster:
         if len(station_codes) < 2:
             return {}
 
-        cutoff_time = now_et() - timedelta(hours=self.LOOKBACK_HOURS)
+        now = now_et()
+        cutoff_time = now - timedelta(hours=self.LOOKBACK_HOURS)
+        min_date = (now - timedelta(days=1)).date()
+        max_date = (now + timedelta(days=1)).date()
         unique_codes = list(dict.fromkeys(station_codes))  # dedupe preserving order
 
         # Single query: fetch all recent stops at relevant stations
@@ -267,13 +270,22 @@ class DirectArrivalForecaster:
                     JourneyStop.actual_arrival, JourneyStop.scheduled_arrival
                 ).label("arrival_time"),
             )
-            .join(TrainJourney, JourneyStop.journey_id == TrainJourney.id)
+            .join(
+                TrainJourney,
+                and_(
+                    JourneyStop.journey_id == TrainJourney.id,
+                    JourneyStop.journey_date == TrainJourney.journey_date,
+                ),
+            )
             .where(
                 and_(
                     TrainJourney.data_source == data_source,
                     JourneyStop.station_code.in_(unique_codes),
-                    # Narrow scan to recent journeys only
-                    TrainJourney.journey_date >= (now_et() - timedelta(days=1)).date(),
+                    # Narrow scan to recent journeys only (and prune journey_stops partitions)
+                    TrainJourney.journey_date >= min_date,
+                    TrainJourney.journey_date <= max_date,
+                    JourneyStop.journey_date >= min_date,
+                    JourneyStop.journey_date <= max_date,
                     JourneyStop.stop_sequence.isnot(None),
                 )
             )
