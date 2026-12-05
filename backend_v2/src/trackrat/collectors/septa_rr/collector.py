@@ -253,7 +253,7 @@ class SeptaRailCollector:
         except Exception as e:
             logger.error(f"SEPTA RR collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

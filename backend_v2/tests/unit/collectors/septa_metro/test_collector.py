@@ -263,10 +263,32 @@ class TestCollect:
             "trackrat.collectors.septa_metro.collector.reconcile_journey_omissions",
             new_callable=AsyncMock,
         ) as reconcile:
-            stats = await collector.collect(mock_session)
+            with pytest.raises(RuntimeError, match="all 1 trips failed"):
+                await collector.collect(mock_session)
 
-        assert stats["errors"] == 2
         reconcile.assert_not_awaited()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_outer_db_error_propagates_after_rollback(
+        self, collector, mock_client, mock_session
+    ):
+        """Outer DB/commit errors must propagate after rollback (#2099)."""
+        mock_client.get_all_arrivals.return_value = [
+            _arrival("SEPM1272", "trip_1", "M1", _T)
+        ]
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+        mock_session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+
+        with patch(
+            "trackrat.collectors.septa_metro.collector.reconcile_journey_omissions",
+            new_callable=AsyncMock,
+            return_value=0,
+        ):
+            with pytest.raises(OSError, match="db connection lost"):
+                await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()
 
 
 class TestResolveServiceDates:
