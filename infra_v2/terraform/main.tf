@@ -39,7 +39,7 @@ provider "google" {
 # shared variable instead so both environments move together.
 locals {
   # Where clients reach the API, advertised by the api_url output and probed by
-  # the production uptime check (monitoring.tf). Staging's API is served at
+  # the uptime check (monitoring.tf). Staging's API is served at
   # staging-api.trackrat.net via the Cloudflare Tunnel: Universal SSL covers only
   # the apex and ONE subdomain level (the edge cert's SANs are trackrat.net and
   # *.trackrat.net), so the two-label staging.apiv2.trackrat.net cannot be proxied

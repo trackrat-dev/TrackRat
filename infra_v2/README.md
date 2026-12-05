@@ -347,8 +347,9 @@ Steps 2–3 run while the current instance keeps serving (it only pulls images a
 
 Cloud Build does the deploying; `.github/workflows/ci-cd-v2.yml` is what gates the
 change first. It runs on pushes to `main`/`production` and PRs to `main`, filtered to
-`backend_v2/**`, `infra_v2/**`, `webpage_v2/**`, `.github/workflows/ci-cd-v2.yml`, and
-`ios/TrackRat/Shared/RouteTopology.swift`. Jobs: **Backend Tests**, **Terraform
+`backend_v2/**`, `infra_v2/**`, `webpage_v2/**`, `scripts/**`,
+`.github/workflows/ci-cd-v2.yml`, and `ios/TrackRat/Shared/RouteTopology.swift`. Jobs:
+**Backend Tests**, **Terraform
 Validation**, **Webpage Test & Build**, **Docker Build Test**, **CI Summary**.
 
 Terraform Validation runs `terraform fmt -check -recursive` before `terraform init` and

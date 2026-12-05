@@ -3302,7 +3302,7 @@ class GTFSService:
             )
             .distinct()
         )
-        departure_times = list(result.scalars().all())
+        departure_times = [t for t in result.scalars().all() if t is not None]
         if len(departure_times) != 1:
             if departure_times:
                 logger.warning(

@@ -1,10 +1,19 @@
-# Uptime Monitoring (Production Only)
+# Uptime Monitoring (Production + Staging)
+#
+# Both workspaces share var.project_id, so staging resources include an
+# explicit ${var.environment} suffix to avoid colliding with production's names
+# and keep production's Terraform plan a no-op (count = 1 also preserves the
+# existing [0] state addresses in production). Staging probes every 5 minutes
+# and alerts after 15 minutes of continuous failure so deploys and SPOT VM
+# preemptions do not false-page while prolonged outages (#1992) are caught.
+#
+# All log-based alert policies below remain production-only.
 
 # Email notification channel
 resource "google_monitoring_notification_channel" "email" {
-  count = var.environment == "production" ? 1 : 0
+  count = 1
 
-  display_name = "TrackRat Alerts"
+  display_name = var.environment == "production" ? "TrackRat Alerts" : "TrackRat Alerts (${var.environment})"
   type         = "email"
 
   labels = {
@@ -16,11 +25,11 @@ resource "google_monitoring_notification_channel" "email" {
 
 # Uptime check - monitors /health/ready endpoint
 resource "google_monitoring_uptime_check_config" "api_health" {
-  count = var.environment == "production" ? 1 : 0
+  count = 1
 
-  display_name = "trackrat-api-health"
+  display_name = var.environment == "production" ? "trackrat-api-health" : "trackrat-${var.environment}-api-health"
   timeout      = "10s"
-  period       = "60s"
+  period       = var.environment == "production" ? "60s" : "300s"
 
   selected_regions = ["USA_OREGON", "USA_IOWA", "USA_VIRGINIA"]
 
@@ -42,11 +51,12 @@ resource "google_monitoring_uptime_check_config" "api_health" {
   depends_on = [google_project_service.apis["monitoring.googleapis.com"]]
 }
 
-# Alert policy - fires after 2 consecutive check failures
+# Alert policy - fires after sustained /health/ready uptime check failures
+# (2 minutes in production, 15 minutes in staging to ride out deploys and SPOT preemptions)
 resource "google_monitoring_alert_policy" "api_unavailable" {
-  count = var.environment == "production" ? 1 : 0
+  count = 1
 
-  display_name = "API Unavailable"
+  display_name = var.environment == "production" ? "API Unavailable" : "API Unavailable (${var.environment})"
   combiner     = "OR"
 
   conditions {
@@ -56,10 +66,10 @@ resource "google_monitoring_alert_policy" "api_unavailable" {
       filter          = "resource.type = \"uptime_url\" AND metric.type = \"monitoring.googleapis.com/uptime_check/check_passed\" AND metric.labels.check_id = \"${google_monitoring_uptime_check_config.api_health[0].uptime_check_id}\""
       comparison      = "COMPARISON_LT"
       threshold_value = 1
-      duration        = "120s"
+      duration        = var.environment == "production" ? "120s" : "900s"
 
       aggregations {
-        alignment_period   = "60s"
+        alignment_period   = var.environment == "production" ? "60s" : "300s"
         per_series_aligner = "ALIGN_NEXT_OLDER"
       }
     }
