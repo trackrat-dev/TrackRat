@@ -1958,7 +1958,7 @@ class DepartureService:
                             await self._update_stops_from_embedded_data(
                                 db, journey, stops_data
                             )
-                            journey_state = inspect(journey)
+                            journey_state = inspect(journey, raiseerr=False)
                             await apply_njt_capacity(
                                 db,
                                 journey,
