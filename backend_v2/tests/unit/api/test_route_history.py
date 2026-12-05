@@ -30,6 +30,7 @@ async def _create_journey(
     train_id: str,
     stops: list[dict],
     is_cancelled: bool = False,
+    has_complete_journey: bool = True,
     data_source: str = "NJT",
     line_code: str = "NE",
     line_name: str = "Northeast Corridor",
@@ -48,7 +49,7 @@ async def _create_journey(
         observation_type="OBSERVED",
         scheduled_departure=stops[0].get("scheduled_departure", BASE_TIME),
         is_cancelled=is_cancelled,
-        has_complete_journey=True,
+        has_complete_journey=has_complete_journey,
         stops_count=len(stops),
     )
     db.add(journey)
@@ -2216,3 +2217,58 @@ class TestJourneyStopsPartitionBounds:
         print(f"partitions read: {sorted(read)}\n{plan}")
 
         assert read == {"journey_stops_y2025_m06"}
+        # Issue #2090: route_journeys must flatten EXISTS into Semi-Joins
+        # (no correlated SubPlan) and destination_stops must not re-join
+        # train_journeys on its primary key.
+        assert "SubPlan" not in plan, f"Unexpected correlated SubPlan in plan:\n{plan}"
+        assert "Semi Join" in plan, f"Expected Semi Join in plan:\n{plan}"
+        assert (
+            "train_journeys_pkey" not in plan
+        ), f"Unexpected dead train_journeys join in plan:\n{plan}"
+
+    async def test_union_all_branches_are_disjoint_for_cancelled_journeys(
+        self, db_session: AsyncSession
+    ):
+        """A cancelled incomplete journey that already has both origin and
+        destination stops must be counted once, alongside an origin-only
+        cancelled incomplete journey and a normal journey."""
+        await _create_month_partitions(db_session, (2025, 6))
+        # Normal journey (branch 1)
+        await _create_journey(
+            db_session, "normal", _route_stops(BASE_DATE, 0, 2), journey_date=BASE_DATE
+        )
+        # Cancelled, incomplete, origin-only (branch 2)
+        await _create_journey(
+            db_session,
+            "cancel_origin_only",
+            [_route_stops(BASE_DATE, 0, 0)[0]],
+            journey_date=BASE_DATE,
+            is_cancelled=True,
+            has_complete_journey=False,
+        )
+        # Cancelled, incomplete, BOTH stops present (must still only match branch 2)
+        await _create_journey(
+            db_session,
+            "cancel_incomplete_both",
+            _route_stops(BASE_DATE, 0, 0),
+            journey_date=BASE_DATE,
+            is_cancelled=True,
+            has_complete_journey=False,
+        )
+        # Cancelled, complete, origin-only (must be excluded by both branches)
+        await _create_journey(
+            db_session,
+            "cancel_complete_origin_only",
+            [_route_stops(BASE_DATE, 0, 0)[0]],
+            journey_date=BASE_DATE,
+            is_cancelled=True,
+            has_complete_journey=True,
+        )
+        await db_session.commit()
+
+        result = await _run_stats(db_session)
+        print(f"disjoint branch stats: {result}")
+
+        assert result["total_journeys"] == 3
+        assert result["cancellation_rate"] == pytest.approx(2 / 3 * 100)
+        assert result["on_time_percentage"] == 100.0

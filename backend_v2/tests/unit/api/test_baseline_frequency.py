@@ -489,3 +489,165 @@ class TestBaselineDirectionEnforcement:
         assert (
             result is None
         ), f"Reverse-direction trains should not count for NY→TR baseline, got {result}"
+
+
+@pytest.mark.asyncio
+class TestBaselineWindowScaling:
+    """Verify baseline_train_count scales properly for days and hours windows (issue #2090)."""
+
+    async def _seed_weekdays(
+        self, db_session: AsyncSession, train_counts: list[int]
+    ) -> None:
+        """Seed 3 recent weekdays with the given per-day train counts."""
+        weekday_offsets = []
+        for i in range(1, 30):
+            dt = BASE_TIME - timedelta(days=i)
+            if dt.weekday() < 5:
+                weekday_offsets.append(i)
+            if len(weekday_offsets) >= len(train_counts):
+                break
+
+        for day_idx, day_offset in enumerate(weekday_offsets):
+            dep_base = BASE_TIME - timedelta(days=day_offset)
+            for t in range(train_counts[day_idx]):
+                await _create_journey_with_segments(
+                    db_session,
+                    train_id=f"scale_d{day_offset}_t{t}",
+                    segments=[
+                        {
+                            "from_station": "NY",
+                            "to_station": "NP",
+                            "departure_time": dep_base + timedelta(minutes=t * 10),
+                        },
+                        {
+                            "from_station": "NP",
+                            "to_station": "TR",
+                            "departure_time": dep_base + timedelta(minutes=t * 10 + 15),
+                        },
+                    ],
+                    journey_date=(BASE_DATE - timedelta(days=day_offset)),
+                )
+        await db_session.commit()
+
+    async def test_scales_by_days_when_hours_is_none(self, db_session: AsyncSession):
+        """With avg 8.0 trains/day, days=1 -> 8.0, days=7 -> 56.0, days=30 -> 240.0."""
+        await self._seed_weekdays(db_session, [4, 8, 12])
+
+        res_1d = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=None, now=BASE_TIME, days=1
+        )
+        res_7d = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=None, now=BASE_TIME, days=7
+        )
+        res_30d = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=None, now=BASE_TIME, days=30
+        )
+
+        assert res_1d == 8.0, f"Expected 8.0 for days=1, got {res_1d}"
+        assert res_7d == 56.0, f"Expected 56.0 for days=7, got {res_7d}"
+        assert res_30d == 240.0, f"Expected 240.0 for days=30, got {res_30d}"
+
+    async def test_scales_by_hours_fraction_when_hours_gt_1(
+        self, db_session: AsyncSession
+    ):
+        """With avg 8.0 trains/day, hours=3 -> 1.0, hours=6 -> 2.0, hours=24 -> 8.0, hours=168 -> 56.0."""
+        await self._seed_weekdays(db_session, [4, 8, 12])
+
+        res_3h = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=3, now=BASE_TIME
+        )
+        res_6h = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=6, now=BASE_TIME
+        )
+        res_24h = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=24, now=BASE_TIME
+        )
+        res_168h = await _calculate_baseline_train_count(
+            db_session, "NJT", ["NY"], ["TR"], hours=168, now=BASE_TIME
+        )
+
+        assert res_3h == 1.0, f"Expected 1.0 for hours=3, got {res_3h}"
+        assert res_6h == 2.0, f"Expected 2.0 for hours=6, got {res_6h}"
+        assert res_24h == 8.0, f"Expected 8.0 for hours=24, got {res_24h}"
+        assert res_168h == 56.0, f"Expected 56.0 for hours=168, got {res_168h}"
+
+    async def test_compute_route_history_forwards_days_to_baseline(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ):
+        """compute_route_history passes `days` through to _calculate_baseline_train_count."""
+        from trackrat.api import routes as routes_mod
+
+        await self._seed_weekdays(db_session, [4, 8, 12])
+        monkeypatch.setattr(routes_mod, "now_et", lambda: normalize_to_et(BASE_TIME))
+
+        resp_1d = await routes_mod.compute_route_history(
+            db_session, "NY", "TR", "NJT", days=1
+        )
+        resp_30d = await routes_mod.compute_route_history(
+            db_session, "NY", "TR", "NJT", days=30
+        )
+
+        assert resp_1d.route.baseline_train_count == 8.0
+        assert resp_30d.route.baseline_train_count == 240.0
+
+
+@pytest.mark.asyncio
+class TestBaselinePartitionPruning:
+    """segment_transit_times is partitioned by departure_time; both stt and stt2
+    must prune partitions older than the 30-day baseline window (issue #2090)."""
+
+    async def test_prunes_historical_segment_transit_times_partitions(
+        self, db_session: AsyncSession
+    ):
+        from sqlalchemy import text
+
+        from tests.fixtures.partition_scans import partitions_read
+        from trackrat.db.partitioning import create_partition_sql, get_partitioned_table
+
+        pt = get_partitioned_table("segment_transit_times")
+        for year, month in ((2025, 4), (2025, 5), (2025, 6)):
+            await db_session.execute(text(create_partition_sql(pt, year, month)))
+        await db_session.commit()
+
+        # April rows are >30 days before BASE_TIME (2025-06-18) and must be pruned.
+        for label, dep_time in (
+            ("apr", datetime(2025, 4, 15, 12, 0, tzinfo=UTC)),
+            ("may_1", datetime(2025, 5, 22, 12, 0, tzinfo=UTC)),
+            ("jun_1", datetime(2025, 6, 10, 12, 0, tzinfo=UTC)),
+            ("jun_2", datetime(2025, 6, 17, 12, 0, tzinfo=UTC)),
+        ):
+            await _create_journey_with_segments(
+                db_session,
+                train_id=f"part_{label}",
+                segments=[
+                    {
+                        "from_station": "NY",
+                        "to_station": "NP",
+                        "departure_time": dep_time,
+                    },
+                    {
+                        "from_station": "NP",
+                        "to_station": "TR",
+                        "departure_time": dep_time + timedelta(minutes=15),
+                    },
+                ],
+                journey_date=dep_time.date(),
+            )
+        await db_session.commit()
+
+        read, plan = await partitions_read(
+            db_session,
+            "segment_transit_times",
+            lambda: _calculate_baseline_train_count(
+                db_session, "NJT", ["NY"], ["TR"], hours=None, now=BASE_TIME, days=30
+            ),
+        )
+        print(f"segment_transit_times partitions read: {sorted(read)}\n{plan}")
+
+        assert "segment_transit_times_y2025_m04" not in read
+        assert "segment_transit_times_default" not in read
+        assert read <= {
+            "segment_transit_times_y2025_m05",
+            "segment_transit_times_y2025_m06",
+        }
+        assert len(read) >= 1
