@@ -3184,6 +3184,7 @@ class GTFSService:
             return None
 
         db_trip_id: int | None = None
+        trip_train_id: str | None = None
         realtime_trip_id = (
             _subway_realtime_trip_id(gtfs_trip_id) if data_source == "SUBWAY" else None
         )
@@ -3230,6 +3231,8 @@ class GTFSService:
                     )
                     return None
             db_trip_id = trip_row.id
+            if isinstance(trip_row.train_id, str) and trip_row.train_id:
+                trip_train_id = trip_row.train_id
 
         stops_result = await db.execute(
             select(
@@ -3256,14 +3259,15 @@ class GTFSService:
             )
             if not arrival_dt:
                 continue
-            stops.append(
-                {
-                    "station_code": row.station_code,
-                    "stop_sequence": row.stop_sequence,
-                    "arrival_time": arrival_dt,
-                    "departure_time": departure_dt or arrival_dt,
-                }
-            )
+            stop_dict: dict[str, Any] = {
+                "station_code": row.station_code,
+                "stop_sequence": row.stop_sequence,
+                "arrival_time": arrival_dt,
+                "departure_time": departure_dt or arrival_dt,
+            }
+            if trip_train_id is not None:
+                stop_dict["train_id"] = trip_train_id
+            stops.append(stop_dict)
 
         return stops if stops else None
 

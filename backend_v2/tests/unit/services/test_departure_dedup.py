@@ -710,6 +710,65 @@ class TestMergeDepartures:
         print(f"merged: {[(d.train_id, d.line.code, d.data_source) for d in merged]}")
         assert sorted(d.train_id for d in merged) == ["1785", "3801", "X1", "X2"]
 
+    def test_same_train_id_far_apart_in_scheduled_time_is_not_suppressed(self):
+        """SEPTA 5309P (08:51) and 5309 (09:38) colliding on train_id 'MED5309'
+        are 47 minutes apart; the earlier realtime row must suppress only its
+        own 08:51 GTFS twin and leave the 09:38 GTFS departure intact (#2087)."""
+        t_early = ET.localize(datetime(2026, 11, 29, 8, 51))
+        t_late = ET.localize(datetime(2026, 11, 29, 9, 38))
+
+        realtime = [
+            self._create_departure(
+                "MED5309", "MED", t_early, data_source="SEPTA_RR"
+            )
+        ]
+        gtfs = [
+            self._create_departure(
+                "MED5309", "MED", t_early, data_source="SEPTA_RR"
+            ),
+            self._create_departure(
+                "MED5309", "MED", t_late, data_source="SEPTA_RR"
+            ),
+        ]
+
+        merged = self.service._merge_departures(realtime, gtfs)
+
+        times = [d.departure.scheduled_time for d in merged]
+        print(f"merged times: {times}")
+        assert times == [t_early, t_late]
+
+    def test_cancelled_realtime_does_not_suppress_later_colliding_gtfs_run(self):
+        """A cancelled earlier run under a colliding train_id suppresses its
+        own GTFS twin but not a distinct later run sharing the same id (#2087)."""
+        t_early = ET.localize(datetime(2026, 11, 29, 8, 51))
+        t_late = ET.localize(datetime(2026, 11, 29, 9, 38))
+
+        realtime = [
+            self._create_departure(
+                "MED5309",
+                "MED",
+                t_early,
+                data_source="SEPTA_RR",
+                is_cancelled=True,
+            )
+        ]
+        gtfs = [
+            self._create_departure(
+                "MED5309", "MED", t_early, data_source="SEPTA_RR"
+            ),
+            self._create_departure(
+                "MED5309", "MED", t_late, data_source="SEPTA_RR"
+            ),
+        ]
+
+        merged = self.service._merge_departures(realtime, gtfs)
+
+        assert len(merged) == 2
+        assert merged[0].departure.scheduled_time == t_early
+        assert merged[0].is_cancelled is True
+        assert merged[1].departure.scheduled_time == t_late
+        assert merged[1].is_cancelled is False
+
 
 class TestDedupeScheduledObservedCollisions:
     """Tests for _dedupe_scheduled_observed_collisions.

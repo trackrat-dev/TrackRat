@@ -1108,6 +1108,19 @@ class TestNormTrainNumber:
     def test_non_numeric_whitespace_stripped(self):
         assert _norm_train_number("  ab ") == "AB"
 
+    def test_preserves_trailing_letter_suffix(self):
+        """5309P and 5309 are distinct SEPTA RR runs (#2087)."""
+        assert _norm_train_number("5309P") == "5309P"
+        assert _norm_train_number("5309p") == "5309P"
+        assert _norm_train_number("MED5309P") == "5309P"
+        assert _norm_train_number("MED5309") == "5309"
+        assert _norm_train_number("MED5309P") != _norm_train_number("MED5309")
+
+    def test_strips_disambiguation_suffix(self):
+        """TrackRat's _HHMM collision suffix normalizes back to the train number (#2087)."""
+        assert _norm_train_number("MED5309_0928") == "5309"
+        assert _norm_train_number("MED5309P_0843") == "5309P"
+
 
 # --- Tests for compare_by_train_number (issue #1575) ---
 
@@ -1192,6 +1205,52 @@ class TestCompareByTrainNumber:
 
         assert len(result.matches) == 1
         assert len(result.tr_only) == 1  # the duplicate isn't silently dropped
+
+    def test_suffixed_5309p_does_not_pair_against_5309(self):
+        """Departed MED5309P at 08:51 must not pair against GT 5309 at 09:38 (#2087)."""
+        gt = [_gt(minutes_offset=50, train_id="5309")]
+        tr = [_tr(minutes_offset=3, train_id="MED5309P")]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert result.matches == []
+        assert [g.train_id for g in result.gt_only] == ["5309"]
+        assert [t.train_id for t in result.tr_only] == ["MED5309P"]
+
+    def test_same_number_pairs_closest_run_not_earlier_departed_run(self):
+        """With hide_departed=false, TR holds both departed 08:51 MED5309 and
+        upcoming 09:38 MED5309_0928; GT 5309 at 09:38 must pair with 09:38 (#2087)."""
+        gt = [_gt(minutes_offset=50, train_id="5309")]
+        tr = [
+            _tr(minutes_offset=3, train_id="MED5309"),
+            _tr(minutes_offset=50, train_id="MED5309_0928"),
+        ]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert len(result.matches) == 1
+        assert result.matches[0].tr.train_id == "MED5309_0928"
+        assert result.matches[0].delta_seconds == 0
+        assert result.matches[0].within_tolerance is True
+        assert [t.train_id for t in result.tr_only] == ["MED5309"]
+
+    def test_multiple_same_number_runs_pair_in_time_order(self):
+        gt = [
+            _gt(minutes_offset=10, train_id="5309"),
+            _gt(minutes_offset=57, train_id="5309"),
+        ]
+        tr = [
+            _tr(minutes_offset=58, train_id="MED5309_0928"),
+            _tr(minutes_offset=10, train_id="MED5309"),
+        ]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert len(result.matches) == 2
+        assert [(m.tr.train_id, m.delta_seconds) for m in result.matches] == [
+            ("MED5309", 0),
+            ("MED5309_0928", 60),
+        ]
+        assert all(m.within_tolerance for m in result.matches)
+        assert result.gt_only == []
+        assert result.tr_only == []
 
     def test_empty_gt(self):
         tr = [_tr(minutes_offset=10, train_id="8312")]

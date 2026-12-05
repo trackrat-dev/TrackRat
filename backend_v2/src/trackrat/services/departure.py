@@ -2623,6 +2623,14 @@ class DepartureService:
             )
         return result
 
+    # Maximum scheduled-departure spread for a real-time row's primary key
+    # (train_id + journey_date + data_source) to suppress a static GTFS row.
+    # Wide enough for realistic GTFS-vs-API schedule republishes (e.g. NJT's
+    # 3-min shift in #1921) while keeping colliding same-day runs under the
+    # same train number (e.g. SEPTA 5309P at 08:51 vs 5309 at 09:38, #2087)
+    # from suppressing each other.
+    PRIMARY_KEY_TIME_TOLERANCE = timedelta(minutes=15)
+
     def _merge_departures(
         self,
         realtime: list[TrainDeparture],
@@ -2632,7 +2640,9 @@ class DepartureService:
         """Merge real-time and GTFS departures, preferring real-time.
 
         Deduplication uses two keys:
-        1. Primary: normalized train_id (handles Amtrak A-prefix mismatch)
+        1. Primary: normalized train_id + scheduled-time proximity
+           (``PRIMARY_KEY_TIME_TOLERANCE``; handles Amtrak A-prefix mismatch
+           without letting an earlier colliding same-day run hide a later one)
         2. Fallback: normalized line + time with ±1 minute tolerance
 
         Cancelled real-time trains suppress their GTFS counterparts, and so
@@ -2643,22 +2653,18 @@ class DepartureService:
         at the same minute.
         """
         suppressed = suppressed_primary_keys or set()
-        # Build indexes from real-time departures
-        primary_keys: set[str] = set()
+        # Build indexes from real-time departures (both active and cancelled).
+        primary_times: dict[str, list[datetime | None]] = {}
         fallback_keys: set[str] = set()
-        cancelled_primary: set[str] = set()
-        cancelled_fallback: set[str] = set()
 
         for dep in realtime:
             primary, fallbacks = self._make_dedup_keys(dep)
             if primary:
-                primary_keys.add(primary)
-                if dep.is_cancelled:
-                    cancelled_primary.add(primary)
+                primary_times.setdefault(primary, []).append(
+                    dep.departure.scheduled_time
+                )
             # Add all fallback keys (includes ±1 minute tolerance)
             fallback_keys.update(fallbacks)
-            if dep.is_cancelled:
-                cancelled_fallback.update(fallbacks)
 
         # Start with all real-time trains
         merged = list(realtime)
@@ -2678,18 +2684,24 @@ class DepartureService:
                     )
                     fallbacks += self._make_dedup_keys(alternate)[1]
 
-            # Check primary key match
-            if primary and primary in primary_keys:
-                continue
-            if primary and primary in cancelled_primary:
-                continue
+            # Check primary key match (terminating-here suppression is
+            # unconditional; real-time matches require scheduled-time proximity
+            # so a same-day train_id collision cannot hide a later run, #2087).
             if primary and primary in suppressed:
                 continue
+            if primary and primary in primary_times:
+                gtfs_sched = gtfs_dep.departure.scheduled_time
+                if any(
+                    rt_sched is None
+                    or gtfs_sched is None
+                    or abs(safe_datetime_subtract(rt_sched, gtfs_sched))
+                    <= self.PRIMARY_KEY_TIME_TOLERANCE
+                    for rt_sched in primary_times[primary]
+                ):
+                    continue
 
             # Check fallback key match - any of the fallback keys matching is sufficient
             if any(fb in fallback_keys for fb in fallbacks):
-                continue
-            if any(fb in cancelled_fallback for fb in fallbacks):
                 continue
 
             # No match found - add GTFS train
