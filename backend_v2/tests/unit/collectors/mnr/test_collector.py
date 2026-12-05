@@ -25,38 +25,19 @@ from trackrat.models.database import JourneyStop, TrainJourney
 class TestGenerateTrainId:
     """Tests for the MNR train ID generation function.
 
-    _generate_train_id accepts only trip_id and extracts the train number
-    from the last 6 characters, keeping only digits (e.g., "trip_123456" -> "M123456").
+    MNR train IDs are keyed on the public train number (the feed entity id,
+    equal to GTFS static trip_short_name), never the GTFS-RT trip_id, which is
+    a new number on every run.
     """
 
-    def test_generates_correct_format_with_m_prefix(self):
-        """Standard trip_id with numeric suffix -> M-prefixed digits."""
-        assert _generate_train_id("trip_123456") == "M123456"
+    def test_prefixes_public_train_number(self):
+        """Train 671 (the 6:58 p.m. Harlem Line train) -> 'M671'."""
+        assert _generate_train_id("671") == "M671"
 
-    def test_extracts_last_6_digits_from_long_trip_id(self):
-        """Long trip_id: last 6 chars '123456' -> 'M123456'."""
-        assert _generate_train_id("MNR_20260119_123456") == "M123456"
-
-    def test_short_numeric_trip_id(self):
-        """Short all-numeric trip_id with no underscores."""
-        assert _generate_train_id("1234") == "M1234"
-
-    def test_mixed_alphanumeric_suffix_keeps_only_digits(self):
-        """Last 6 chars 'BC123\\0' filtered to digits only."""
-        # "tripABC123" -> last 6 = "ABC123" -> digits = "123"
-        assert _generate_train_id("tripABC123") == "M123"
-
-    def test_no_digits_falls_back_to_first_6_chars(self):
-        """Trip_id with no digits in last 6 uses first 6 chars as fallback."""
-        assert _generate_train_id("ABCDEFGH") == "MABCDEF"
-
-    def test_different_trip_ids_produce_different_train_ids(self):
-        """Different trip IDs produce different train IDs."""
-        id1 = _generate_train_id("trip_111111")
-        id2 = _generate_train_id("trip_222222")
-        assert id1 != id2
-        assert id1 == "M111111"
-        assert id2 == "M222222"
+    def test_keeps_lettered_train_numbers(self):
+        """MNR publishes lettered numbers (e.g. 'B1456'); they stay intact so
+        they still match GTFS static trip_short_name."""
+        assert _generate_train_id("B1456") == "MB1456"
 
 
 # =============================================================================
@@ -156,6 +137,7 @@ class TestMNRCollectorCollect:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign="Poughkeepsie",
@@ -168,6 +150,7 @@ class TestMNRCollectorCollect:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign="Poughkeepsie",
@@ -180,6 +163,7 @@ class TestMNRCollectorCollect:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_456",
+                train_number="1500",
                 route_id="2",
                 direction_id=1,
                 headsign="Wassaic",
@@ -238,6 +222,7 @@ class TestMNRCollectorProcessTrip:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123456",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign="Poughkeepsie",
@@ -250,6 +235,7 @@ class TestMNRCollectorProcessTrip:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123456",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign="Poughkeepsie",
@@ -309,8 +295,10 @@ class TestMNRCollectorProcessTrip:
 
         existing_journey = MagicMock(spec=TrainJourney)
         existing_journey.id = 1
-        existing_journey.train_id = "M123456"
+        existing_journey.train_id = "M671"
         existing_journey.data_source = "MNR"
+        existing_journey.is_completed = False
+        existing_journey.is_cancelled = False
         existing_journey.stops = [mock_stop_gct, mock_stop_m125]
 
         journey_result = MagicMock()
@@ -369,6 +357,7 @@ class TestMNRCollectorProcessTrip:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -381,6 +370,7 @@ class TestMNRCollectorProcessTrip:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -450,7 +440,7 @@ class TestMNRCollectorJourneyDetails:
         # Create journey with stops
         journey = MagicMock(spec=TrainJourney)
         journey.id = 1
-        journey.train_id = "M123456"
+        journey.train_id = "M671"
         journey.data_source = "MNR"
 
         stop1 = MagicMock(spec=JourneyStop)
@@ -481,6 +471,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123456",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -493,6 +484,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123456",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -541,19 +533,19 @@ class TestMNRCollectorJourneyDetails:
         self, collector, mock_client, mock_session
     ):
         """Regression test: when two trips share the same stations (same line),
-        the JIT must use exact train_id matching (regenerating from trip_id) instead
-        of fuzzy time proximity.
+        the JIT must use exact train_id matching (regenerating from each trip's
+        train number) instead of fuzzy time proximity.
 
-        Scenario: journey was created from a trip whose last 6 digits are "631700"
-        (train M631700). The feed has two trips on the same line. trip_wrong has a
-        closer departure time, but trip_correct is the actual train.
+        Scenario: journey is train M671. The feed has two trips on the same
+        line. trip_wrong (train 673) has a closer departure time, but
+        trip_correct is the actual train.
         """
         now = datetime.now(timezone.utc)
-        trip_correct = "MNR_trip_631700"  # -> M631700
-        trip_wrong = "MNR_trip_631800"  # -> M631800
+        trip_correct = "3161572"  # train 671
+        trip_wrong = "3161573"  # train 673
 
-        correct_train_id = _generate_train_id(trip_correct)
-        assert correct_train_id == "M631700"
+        correct_train_id = _generate_train_id("671")
+        assert correct_train_id == "M671"
 
         journey = MagicMock(spec=TrainJourney)
         journey.id = 1
@@ -592,6 +584,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id=trip_wrong,
+                train_number="673",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -604,6 +597,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id=trip_wrong,
+                train_number="673",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -617,6 +611,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id=trip_correct,
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -629,6 +624,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id=trip_correct,
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -691,6 +687,7 @@ class TestMNRCollectorJourneyDetails:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="new_trip_reassigned",
+                train_number="675",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -848,6 +845,7 @@ class TestMNRSyntheticOriginNotServed:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_745210",
+                train_number="745",
                 route_id="1",
                 direction_id=0,
                 headsign="Croton-Harmon",
@@ -860,6 +858,7 @@ class TestMNRSyntheticOriginNotServed:
                 station_code="MCRH",
                 gtfs_stop_id="33",
                 trip_id="trip_745210",
+                train_number="745",
                 route_id="1",
                 direction_id=0,
                 headsign="Croton-Harmon",
@@ -877,6 +876,31 @@ class TestMNRSyntheticOriginNotServed:
             for call in mock_session.add.call_args_list
             if isinstance(call.args[0], JourneyStop)
         ]
+
+    @pytest.mark.asyncio
+    async def test_journey_keyed_on_train_number_not_trip_id(
+        self, collector, mock_session
+    ):
+        """The journey's train_id and its static-schedule lookup both use the
+        public train number, so every run of train 745 shares one train_id and
+        the lookup can match GTFS static trip_short_name."""
+        arrivals = self._outbound_from_gct(first_stop_minutes_out=18)
+
+        result, journey = await collector._process_trip(
+            mock_session, "trip_745210", arrivals
+        )
+
+        print(f"result={result} train_id={journey.train_id}")
+        assert result == "discovered"
+        assert (
+            journey.train_id == "M745"
+        ), f"Expected train_id from train number 745, got {journey.train_id}"
+        lookup = collector._gtfs_service.get_static_stop_times.await_args
+        print(f"static lookup args={lookup.args}")
+        assert lookup.args[1:3] == (
+            "MNR",
+            "745",
+        ), f"Static lookup must use the train number, got {lookup.args[1:3]}"
 
     @pytest.mark.asyncio
     async def test_far_future_first_stop_does_not_invent_gct(

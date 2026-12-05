@@ -33,7 +33,8 @@ class MnrArrival(BaseModel):
 
     station_code: str  # Our internal station code
     gtfs_stop_id: str  # Original GTFS stop_id
-    trip_id: str
+    trip_id: str  # GTFS-RT trip_id: a new number on every run of a train
+    train_number: str  # Public train number; equals GTFS static trip_short_name
     route_id: str
     direction_id: int  # 0 = outbound from GCT, 1 = inbound to GCT
     headsign: str | None
@@ -144,6 +145,10 @@ class MNRClient:
                 trip = trip_update.trip
 
                 trip_id = trip.trip_id if trip.HasField("trip_id") else ""
+                # MTA keys each entity by the public train number ("671"),
+                # which is GTFS static's trip_short_name. Fall back to trip_id
+                # if entity.id is blank so unrelated trips can't collapse to "M".
+                train_number = entity.id.strip() or trip_id
                 route_id = trip.route_id if trip.HasField("route_id") else ""
                 direction_id = trip.direction_id if trip.HasField("direction_id") else 0
 
@@ -189,7 +194,7 @@ class MNRClient:
                         station_code,
                         extract_mta_track(stu),
                         data_source="MNR",
-                        train_id=trip_id,
+                        train_id=f"M{train_number}" if train_number else trip_id,
                     )
 
                     arrivals.append(
@@ -197,6 +202,7 @@ class MNRClient:
                             station_code=station_code,
                             gtfs_stop_id=gtfs_stop_id,
                             trip_id=trip_id,
+                            train_number=train_number,
                             route_id=route_id,
                             direction_id=direction_id,
                             headsign=headsign,
