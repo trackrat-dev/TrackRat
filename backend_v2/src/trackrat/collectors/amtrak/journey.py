@@ -165,6 +165,8 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             new_stop = JourneyStop(
                 journey_id=journey_id, station_code=station_code, **stop_data
             )
+            if new_stop.track and not new_stop.track_assigned_at:
+                new_stop.track_assigned_at = now_et()
             session.add(new_stop)
             return new_stop
 
@@ -874,7 +876,7 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             pickup_only: bool = False
             dropoff_only: bool = False
 
-            stop_data = {
+            stop_data: dict[str, Any] = {
                 "station_name": station_name,
                 "stop_sequence": stop_sequence,
                 "scheduled_arrival": scheduled_arrival,
@@ -929,18 +931,8 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
                     journey_id=journey.id,
                     journey_date=journey.journey_date,
                     station_code=internal_code,
-                    station_name=station_name,
-                    stop_sequence=stop_sequence,
-                    scheduled_arrival=scheduled_arrival,
-                    scheduled_departure=scheduled_departure,
-                    actual_arrival=actual_arrival,
-                    actual_departure=actual_departure,
-                    arrival_source="api_observed" if actual_arrival else None,
-                    has_departed_station=departed,
-                    raw_amtrak_status=amtrak_stop.status,
-                    track=track,
-                    pickup_only=pickup_only,
-                    dropoff_only=dropoff_only,
+                    track_assigned_at=now_et() if track else None,
+                    **stop_data,
                 )
                 session.add(new_stop)
                 tracked_stops.append(new_stop)
