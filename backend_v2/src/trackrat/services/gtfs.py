@@ -2783,22 +2783,9 @@ class GTFSService:
             _strip_source_prefix(train_id, data_source) if data_source else train_id
         )
 
-        all_sources = [
-            "NJT",
-            "AMTRAK",
-            "PATH",
-            "PATCO",
-            "LIRR",
-            "MNR",
-            "SUBWAY",
-            "METRA",
-            "WMATA",
-            "BART",
-            "MBTA",
-            "SEPTA_RR",
-            "SEPTA_METRO",
-        ]
-        sources_to_search = [data_source] if data_source else all_sources
+        from trackrat.services.departure import active_data_sources
+
+        sources_to_search = active_data_sources([data_source] if data_source else None)
 
         # Cache service_ids per source to avoid repeated queries
         source_service_ids: dict[str, set[str]] = {}

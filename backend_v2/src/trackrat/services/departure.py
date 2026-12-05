@@ -674,10 +674,13 @@ class DepartureService:
                 from_station=from_station,
                 to_station=to_station,
             )
-            # Normalize time_from to ET-aware so comparisons with parsed
+            # Normalize time_from/time_to to ET-aware so comparisons with parsed
             # GTFS times (always ET-aware) don't raise TypeError.
             aware_time_from = (
                 ensure_timezone_aware(time_from) if time_from is not None else None
+            )
+            aware_time_to = (
+                ensure_timezone_aware(time_to) if time_to is not None else None
             )
             # Resolve globally-disabled sources out once, then use the same list
             # for the GTFS query, the response filter, and the direct-route check
@@ -693,6 +696,7 @@ class DepartureService:
                 limit=limit,
                 data_sources=allowed_sources,
                 time_from=aware_time_from,
+                time_to=aware_time_to,
                 line_codes=line_codes,
                 label_matched_stop=label_matched_stop,
             )
@@ -917,16 +921,21 @@ class DepartureService:
         query_duration_ms = (time.perf_counter() - query_start) * 1000
         journeys_loaded = len(journeys)
 
-        # Deduplicate by train_id to handle cases where the same train appears
-        # with different journey_dates (e.g., stale records from previous days).
+        # Deduplicate by (data_source, train_id) to handle cases where the same
+        # train appears with different journey_dates (e.g., stale records from
+        # previous days) without dropping another system's train that shares
+        # the same numeric ID on a multi-agency hub board (e.g. TR, BOS).
         # The SQL query already orders by target_date priority, so keeping the
-        # first occurrence of each train_id gives us the most relevant record.
-        seen_train_ids: set[str] = set()
+        # first occurrence of each key gives us the most relevant record.
+        seen_train_ids: set[tuple[str | None, str]] = set()
         unique_journeys = []
         for journey in journeys:
             train_id = journey.train_id
-            if train_id and train_id not in seen_train_ids:
-                seen_train_ids.add(train_id)
+            if not train_id:
+                continue
+            key = (journey.data_source, train_id)
+            if key not in seen_train_ids:
+                seen_train_ids.add(key)
                 unique_journeys.append(journey)
         journeys = unique_journeys
 
@@ -1302,14 +1311,17 @@ class DepartureService:
         result = await db.execute(stmt)
         journeys = list(result.scalars().unique().all())
 
-        # Deduplicate by train_id (same logic as get_departures): keeps the
-        # first (most-recent) occurrence per train_id.
-        seen_train_ids: set[str] = set()
+        # Deduplicate by (data_source, train_id) (same logic as get_departures):
+        # keeps the first (most-recent) occurrence per source + train_id.
+        seen_train_ids: set[tuple[str | None, str]] = set()
         unique_journeys: list[TrainJourney] = []
         for journey in journeys:
             train_id = journey.train_id
-            if train_id and train_id not in seen_train_ids:
-                seen_train_ids.add(train_id)
+            if not train_id:
+                continue
+            key = (journey.data_source, train_id)
+            if key not in seen_train_ids:
+                seen_train_ids.add(key)
                 unique_journeys.append(journey)
 
         departures: list[TrainDeparture] = []

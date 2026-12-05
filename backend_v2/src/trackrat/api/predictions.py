@@ -4,11 +4,12 @@ Prediction API endpoints.
 Provides track predictions and delay forecasts for supported stations.
 """
 
-from datetime import UTC, date
-from typing import Any
+from datetime import UTC, date, datetime
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
@@ -22,7 +23,7 @@ from trackrat.config.station_configs import (
 from trackrat.config.stations import expand_station_codes
 from trackrat.db.engine import get_db
 from trackrat.models.api import DelayBreakdownProbabilities, DelayForecastResponse
-from trackrat.models.database import TrainJourney
+from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.delay_forecaster import delay_forecaster
 from trackrat.services.historical_track_predictor import historical_track_predictor
 from trackrat.utils.train import (
@@ -34,6 +35,54 @@ from trackrat.utils.train import (
 logger = get_logger()
 
 router = APIRouter(prefix="/api/v2/predictions", tags=["predictions"])
+
+
+async def _lookup_journey(
+    db: AsyncSession,
+    train_id: str,
+    journey_date: date,
+    data_source: str | None = None,
+) -> TrainJourney | None:
+    """Look up a train journey with stops eager-loaded.
+
+    Matches ``(train_id, journey_date)`` first, then falls back to the newest
+    run for ``train_id`` (for future GTFS-served dates and sources that only
+    create rows on observation), ordered by ``journey_date DESC`` so a stale
+    run cannot override the train's current route or metadata. Filters by
+    ``data_source`` when provided to disambiguate colliding train IDs across
+    providers.
+    """
+    base = select(TrainJourney).options(selectinload(TrainJourney.stops))
+    filters = [TrainJourney.train_id == train_id]
+    if data_source:
+        filters.append(TrainJourney.data_source == data_source)
+
+    exact = await db.execute(
+        base.where(and_(*filters, TrainJourney.journey_date == journey_date)).limit(1)
+    )
+    train_journey = exact.scalar_one_or_none()
+    if train_journey is not None:
+        return train_journey
+
+    fallback = await db.execute(
+        base.where(and_(*filters)).order_by(TrainJourney.journey_date.desc()).limit(1)
+    )
+    return fallback.scalar_one_or_none()
+
+
+def _stop_scheduled_departure(
+    sorted_stops: list[JourneyStop], station_codes: set[str]
+) -> datetime | None:
+    """Return the boarding stop's scheduled departure for any code in ``station_codes``."""
+    return next(
+        (
+            stop.scheduled_departure
+            for stop in sorted_stops
+            if stop.station_code in station_codes
+            and stop.scheduled_departure is not None
+        ),
+        None,
+    )
 
 
 class TrackPredictionResponse(BaseModel):
@@ -71,6 +120,12 @@ async def predict_track(
     station_code: str = Query(..., description="Station code (e.g., 'NY')"),
     train_id: str = Query(..., description="Train ID (e.g., '3123' or 'A2301')"),
     journey_date: date = Query(..., description="Date of journey (YYYY-MM-DD)"),
+    data_source: Annotated[
+        str | None,
+        Query(
+            description="Optional data source to disambiguate colliding train IDs (e.g., 'NJT', 'SEPTA_RR')"
+        ),
+    ] = None,
     db: AsyncSession = Depends(get_db),
 ) -> TrackPredictionResponse:
     """Get track prediction for a train at a station.
@@ -85,6 +140,7 @@ async def predict_track(
         station_code=station_code,
         train_id=train_id,
         journey_date=journey_date,
+        data_source=data_source,
     )
 
     # Check if station supports predictions (for now, keep this check)
@@ -94,50 +150,14 @@ async def predict_track(
             detail=f"Track predictions not available for station {station_code}",
         )
 
-    # Look up the train to get line code, data source, and route shape. Stops
-    # are eager-loaded: this runs in an async session, where touching the lazy
-    # relationship would raise MissingGreenlet.
-    from sqlalchemy import and_, select
+    ensure_source_enabled(data_source)
 
-    query = (
-        select(TrainJourney)
-        .options(selectinload(TrainJourney.stops))
-        .where(
-            and_(
-                TrainJourney.train_id == train_id,
-                TrainJourney.journey_date == journey_date,
-            )
-        )
-        .limit(1)
-    )
-
-    result = await db.execute(query)
-    train_journey = result.scalar_one_or_none()
-
+    train_journey = await _lookup_journey(db, train_id, journey_date, data_source)
     if not train_journey:
-        # Try to find any journey for this train ID to get metadata.
-        # Newest run first: this surrogate supplies the route shape, line code
-        # and stop-level departure time for a date that has no journey row
-        # (future GTFS-served dates, and sources that only create rows on
-        # observation), so an unordered LIMIT 1 could answer from a run up to
-        # the retention window old and describe a route the train no longer
-        # takes — including which station it terminates at.
-        query = (
-            select(TrainJourney)
-            .options(selectinload(TrainJourney.stops))
-            .where(TrainJourney.train_id == train_id)
-            .order_by(TrainJourney.journey_date.desc())
-            .limit(1)
+        raise HTTPException(
+            status_code=404,
+            detail=f"Train {train_id} not found",
         )
-
-        result = await db.execute(query)
-        train_journey = result.scalar_one_or_none()
-
-        if not train_journey:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Train {train_id} not found",
-            )
 
     # Don't serve predictions for a residual journey from a disabled source.
     ensure_source_enabled(train_journey.data_source)
@@ -189,34 +209,27 @@ async def predict_track(
 
     # Generate prediction with timing
     import time
-    from datetime import datetime
 
     prediction_start = time.time()
 
     # Look up stop-level departure at the target station for better time-of-day matching.
     # Falls back to journey-level scheduled_departure (origin time) if stop not found.
-    stop_departure = next(
-        (
-            stop.scheduled_departure
-            for stop in sorted_stops
-            if stop.station_code in station_codes
-            and stop.scheduled_departure is not None
-        ),
-        None,
-    )
+    stop_departure = _stop_scheduled_departure(sorted_stops, station_codes)
 
     scheduled_departure = (
         stop_departure or train_journey.scheduled_departure or datetime.now(UTC)
     )
 
     # data_source is non-nullable in database but MyPy doesn't know this
-    data_source = train_journey.data_source or "NJT"  # fallback to NJT as default
+    resolved_data_source = (
+        train_journey.data_source or "NJT"
+    )  # fallback to NJT as default
 
     prediction = await historical_track_predictor.predict_track(
         station_code=station_code,
         train_id=train_id,
         line_code=train_journey.line_code,
-        data_source=data_source,
+        data_source=resolved_data_source,
         scheduled_departure=scheduled_departure,
         db=db,
     )
@@ -352,6 +365,12 @@ async def predict_delay(
         ..., description="Station code (e.g., 'NY', 'NP', 'JAM')"
     ),
     journey_date: date = Query(..., description="Date of journey (YYYY-MM-DD)"),
+    data_source: Annotated[
+        str | None,
+        Query(
+            description="Optional data source to disambiguate colliding train IDs (e.g., 'NJT', 'SEPTA_RR')"
+        ),
+    ] = None,
     db: AsyncSession = Depends(get_db),
 ) -> DelayForecastResponse:
     """Get delay and cancellation forecast for a train at a boarding station.
@@ -368,36 +387,17 @@ async def predict_delay(
         train_id=train_id,
         station_code=station_code,
         journey_date=journey_date,
+        data_source=data_source,
     )
 
-    # Look up the train to get line code and data source
-    from sqlalchemy import and_, select
+    ensure_source_enabled(data_source)
 
-    query = (
-        select(TrainJourney)
-        .where(
-            and_(
-                TrainJourney.train_id == train_id,
-                TrainJourney.journey_date == journey_date,
-            )
-        )
-        .limit(1)
-    )
-
-    result = await db.execute(query)
-    train_journey = result.scalar_one_or_none()
-
+    train_journey = await _lookup_journey(db, train_id, journey_date, data_source)
     if not train_journey:
-        # Try to find any journey for this train ID to get metadata
-        query = select(TrainJourney).where(TrainJourney.train_id == train_id).limit(1)
-        result = await db.execute(query)
-        train_journey = result.scalar_one_or_none()
-
-        if not train_journey:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Train {train_id} not found",
-            )
+        raise HTTPException(
+            status_code=404,
+            detail=f"Train {train_id} not found",
+        )
 
     # Don't serve forecasts for a residual journey from a disabled source.
     ensure_source_enabled(train_journey.data_source)
@@ -407,15 +407,21 @@ async def predict_delay(
 
     from trackrat.utils.time import now_et
 
-    scheduled_departure = train_journey.scheduled_departure or now_et()
-    data_source = train_journey.data_source or "NJT"
+    sorted_stops = sorted(train_journey.stops or [], key=stop_sequence_sort_key)
+    station_codes = set(expand_station_codes(station_code))
+    stop_departure = _stop_scheduled_departure(sorted_stops, station_codes)
+
+    scheduled_departure = (
+        stop_departure or train_journey.scheduled_departure or now_et()
+    )
+    resolved_data_source = train_journey.data_source or "NJT"
 
     forecast = await delay_forecaster.forecast(
         train_id=train_id,
         station_code=station_code,
         origin_station_code=train_journey.origin_station_code or station_code,
         line_code=train_journey.line_code,
-        data_source=data_source,
+        data_source=resolved_data_source,
         journey_date=journey_date,
         scheduled_departure=scheduled_departure,
         db=db,

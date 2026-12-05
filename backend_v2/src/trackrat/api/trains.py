@@ -443,6 +443,7 @@ async def get_train_details(
             db, train_id, date, data_source=data_source
         )
         if gtfs_details:
+            ensure_source_enabled(gtfs_details.data_source)
             return TrainDetailsResponse(train=gtfs_details)
         # If not found in GTFS, fall through to 404
         raise HTTPException(
@@ -500,15 +501,17 @@ async def get_train_details(
         # (trains that appear in departure listing but haven't been discovered yet).
         # Guard with try/except: the session may be in a dirty state if JIT
         # refresh failed and rollback couldn't fully recover it.
+        gtfs_details = None
         try:
             gtfs_service = GTFSService()
             gtfs_details = await gtfs_service.get_train_details(
                 db, train_id, date, data_source=data_source
             )
-            if gtfs_details:
-                return TrainDetailsResponse(train=gtfs_details)
         except Exception:
             pass
+        if gtfs_details:
+            ensure_source_enabled(gtfs_details.data_source)
+            return TrainDetailsResponse(train=gtfs_details)
         raise HTTPException(
             status_code=404, detail=f"Train {train_id} not found for date {date}"
         )
