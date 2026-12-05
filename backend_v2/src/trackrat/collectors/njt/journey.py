@@ -4,7 +4,7 @@ Journey collection service for TrackRat V2.
 Collects complete journey details using the getTrainStopList API.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, cast
 
@@ -24,7 +24,7 @@ from trackrat.collectors.njt.refresh_outcome import (
     mark_refresh_attempted,
     mark_refresh_failed,
 )
-from trackrat.config.stations import get_station_name
+from trackrat.config.stations import expand_station_codes, get_station_name
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
@@ -110,6 +110,148 @@ def is_prior_run_response(
     return (
         stored_departure - api_departure
     ).total_seconds() > STALE_PRIOR_RUN_THRESHOLD_SECONDS
+
+
+# Maximum gap between a candidate's stored scheduled stop time at the polled
+# station and a board item's SCHED_DEP_DATE for stop-level matching (#2066).
+# NJT's station-board SCHED_DEP_DATE uses 30-second increments while GTFS /
+# getTrainStopList can round to the minute, and terminal stops fall back from
+# scheduled_departure to scheduled_arrival (up to ~1 min dwell). 2 minutes
+# absorbs that rounding and dwell gap while staying far below the multi-hour
+# separation between distinct runs of any train number.
+BOARD_STOP_MATCH_TOLERANCE_SECONDS = 2 * 60
+
+
+def njt_run_offset_seconds(
+    stored_departure: datetime,
+    board_departure: datetime,
+) -> float | None:
+    """How far a board sighting is from a stop-less row's run, or None if another run's.
+
+    Fallback for candidate rows that have no scheduled stops yet (e.g. a row
+    discovery just created before collection). Rows with scheduled stops are
+    matched at the stop level instead (see ``njt_row_for_board_item``).
+
+    NJT reuses a train number across days, and rows are dated by origin
+    departure (#1499). A sighting belongs to a stop-less row when its departure
+    lies within ``STALE_PRIOR_RUN_THRESHOLD_SECONDS`` of the row's
+    ``scheduled_departure`` (either side, since a row discovered downstream
+    carries a later departure than the origin's).
+    """
+    if stored_departure.tzinfo is None:
+        stored_departure = ET.localize(stored_departure)
+    if board_departure.tzinfo is None:
+        board_departure = ET.localize(board_departure)
+    offset = abs((board_departure - stored_departure).total_seconds())
+    return offset if offset <= STALE_PRIOR_RUN_THRESHOLD_SECONDS else None
+
+
+def _njt_stop_match_offset_seconds(
+    stops: list[JourneyStop],
+    station_code: str,
+    board_departure: datetime,
+) -> float | None:
+    """Match a board sighting against a candidate's scheduled stop at station_code.
+
+    Matches across equivalent station codes (e.g. SC/SE/TS at Secaucus).
+    Compares against ``scheduled_departure`` (falling back to
+    ``scheduled_arrival``) only — never ``updated_departure`` or
+    ``updated_arrival``, whose NJT semantics depend on stop position
+    (docs/journey-lifecycle.md §2).
+    """
+    if board_departure.tzinfo is None:
+        board_departure = ET.localize(board_departure)
+    station_codes = set(expand_station_codes(station_code))
+    best: float | None = None
+    for stop in stops:
+        if stop.station_code not in station_codes:
+            continue
+        stop_sched = stop.scheduled_departure or stop.scheduled_arrival
+        if stop_sched is None:
+            continue
+        if stop_sched.tzinfo is None:
+            stop_sched = ET.localize(stop_sched)
+        offset = abs((board_departure - stop_sched).total_seconds())
+        if offset <= BOARD_STOP_MATCH_TOLERANCE_SECONDS and (
+            best is None or offset < best
+        ):
+            best = offset
+    return best
+
+
+def njt_row_for_board_item(
+    candidates: list[TrainJourney],
+    board_item: dict[str, Any],
+    today: date,
+    station_code: str,
+) -> TrainJourney | None:
+    """Pick the candidate row for the physical run a station-board item lists.
+
+    Shared by both NJT station-board writers (discovery and DepartureService)
+    so they agree on which run a sighting belongs to (issue #2066).
+
+    - When a candidate has a scheduled stop at ``station_code`` (including
+      equivalent codes such as SC/SE/TS), require that stop's scheduled time
+      to match the item's ``SCHED_DEP_DATE`` within
+      ``BOARD_STOP_MATCH_TOLERANCE_SECONDS`` (tier 0). If it disagrees, reject
+      the candidate with no fallback, even when ``has_complete_journey`` is
+      False.
+    - When a candidate has no scheduled stop at ``station_code``:
+      - If ``has_complete_journey`` is True, reject with no fallback (preserves
+        strictness against an evening run on day D absorbing a next-day
+        early-morning run on D+1 before D+1's row exists).
+      - If ``has_complete_journey`` is False (freshly discovered rows before
+        collection, or 1-stop ``schedule.py`` placeholders whose single stop
+        is at another station), fall back to ``njt_run_offset_seconds``
+        (tier 1).
+
+    An item without ``SCHED_DEP_DATE`` cannot be placed by time and keeps the
+    legacy rule (today's row). A malformed ``SCHED_DEP_DATE`` returns ``None``.
+    """
+    sched_dep = board_item.get("SCHED_DEP_DATE")
+    if not sched_dep:
+        return next((j for j in candidates if j.journey_date == today), None)
+    try:
+        board_departure = parse_njt_time(sched_dep)
+    except (ValueError, TypeError, OverflowError):
+        logger.warning(
+            "invalid_board_sched_dep_date",
+            train_id=board_item.get("TRAIN_ID"),
+            station_code=station_code,
+            sched_dep=sched_dep,
+        )
+        return None
+
+    station_codes = set(expand_station_codes(station_code))
+    best: TrainJourney | None = None
+    best_key: tuple[int, float] | None = None
+    for candidate in candidates:
+        stops = candidate.stops
+        has_scheduled_stop_at_station = any(
+            s.station_code in station_codes
+            and (s.scheduled_departure is not None or s.scheduled_arrival is not None)
+            for s in stops
+        )
+        if has_scheduled_stop_at_station:
+            offset = _njt_stop_match_offset_seconds(
+                stops, station_code, board_departure
+            )
+            tier = 0
+        elif candidate.has_complete_journey:
+            continue
+        else:
+            if candidate.scheduled_departure is None:
+                continue
+            offset = njt_run_offset_seconds(
+                candidate.scheduled_departure, board_departure
+            )
+            tier = 1
+        if offset is None:
+            continue
+        key = (tier, offset)
+        if best_key is None or key < best_key:
+            best, best_key = candidate, key
+    return best
 
 
 # Safety cap on the unobserved-train reconciliation sweep. If a single run would
