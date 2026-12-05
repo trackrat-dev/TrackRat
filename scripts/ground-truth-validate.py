@@ -2407,9 +2407,17 @@ def _probe_line_departures(
     branches that run through Center City), reporting a running line as empty.
     Instead probe a few *adjacent* segments — approaching the inner terminal
     first (usually busiest), then leaving the outer terminal, then a midpoint,
-    then the full route — in both directions, and return the first non-empty
-    result. Adjacent stations always share a direct route, so any train on the
-    line traversing that segment is surfaced.
+    then the full route — in both directions. Adjacent stations always share a
+    direct route, so any train on the line traversing that segment is surfaced.
+
+    For lines expected to carry real-time departures, a ``SCHEDULED``-only
+    response (zero ``OBSERVED``) is saved as a fallback rather than returned
+    immediately, and probing continues across the reverse direction and
+    remaining candidates. Peak-direction lines (e.g. Subway 6X/7X/Z, whose
+    stations are ordered Manhattan -> outer borough) return later-day
+    ``SCHEDULED`` rows on their off-peak direction while running live
+    ``OBSERVED`` trains in the opposite direction (#2133). Schedule-only lines
+    still return on the first non-empty response.
 
     A shared segment carries *sibling* lines too (e.g. NJT Bergen County's
     busiest segment MZ->SF is also on the Main Line), so the request is scoped
@@ -2439,6 +2447,8 @@ def _probe_line_departures(
         if a != b and (a, b) not in candidates:
             candidates.append((a, b))
 
+    expects_live = expects_real_time_departures(source, line_codes)
+    fallback: tuple[list[TrackRatDeparture], str] | None = None
     contract_errors: list[str] = []
     for a, b in candidates:
         for origin, dest in [(a, b), (b, a)]:
@@ -2462,7 +2472,14 @@ def _probe_line_departures(
                     contract_errors.append(f"{source}: {segment} ({detail})")
                 deps = [d for d in deps if d.line_code in line_codes]
             if deps:
-                return deps, segment, contract_errors
+                if not expects_live or any(
+                    d.observation_type == "OBSERVED" for d in deps
+                ):
+                    return deps, segment, contract_errors
+                if fallback is None:
+                    fallback = (deps, segment)
+    if fallback is not None:
+        return fallback[0], fallback[1], contract_errors
     return [], f"{stations[0]}<->{stations[-1]}", contract_errors
 
 
