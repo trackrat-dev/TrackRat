@@ -2213,6 +2213,55 @@ class TestGetScheduledDeparturesFilters:
             GTFSService._gtfs_time_cutoff(cutoff, target_date, "SUBWAY") == "08:00:00"
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "from_station,to_station,expected_sources",
+        [
+            ("NY", None, ["NJT", "AMTRAK", "LIRR"]),
+            ("NY", "TR", ["NJT", "AMTRAK"]),
+            ("GCT", None, ["LIRR", "MNR"]),
+            ("JAM", None, ["LIRR"]),
+            ("S101", None, ["SUBWAY"]),
+            # Station equivalence expansion: NP <-> PNK connects NJT/AMTRAK/PATH
+            ("NP", "PWC", ["PATH"]),
+            ("PHO", None, ["NJT", "PATH"]),
+            ("NRO", "GCT", ["MNR"]),
+        ],
+    )
+    async def test_unscoped_query_prunes_non_serving_sources(
+        self, from_station, to_station, expected_sources
+    ):
+        """Issue #2084: get_scheduled_departures must only query sources that
+        serve from_station (and to_station when provided)."""
+        target_date = date(2026, 4, 23)
+        mock_db = AsyncMock()
+        queried_sources: list[str] = []
+
+        async def record_source(_db, source, _date):
+            queried_sources.append(source)
+            return {"SVC"}
+
+        query_mock = AsyncMock(return_value=[])
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", side_effect=record_source
+            ),
+            patch.object(self.service, "_query_departures_for_source", query_mock),
+        ):
+            await self.service.get_scheduled_departures(
+                db=mock_db,
+                from_station=from_station,
+                to_station=to_station,
+                target_date=target_date,
+                limit=50,
+                data_sources=None,
+            )
+
+        assert queried_sources == expected_sources
+        assert [
+            call.kwargs["data_source"] for call in query_mock.await_args_list
+        ] == expected_sources
+
 
 class TestGtfsCsvRows:
     """Tests for _gtfs_csv_rows().

@@ -553,14 +553,21 @@ class ServiceAlert(Base):
         Index("idx_service_alert_active", "is_active", "data_source"),
     )
 
-    def is_active_at(self, epoch: float) -> bool:
+    @staticmethod
+    def periods_active_at(
+        active_periods: list[dict[str, Any]] | None, epoch: float
+    ) -> bool:
         """Whether any active period covers ``epoch`` (an open end never closes)."""
         return any(
             period.get("start") is not None
             and period["start"] <= epoch
             and (period.get("end") is None or epoch < period["end"])
-            for period in self.active_periods or []
+            for period in active_periods or []
         )
+
+    def is_active_at(self, epoch: float) -> bool:
+        """Whether any active period covers ``epoch`` (an open end never closes)."""
+        return self.periods_active_at(self.active_periods, epoch)
 
 
 class SegmentTransitTime(Base):
