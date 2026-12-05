@@ -40,7 +40,12 @@ async def apply_njt_capacity(
     color = (entry.get("CUR_CAPACITY_COLOR") or "").strip().upper()
     counted_at = entry.get("CREATED_TIME")
     level = CAPACITY_COLORS.get(color)
-    if level is None or not counted_at:
+    try:
+        # Crowding is optional: a bad count must not fail the train's update.
+        observed_at = parse_njt_time(counted_at) if level and counted_at else None
+    except ValueError:
+        observed_at = None
+    if level is None or observed_at is None:
         logger.warning(
             "njt_capacity_unreadable",
             train_id=journey.train_id,
@@ -48,7 +53,6 @@ async def apply_njt_capacity(
             created_time=counted_at,
         )
         return
-    observed_at = parse_njt_time(counted_at)
     if not is_newer_reading(journey.crowding, observed_at):
         return
     journey.crowding = live_reading(level, observed_at, None)

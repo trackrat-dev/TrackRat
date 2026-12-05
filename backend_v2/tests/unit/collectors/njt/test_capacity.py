@@ -120,6 +120,16 @@ class TestApplyNjtCapacity:
         await apply_njt_capacity(db_session, journey, capacity)
         assert journey.crowding is None
 
+    async def test_unparseable_count_time_is_not_stored(
+        self, db_session: AsyncSession
+    ) -> None:
+        journey = await _add_3872(db_session)
+        capacity = _capacity("3872")
+        capacity[0]["CREATED_TIME"] = "not a time"
+        await apply_njt_capacity(db_session, journey, capacity)
+        print(f"crowding={journey.crowding}")
+        assert journey.crowding is None
+
     async def test_day_old_count_is_stored_but_not_on_todays_stops(
         self, db_session: AsyncSession
     ) -> None:
