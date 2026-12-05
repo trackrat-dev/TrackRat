@@ -291,6 +291,27 @@ describe('RouteStatusPage', () => {
       expect(await screen.findByText('Babylon Branch delays')).toBeInTheDocument();
     });
 
+    it('filters SEPTA_RR alerts to the viewed line while keeping system-wide ones', async () => {
+      vi.mocked(apiService.getRouteHistory).mockResolvedValue(makeHistory(90));
+      vi.mocked(apiService.getServiceAlerts).mockResolvedValue({
+        alerts: [
+          { ...makeAlert('s-tre', 'Trenton Line delays', ['SEPTA-TRE']), data_source: 'SEPTA_RR' },
+          { ...makeAlert('s-pao', 'Paoli/Thorndale delays', ['SEPTA-PAO']), data_source: 'SEPTA_RR' },
+          { ...makeAlert('s-all', 'SEPTA systemwide notice', []), data_source: 'SEPTA_RR' },
+        ],
+        count: 3,
+      } as never);
+
+      renderLine('septa-rr-tre');
+      await screen.findByRole('heading', { name: 'Trenton Line' });
+
+      fireEvent.click(await screen.findByRole('button', { name: /show service alerts \(2\)/i }));
+
+      expect(await screen.findByText('Trenton Line delays')).toBeInTheDocument();
+      expect(screen.getByText('SEPTA systemwide notice')).toBeInTheDocument();
+      expect(screen.queryByText('Paoli/Thorndale delays')).not.toBeInTheDocument();
+    });
+
     it('carries the line scope into the "View All Departures" link', async () => {
       // The route pattern has no line identity, so the scope has to ride in the
       // query string for the resulting board to survive reload and sharing.

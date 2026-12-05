@@ -10,6 +10,7 @@ import {
   AVAILABLE_SYSTEMS,
   DISABLED_SYSTEMS,
   ALERT_CAPABLE_SYSTEMS,
+  LINE_SCOPED_ALERT_SYSTEMS,
   SYSTEM_NAMES,
 } from './stations';
 
@@ -322,6 +323,24 @@ describe('ALERT_CAPABLE_SYSTEMS', () => {
     // guarding against typos that would silently gate the banner off.
     for (const system of ALERT_CAPABLE_SYSTEMS) {
       expect(SYSTEM_ORDER).toContain(system);
+    }
+  });
+});
+
+describe('LINE_SCOPED_ALERT_SYSTEMS', () => {
+  it('includes NJT, Subway, and both SEPTA systems while excluding LIRR and MNR', () => {
+    // NJT, SUBWAY, SEPTA_RR, and SEPTA_METRO alerts share line-code vocabulary with
+    // topology/trains; LIRR and MNR alerts use raw numeric GTFS route_ids (#2097).
+    expect([...LINE_SCOPED_ALERT_SYSTEMS].sort()).toEqual([
+      'NJT', 'SEPTA_METRO', 'SEPTA_RR', 'SUBWAY',
+    ]);
+    expect(LINE_SCOPED_ALERT_SYSTEMS).not.toContain('LIRR');
+    expect(LINE_SCOPED_ALERT_SYSTEMS).not.toContain('MNR');
+  });
+
+  it('is a subset of ALERT_CAPABLE_SYSTEMS', () => {
+    for (const system of LINE_SCOPED_ALERT_SYSTEMS) {
+      expect(ALERT_CAPABLE_SYSTEMS).toContain(system);
     }
   });
 });
