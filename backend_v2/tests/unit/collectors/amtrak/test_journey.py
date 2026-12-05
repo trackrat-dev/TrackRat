@@ -1630,3 +1630,117 @@ class TestConvertCrossDayMatching:
         )
         assert result.journey_date == day_d
         assert result.observation_type == "OBSERVED"
+
+
+class TestCollectJourneyDetailsNewStopFields:
+    """Issue #2094: collect_journey_details must persist updated_arrival,
+    updated_departure, and track_assigned_at on newly inserted stops on the
+    first JIT refresh (e.g., when promoting/expanding a SCHEDULED journey)."""
+
+    @pytest.mark.asyncio
+    async def test_newly_inserted_stops_persist_estimates_and_track_assigned_at(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        from sqlalchemy import select as sa_select
+
+        base = now_et().replace(second=0, microsecond=0) + timedelta(minutes=30)
+        phl_sched_arr = base + timedelta(hours=1, minutes=15)
+        phl_sched_dep = base + timedelta(hours=1, minutes=18)
+        was_sched_arr = base + timedelta(hours=3)
+
+        # Existing SCHEDULED journey missing downstream stops PH and WS
+        journey = TrainJourney(
+            train_id="A2150",
+            journey_date=base.date(),
+            line_code="AM",
+            line_name="Amtrak",
+            destination="Washington",
+            origin_station_code="NY",
+            terminal_station_code="NY",
+            data_source="AMTRAK",
+            scheduled_departure=base,
+            has_complete_journey=False,
+            is_completed=False,
+            is_expired=False,
+            api_error_count=0,
+            update_count=0,
+            observation_type="SCHEDULED",
+        )
+        journey.stops = [
+            JourneyStop(
+                station_code="NY",
+                station_name="New York Penn Station",
+                stop_sequence=0,
+                scheduled_departure=base,
+                has_departed_station=False,
+            )
+        ]
+        db_session.add(journey)
+        await db_session.flush()
+
+        train_data = create_amtrak_train_data(
+            train_num="2150",
+            route="Acela",
+            stations=[
+                create_amtrak_station_data(
+                    code="NYP",
+                    name="New York Penn Station",
+                    sch_dep=base.isoformat(),
+                    dep_cmnt="45 Min Late",
+                    status="Enroute",
+                    platform="9",
+                ),
+                create_amtrak_station_data(
+                    code="PHL",
+                    name="Philadelphia 30th Street",
+                    sch_arr=phl_sched_arr.isoformat(),
+                    sch_dep=phl_sched_dep.isoformat(),
+                    arr_cmnt="45 Min Late",
+                    dep_cmnt="45 Min Late",
+                    status="Enroute",
+                    platform="7",
+                ),
+                create_amtrak_station_data(
+                    code="WAS",
+                    name="Washington Union",
+                    sch_arr=was_sched_arr.isoformat(),
+                    arr_cmnt="30 Min Late",
+                    status="Enroute",
+                    platform="",
+                ),
+            ],
+        )
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.return_value = {"2150": [train_data]}
+        journey_collector.client = mock_client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.flush()
+
+        stops = (
+            (
+                await db_session.execute(
+                    sa_select(JourneyStop).where(JourneyStop.journey_id == journey.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_code = {stop.station_code: stop for stop in stops}
+
+        # Newly inserted stop with delay estimates and track
+        phl_stop = by_code["PH"]
+        assert phl_stop.updated_arrival == phl_sched_arr + timedelta(minutes=45)
+        assert phl_stop.updated_departure == phl_sched_dep + timedelta(minutes=45)
+        assert phl_stop.track == "7"
+        assert phl_stop.track_assigned_at is not None
+
+        # Newly inserted stop with delay estimate and no track
+        was_stop = by_code["WS"]
+        assert was_stop.updated_arrival == was_sched_arr + timedelta(minutes=30)
+        assert was_stop.updated_departure is None
+        assert was_stop.track is None
+        assert was_stop.track_assigned_at is None

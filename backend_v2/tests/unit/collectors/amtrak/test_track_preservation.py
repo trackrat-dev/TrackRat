@@ -155,6 +155,7 @@ class TestUpsertJourneyStopTrackPreservation:
         )
 
         assert result.track == "8"
+        assert result.track_assigned_at is not None
         mock_session.add.assert_called_once()
 
     @pytest.mark.asyncio
@@ -175,6 +176,7 @@ class TestUpsertJourneyStopTrackPreservation:
         )
 
         assert result.track is None
+        assert result.track_assigned_at is None
         mock_session.add.assert_called_once()
 
     @pytest.mark.asyncio
