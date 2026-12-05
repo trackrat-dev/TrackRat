@@ -172,3 +172,57 @@ async def test_board_after_todays_last_trip_is_not_empty(db_session):
 
     assert [d.train_id for d in departures] == ["L1002", "L1003"]
     assert all(d.journey_date == TOMORROW for d in departures)
+
+
+@pytest.mark.asyncio
+async def test_next_service_day_query_is_bounded_in_sql(db_session):
+    """Issue #2070: the next-service-day read must stop at ``time_to`` in SQL.
+
+    Unbounded, it returned tomorrow's first ``limit`` trips on every board all
+    day and the merge discarded all but the few before 02:00, slowing every
+    board's GTFS merge 2.3-2.8x. Query the GTFS service directly so a Python
+    post-filter cannot hide an unbounded read.
+    """
+    await _seed(db_session)
+    GTFSService._service_id_cache.clear()
+    overlap_end = ET.localize(datetime.combine(TOMORROW, time(2, 0)))
+
+    response = await GTFSService().get_scheduled_departures(
+        db=db_session,
+        from_station=FROM_CODE,
+        to_station=TO_CODE,
+        target_date=TOMORROW,
+        limit=200,
+        data_sources=["LIRR"],
+        time_from=ET.localize(datetime.combine(TODAY, time(22, 0))),
+        time_to=overlap_end,
+    )
+    rows = [(d.train_id, d.departure.scheduled_time) for d in response.departures]
+    print(f"bounded next-day rows={rows}")
+
+    assert [d.train_id for d in response.departures] == [
+        "L1002",
+        "L1003",
+    ], "Tomorrow's 02:30 and 06:00 trips are past time_to and must not be read"
+    assert all(d.departure.scheduled_time < overlap_end for d in response.departures)
+
+
+@pytest.mark.asyncio
+async def test_time_to_before_service_day_start_returns_nothing(db_session):
+    """A ``time_to`` at or before the service day's midnight admits no row of
+    that day; it must not be read as "no bound" (which is what the lower-bound
+    cutoff helper returns for such a time)."""
+    await _seed(db_session)
+    GTFSService._service_id_cache.clear()
+
+    response = await GTFSService().get_scheduled_departures(
+        db=db_session,
+        from_station=FROM_CODE,
+        to_station=TO_CODE,
+        target_date=TOMORROW,
+        data_sources=["LIRR"],
+        time_to=ET.localize(datetime.combine(TOMORROW, time(0, 0))),
+    )
+    print(f"rows={[d.train_id for d in response.departures]}")
+
+    assert response.departures == []
