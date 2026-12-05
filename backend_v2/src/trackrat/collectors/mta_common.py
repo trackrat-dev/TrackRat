@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -63,8 +63,10 @@ NYCT_ORIGIN_LEAD_TOLERANCE = timedelta(minutes=1)
 # listing it, for the run to count as finished rather than lost. Feeds drop a
 # trip on arrival at its terminal, and SUBWAY expires on the first missed
 # snapshot, so that estimate can be one 4-minute cycle (plus drift) ahead; two
-# cycles covers it. A trip dropped mid-route, or dropped and re-added at its
-# origin (#1982), still has its terminal estimate far ahead and is only expired.
+# cycles covers it. A trip dropped mid-route still has its terminal estimate far
+# ahead and is only expired; a trip dropped before departing its origin (even a
+# short shuttle whose whole run fits inside this grace, #2131) is guarded by
+# the run-started check in expire_unseen_journey.
 UNSEEN_COMPLETION_GRACE = timedelta(minutes=10)
 
 
@@ -694,27 +696,43 @@ async def expire_unseen_journey(
     ``check_journey_completed`` only sees trips still in the feed, so a train that
     drops out before its last live estimate passes would otherwise never complete
     — and the Live Activity end push keys on ``is_completed``, not ``is_expired``.
-    The run counts as finished when its latest live estimate (the latest stop
-    actual) is no more than ``UNSEEN_COMPLETION_GRACE`` ahead of ``now``. The row
-    is still expired either way, so departure boards and congestion, which skip
-    expired rows, are unchanged.
+    The run counts as finished only once it has started (at least one stop marked
+    departed, or its earliest live estimate has reached ``now``) and its latest
+    live estimate is no more than ``UNSEEN_COMPLETION_GRACE`` ahead of ``now``.
+    Requiring the run to have started keeps short trips whose entire runtime fits
+    inside ``UNSEEN_COMPLETION_GRACE`` (e.g. NYC Subway shuttles GS/FS/H) from
+    being permanently marked completed on a pre-departure feed flicker (#2131).
+    The row is still expired either way, so departure boards and congestion,
+    which skip expired rows, are unchanged.
 
     Returns True when the journey was completed.
     """
     journey.is_expired = True
-    last_live = await session.scalar(
-        select(
-            func.max(
-                func.coalesce(JourneyStop.actual_departure, JourneyStop.actual_arrival)
+    live_time = func.coalesce(JourneyStop.actual_departure, JourneyStop.actual_arrival)
+    first_live, last_live, any_departed = (
+        await session.execute(
+            select(
+                func.min(live_time),
+                func.max(live_time),
+                func.max(
+                    case((JourneyStop.has_departed_station.is_(True), 1), else_=0)
+                ),
+            ).where(
+                JourneyStop.journey_id == journey.id,
+                JourneyStop.journey_date == journey.journey_date,
             )
-        ).where(
-            JourneyStop.journey_id == journey.id,
-            JourneyStop.journey_date == journey.journey_date,
         )
+    ).one()
+    if last_live is None:
+        return False
+
+    now_et_normalized = normalize_to_et(now)
+    has_started = bool(any_departed) or (
+        first_live is not None and normalize_to_et(first_live) <= now_et_normalized
     )
     if (
-        last_live is None
-        or normalize_to_et(last_live) > normalize_to_et(now) + UNSEEN_COMPLETION_GRACE
+        not has_started
+        or normalize_to_et(last_live) > now_et_normalized + UNSEEN_COMPLETION_GRACE
     ):
         return False
 
