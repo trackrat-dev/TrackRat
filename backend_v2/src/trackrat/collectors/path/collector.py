@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.collectors.path.ridepath_client import PathArrival, RidePathClient
@@ -98,6 +99,54 @@ def _projected_pass_time(stop: JourneyStop) -> datetime | None:
     origin departure one segment late and lost its first segment (#2043).
     """
     return stop.scheduled_arrival or stop.updated_departure or stop.scheduled_departure
+
+
+def _expected_stop_time(stop: JourneyStop) -> datetime | None:
+    """Best current time estimate for matching or grace-period checking a stop.
+
+    Prefers live recomputed estimates (``updated_arrival`` / ``updated_departure``)
+    over the frozen discovery-time schedule so a held or delayed train tracks its
+    own shifting ETA instead of drifting past ``MATCH_TOLERANCE_MINUTES`` or
+    tripping the 2-minute grace period off its stale schedule. Falls back to the
+    departure side for the origin stop, which has no ``scheduled_arrival`` (#2091).
+    """
+    return (
+        stop.updated_arrival
+        or stop.updated_departure
+        or stop.scheduled_arrival
+        or stop.scheduled_departure
+    )
+
+
+def _effective_origin_departure(
+    journey: TrainJourney, stops: list[JourneyStop]
+) -> datetime | None:
+    """Current implied origin departure of an active journey.
+
+    ``TrainJourney.scheduled_departure`` is the immutable discovery anchor, so
+    once a held or delayed train drifts past ``MATCH_TOLERANCE_MINUTES`` (or
+    ``SAME_TRAIN_TOLERANCE_MINUTES`` at its origin), Phase 1 stops matching it
+    and mints a duplicate journey (#2091). Shifting by the live delay already
+    recorded on the journey's stops keeps Phase 1 aligned with Phase 2 without
+    mutating the anchor.
+    """
+    if journey.scheduled_departure is None:
+        return None
+    if not stops:
+        return journey.scheduled_departure
+
+    origin = stops[0]
+    if not origin.has_departed_station and origin.updated_departure is not None:
+        return origin.updated_departure
+
+    terminal = stops[-1]
+    if terminal.updated_arrival is not None and terminal.scheduled_arrival is not None:
+        delay = safe_datetime_subtract(
+            terminal.updated_arrival, terminal.scheduled_arrival
+        )
+        return journey.scheduled_departure + delay
+
+    return journey.scheduled_departure
 
 
 def _minutes_apart(first: datetime, second: datetime) -> float:
@@ -764,12 +813,13 @@ def _assign_arrivals_to_journeys(
             station_code=stop.station_code,
             headsign=_normalize_headsign(journey.destination or ""),
             line_color=(journey.line_color or "").lstrip("#").lower(),
-            time=stop.scheduled_arrival,
+            time=expected_time,
             owner=journey_index,
         )
         for journey_index, (journey, stops) in enumerate(journeys)
         for stop in stops
-        if stop.station_code and stop.scheduled_arrival
+        if stop.station_code
+        and (expected_time := _expected_stop_time(stop)) is not None
     ]
     arrival_listings = [
         _Listing(
@@ -1017,22 +1067,31 @@ class PathCollector:
         window = timedelta(minutes=MATCH_TOLERANCE_MINUTES)
         origin_times = [train.origin_departure for train in trains]
 
-        # Paired with their departures so the times passed to the matcher line
-        # up by index. The SQL range predicate already excludes a NULL
-        # scheduled_departure, so nothing is dropped here.
-        existing = [
-            (journey, journey.scheduled_departure)
-            for journey in await self._find_active_journeys(
-                session,
-                journey_date=trains[0].journey_date,
-                line_code=trains[0].line_code,
-                origin_station=trains[0].origin_station,
-                destination=trains[0].destination_headsign,
-                time_min=min(origin_times) - window,
-                time_max=max(origin_times) + window,
-            )
-            if journey.scheduled_departure is not None
-        ]
+        # Load active journeys with a wider lower bound on scheduled_departure so
+        # a held or delayed train whose discovery anchor slipped behind the live
+        # window is still found, then position each journey at its current
+        # implied origin departure and filter to the match window (#2091).
+        window_min = normalize_to_et(min(origin_times) - window)
+        window_max = normalize_to_et(max(origin_times) + window)
+        active_journeys = await self._find_active_journeys(
+            session,
+            journey_date=trains[0].journey_date,
+            line_code=trains[0].line_code,
+            origin_station=trains[0].origin_station,
+            destination=trains[0].destination_headsign,
+            time_min=min(origin_times) - window - timedelta(minutes=30),
+            time_max=max(origin_times) + window,
+        )
+        existing: list[tuple[TrainJourney, datetime]] = []
+        for journey in active_journeys:
+            stops = sorted(journey.stops, key=lambda s: s.stop_sequence or 0)
+            departure = _effective_origin_departure(journey, stops)
+            if departure is None:
+                continue
+            dep_et = normalize_to_et(departure)
+            if window_min <= dep_et <= window_max:
+                existing.append((journey, departure))
+        existing.sort(key=lambda item: normalize_to_et(item[1]))
 
         # A sighting at the train's own origin is its departure countdown —
         # nothing is back-calculated, and the 2026-11-30 capture (#2005) saw
@@ -1099,6 +1158,18 @@ class PathCollector:
 
         if existing:
             existing.last_updated_at = now_et()
+            if (
+                existing.is_expired
+                and not existing.is_completed
+                and not existing.is_cancelled
+            ):
+                # Reobserved after expiry — restore to active tracking (#1489, #2091)
+                existing.is_expired = False
+                existing.api_error_count = 0
+                logger.info(
+                    "path_journey_reactivated",
+                    train_id=existing.train_id,
+                )
             return False
 
         route_stops = candidate.route_stops
@@ -1319,6 +1390,7 @@ class PathCollector:
         # the rollover.
         stmt = (
             select(TrainJourney)
+            .options(selectinload(TrainJourney.stops))
             .where(
                 and_(
                     TrainJourney.data_source == "PATH",
@@ -1393,18 +1465,19 @@ class PathCollector:
                 journey.update_count = (journey.update_count or 0) + 1
 
                 if had_matching_arrivals:
-                    # Train is still visible in API - reset error count
+                    # Train is still visible in API - reset error count and clear expiry (#1489)
                     journey.api_error_count = 0
+                    journey.is_expired = False
                 else:
                     # No arrivals matched - but don't penalize trains that
                     # haven't departed yet. Trains with long ETAs (e.g. HOB-33
-                    # at 8-18 min) can't match intermediate station arrivals
-                    # until they actually start moving.
+                    # at 8-18 min) or held at origin shouldn't accrue strikes
+                    # before their expected departure.
                     now = now_et()
-                    origin_departed = (
-                        journey.scheduled_departure
-                        and journey.scheduled_departure <= now
-                    )
+                    origin_departure = _effective_origin_departure(journey, stops)
+                    origin_departed = origin_departure is not None and normalize_to_et(
+                        origin_departure
+                    ) <= normalize_to_et(now)
                     if origin_departed:
                         journey.api_error_count = (journey.api_error_count or 0) + 1
                         if journey.api_error_count >= 3:
@@ -1524,12 +1597,13 @@ class PathCollector:
         if not station_arrivals:
             return None
 
-        if stop.scheduled_arrival:
+        expected_time = _expected_stop_time(stop)
+        if expected_time:
             best_match: PathArrival | None = None
             best_diff: float = float("inf")
 
             for arrival in station_arrivals:
-                diff = _minutes_apart(arrival.arrival_time, stop.scheduled_arrival)
+                diff = _minutes_apart(arrival.arrival_time, expected_time)
 
                 if diff <= tolerance_minutes and diff < best_diff:
                     best_diff = diff
@@ -1539,7 +1613,7 @@ class PathCollector:
             # Don't fall back to soonest - that could be a different train
             return best_match
 
-        # No scheduled arrival time to match against - can't reliably match
+        # No expected time to match against - can't reliably match
         return None
 
     def _validate_and_fix_stop_times(
@@ -1663,14 +1737,15 @@ class PathCollector:
             return False
 
         now = now_et()
+        now_et_normalized = normalize_to_et(now)
 
         # Group arrivals by station
         arrivals_by_station: dict[str, list[PathArrival]] = defaultdict(list)
         for arrival in arrivals:
             arrivals_by_station[arrival.station_code].append(arrival)
 
-        max_departed_sequence = 0
-        matched_arrival_count = 0
+        # Pass 1: match live RidePATH arrivals to stops
+        matched_stops: list[JourneyStop] = []
 
         for stop in stops:
             station_code = stop.station_code or ""
@@ -1678,19 +1753,24 @@ class PathCollector:
             matched_arrival = self._find_best_matching_arrival(stop, station_arrivals)
 
             if matched_arrival:
-                matched_arrival_count += 1
+                matched_stops.append(stop)
                 stop.actual_arrival = matched_arrival.arrival_time
-                stop.updated_arrival = matched_arrival.arrival_time
+                is_origin = (
+                    stop.scheduled_arrival is None
+                    and stop.scheduled_departure is not None
+                )
+                if is_origin:
+                    stop.updated_departure = matched_arrival.arrival_time
+                else:
+                    stop.updated_arrival = matched_arrival.arrival_time
+                    if stop.scheduled_departure is not None:
+                        stop.updated_departure = matched_arrival.arrival_time
                 stop.arrival_source = "api_observed"
 
-                if matched_arrival.arrival_time <= now:
+                if normalize_to_et(matched_arrival.arrival_time) <= now_et_normalized:
                     stop.has_departed_station = True
                     stop.actual_departure = matched_arrival.arrival_time
                     stop.departure_source = "time_inference"
-                    if stop.stop_sequence:
-                        max_departed_sequence = max(
-                            max_departed_sequence, stop.stop_sequence
-                        )
                 else:
                     # Don't reset departure status if already departed
                     # (train may have passed even if API shows future arrival)
@@ -1698,46 +1778,14 @@ class PathCollector:
                         stop.actual_departure = None
                         stop.departure_source = None
 
-            elif stop.stop_sequence and stop.stop_sequence < max_departed_sequence:
-                if not stop.has_departed_station:
-                    stop.has_departed_station = True
-                    # Use scheduled time - we don't have a reliable actual time
-                    # and actual_arrival might be from a stale/wrong API response.
-                    # A later stop is confirmed departed, so this one was passed
-                    # too — but the schedule can be back-computed from a future
-                    # prediction (#1701), and a future stamp would resurrect the
-                    # row as boardable. Fall back to now, the tightest bound we
-                    # know to be in the past.
-                    passed_at = (
-                        departed_stop_time(_projected_pass_time(stop), now) or now
-                    )
-                    stop.actual_arrival = passed_at
-                    stop.actual_departure = passed_at
-                    stop.departure_source = "sequential_inference"
-                    stop.arrival_source = "scheduled_fallback"
-
-            elif not matched_arrival and stop.scheduled_arrival:
-                grace_period = timedelta(minutes=2)
-                # Normalize both to ET for consistent comparison (handles naive datetimes)
-                scheduled_et = normalize_to_et(stop.scheduled_arrival)
-                now_et_normalized = normalize_to_et(now)
-                if scheduled_et + grace_period < now_et_normalized:
-                    if not stop.has_departed_station:
-                        stop.has_departed_station = True
-                        stop.actual_arrival = stop.scheduled_arrival
-                        stop.actual_departure = stop.scheduled_arrival
-                        stop.departure_source = "time_inference"
-                        stop.arrival_source = "scheduled_fallback"
-                        if stop.stop_sequence:
-                            max_departed_sequence = max(
-                                max_departed_sequence, stop.stop_sequence
-                            )
-
             stop.updated_at = now
 
-        # Multi-observation averaging: compute weighted-average origin departure
-        # from all observed stops, then recompute updated times for non-departed stops
-        if matched_arrival_count > 0:
+        # Pass 2: multi-observation averaging from this cycle's matched stops,
+        # then recompute updated times for all non-departed stops. Averaging
+        # only this cycle's matches prevents an earlier departed observation
+        # (especially the origin, which carries weight 10.0) from outvoting
+        # live mid-route delays (#2091).
+        if matched_stops:
             route_result = get_path_route_and_stops(
                 journey.origin_station_code or "",
                 journey.terminal_station_code or "",
@@ -1746,15 +1794,18 @@ class PathCollector:
             if route_result:
                 avg_route_id, route_stops = route_result
                 averaged_origin = self._compute_averaged_origin_departure(
-                    stops, route_stops, segment_times, avg_route_id
+                    matched_stops, route_stops, segment_times, avg_route_id
                 )
                 if averaged_origin:
                     self._recompute_stop_times(
                         stops, route_stops, averaged_origin, segment_times, avg_route_id
                     )
 
-        # Enforce sequential consistency: if a later stop is departed,
-        # all earlier stops must also be departed (train can't skip stations)
+        # Pass 3: enforce sequential consistency for already-departed stops —
+        # if a later stop is departed, all earlier stops must also be departed
+        # (train can't skip stations). Runs before grace-period inference so
+        # freshly recomputed origin estimates feed _projected_pass_time (#2043)
+        # and out-of-order future glitches behind a departed stop are repaired.
         departed_sequences = [
             s.stop_sequence for s in stops if s.has_departed_station and s.stop_sequence
         ]
@@ -1786,6 +1837,34 @@ class PathCollector:
                         stop_sequence=stop.stop_sequence,
                         max_departed_sequence=max_departed,
                     )
+
+        # Pass 4: grace-period departure inference against each stop's live
+        # expected time, halting at the first unreached stop so a held or
+        # delayed train never completes prematurely off its stale schedule
+        # (#2001 / #2091).
+        grace_period = timedelta(minutes=2)
+        matched_stop_ids = {id(s) for s in matched_stops}
+        for stop in sorted(stops, key=lambda s: s.stop_sequence or 0):
+            if stop.has_departed_station:
+                continue
+            if id(stop) in matched_stop_ids:
+                # Matched a future arrival in this cycle — train has not
+                # reached this stop yet, so later stops cannot be departed.
+                break
+
+            expected = _expected_stop_time(stop)
+            if expected is None:
+                continue
+
+            if normalize_to_et(expected) + grace_period < now_et_normalized:
+                stop.has_departed_station = True
+                if stop.scheduled_arrival is not None:
+                    stop.actual_arrival = expected
+                stop.actual_departure = expected
+                stop.departure_source = "time_inference"
+                stop.arrival_source = "scheduled_fallback"
+            else:
+                break
 
         # Validate and fix out-of-order arrival times
         # This handles cases where API returned inconsistent times
@@ -1822,7 +1901,7 @@ class PathCollector:
             await transit_analyzer.analyze_journey(session, journey)
 
         # Return whether any arrivals matched - used to detect train disappearance
-        return matched_arrival_count > 0
+        return bool(matched_stops)
 
     def _compute_averaged_origin_departure(
         self,
