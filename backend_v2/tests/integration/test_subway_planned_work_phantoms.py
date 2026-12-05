@@ -540,3 +540,122 @@ async def test_unprefixed_sir_row_is_matched_by_its_own_trip_id(db_session):
     board = await _board(db_session, "SS31", "SS09")
 
     assert board == []
+
+
+@pytest.mark.asyncio
+async def test_drop_subway_phantoms_scopes_sql_queries(db_session):
+    """Issue #2084: _drop_subway_phantoms must scope live journeys to
+    candidate_lines, use DISTINCT ON (trip_id) for short-key origin lookup, and
+    project only needed ServiceAlert columns."""
+    from sqlalchemy import event
+
+    # Seed a D trip (short-key matched, with an unmapped leading stop before SD01)
+    # and an H trip (dark line with an active bus-replacement alert), plus an
+    # unrelated live 1-train journey that must not be queried.
+    await _seed_static_trips(
+        db_session,
+        "D",
+        [("L0S5-D-2042-S21_118000_D..S07R", "SD01", "19:40:00", "SB13", "20:45:00")],
+    )
+    d_trip = (
+        await db_session.execute(
+            select(GTFSTrip).where(GTFSTrip.trip_id == "L0S5-D-2042-S21_118000_D..S07R")
+        )
+    ).scalar_one()
+    # Add an unmapped stop at stop_sequence=0 and extra trailing stops to confirm
+    # DISTINCT ON + station_code IS NOT NULL picks SD01 as the static origin.
+    db_session.add_all(
+        [
+            GTFSStopTime(
+                trip_id=d_trip.id,
+                stop_sequence=0,
+                gtfs_stop_id="UNMAPPED",
+                station_code=None,
+                arrival_time="19:35:00",
+                departure_time="19:35:00",
+            ),
+            GTFSStopTime(
+                trip_id=d_trip.id,
+                stop_sequence=3,
+                gtfs_stop_id="SB16",
+                station_code="SB16",
+                arrival_time="20:50:00",
+                departure_time="20:50:00",
+            ),
+        ]
+    )
+    # Seed H on the same board station SD01? Use separate boards for D (short-key)
+    # and H (out-of-service alert) while capturing all executed SQL.
+    await _seed_bused_h(
+        db_session,
+        _h_alert(description_text="Large description payload not needed"),
+    )
+    db_session.add(
+        _live_journey(
+            _generate_train_id("118000_D..S", "D"),
+            "D",
+            [("SD01", _at(19, 40)), ("SB16", _at(20, 50))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    db_session.add(
+        _live_journey(
+            "S1-unrelated",
+            "1",
+            [("S101", _at(19, 30)), ("S142", _at(20, 20))],
+            NOW - timedelta(minutes=1),
+        )
+    )
+    await db_session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    sync_engine = db_session.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        # Board 1: D short-key trip (verifies line_code IN + DISTINCT ON)
+        d_board = await _board(db_session, "SD01", "SB13")
+        # Board 2: H dark line (verifies ServiceAlert column projection)
+        h_board = await _board(db_session, "SH04", "SH15")
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+
+    assert d_board == []
+    assert h_board == [("H", "20:10", "SCHEDULED")]
+
+    live_queries = [
+        sql
+        for sql in executed_sql
+        if "FROM train_journeys" in sql
+        and "JOIN journey_stops" not in sql
+        and "train_journeys.origin_station_code" in sql
+    ]
+    assert live_queries, "Expected _drop_subway_phantoms live TrainJourney query"
+    assert all(
+        "train_journeys.line_code IN" in sql for sql in live_queries
+    ), f"Live journey query must scope to candidate_lines: {live_queries}"
+
+    origin_queries = [
+        sql
+        for sql in executed_sql
+        if "FROM gtfs_trips JOIN gtfs_stop_times" in sql
+        and "gtfs_trips.trip_id IN" in sql
+    ]
+    assert origin_queries, "Expected short-key static origin lookup query"
+    assert any(
+        "DISTINCT ON (gtfs_trips.trip_id)" in sql
+        and "gtfs_stop_times.station_code IS NOT NULL" in sql
+        for sql in origin_queries
+    ), f"Origin lookup must use DISTINCT ON with non-null station_code: {origin_queries}"
+
+    alert_queries = [sql for sql in executed_sql if "FROM service_alerts" in sql]
+    assert alert_queries, "Expected ServiceAlert planned_work query for dark line H"
+    for sql in alert_queries:
+        assert "service_alerts.affected_route_ids" in sql
+        assert "service_alerts.header_text" in sql
+        assert "service_alerts.active_periods" in sql
+        assert "service_alerts.description_text" not in sql
+        assert "service_alerts.affected_stop_ids" not in sql
