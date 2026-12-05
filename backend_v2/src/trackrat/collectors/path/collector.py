@@ -9,6 +9,7 @@ Runs every 4 minutes for responsive tracking with single API call.
 """
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple
@@ -105,7 +106,9 @@ def _minutes_apart(first: datetime, second: datetime) -> float:
 
 
 def _match_in_order(
-    left: list[datetime], right: list[datetime], tolerance_minutes: float
+    left: list[datetime],
+    right: list[datetime],
+    tolerance_minutes: float | Sequence[float],
 ) -> dict[int, int]:
     """Pair two time-ordered runs of trains one-to-one, without crossing.
 
@@ -123,7 +126,8 @@ def _match_in_order(
     Args:
         left: Times to pair, ascending
         right: Times to pair against, ascending
-        tolerance_minutes: Maximum separation of a pair
+        tolerance_minutes: Maximum separation of a pair, or one per ``left``
+            entry when some times are known more precisely than others
 
     Returns:
         Mapping of left index -> right index
@@ -133,12 +137,17 @@ def _match_in_order(
     best: list[list[tuple[int, float]]] = [
         [(0, 0.0)] * (len(right) + 1) for _ in range(len(left) + 1)
     ]
+    tolerances = (
+        [tolerance_minutes] * len(left)
+        if isinstance(tolerance_minutes, (int, float))
+        else tolerance_minutes
+    )
 
     for i in reversed(range(len(left))):
         for j in reversed(range(len(right))):
             options = [best[i + 1][j], best[i][j + 1]]
             separation = _minutes_apart(left[i], right[j])
-            if separation <= tolerance_minutes:
+            if separation <= tolerances[i]:
                 pairs, cost = best[i + 1][j + 1]
                 options.append((pairs + 1, cost - separation))
             best[i][j] = max(options)
@@ -147,7 +156,7 @@ def _match_in_order(
     i = j = 0
     while i < len(left) and j < len(right):
         separation = _minutes_apart(left[i], right[j])
-        if separation <= tolerance_minutes:
+        if separation <= tolerances[i]:
             pairs, cost = best[i + 1][j + 1]
             if best[i][j] == (pairs + 1, cost - separation):
                 assignment[i] = j
@@ -1025,10 +1034,25 @@ class PathCollector:
             if journey.scheduled_departure is not None
         ]
 
+        # A sighting at the train's own origin is its departure countdown —
+        # nothing is back-calculated, and the 2026-11-30 capture (#2005) saw
+        # one drift at most 1.76 minutes over the ~12 minutes a train is
+        # listed there. Under the full window, maximizing pairs slid a 4-minute
+        # run one train back instead: 08:22 and 08:26 at 33rd St paired with
+        # the 08:18 and 08:22 journeys (the 08:18 train itself, seen
+        # downstream, taking the in-flight 08:14), so the 08:26 train was
+        # never created. Only downstream sightings, whose back-calculated
+        # origins scatter, need the full window.
+        tolerances = [
+            (
+                SAME_TRAIN_TOLERANCE_MINUTES
+                if train.minutes_from_origin == 0
+                else MATCH_TOLERANCE_MINUTES
+            )
+            for train in trains
+        ]
         assignment = _match_in_order(
-            origin_times,
-            [departure for _, departure in existing],
-            MATCH_TOLERANCE_MINUTES,
+            origin_times, [departure for _, departure in existing], tolerances
         )
 
         created: list[_TrainCandidate] = []
