@@ -83,6 +83,7 @@ The V2 backend eliminates the complexity of V1 by:
    - Collects full journey details via `getTrainStopList` (NJT) or station APIs (Amtrak)
    - Updates all stops with actual times and tracks
    - Only collects trains discovered in last 90 minutes
+   - **NJT upstream-5xx cooldown** (#2007, `collectors/njt/client.py`): after `NJT_5XX_TRIP_COUNT` (5) 5xx responses within 30s with no success between, every NJT call process-wide raises `NJTransitCooldownError` without reaching NJT for 60s (`upstream_api_requests` status `cooldown`). The stop-list sweep waits cooldowns out, capped at `STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS` (600s) since the last train that reached NJT; past it the rest count as `stop_collections_abandoned` (#2033)
 
 4. **JIT Update Phase** (On-demand)
    - Refreshes data when requested by users
@@ -342,7 +343,7 @@ POST /feedback                                       # Submit user feedback
 POST /telemetry/onboarding                           # iOS onboarding-funnel event (log-only, no station codes or IP)
 
 # Live Activities Management
-POST /live-activities/register    # Register Live Activity
+POST /live-activities/register    # Register Live Activity (422 `arrives_after_expiry` when the train reaches the destination after the 6h push window, #1979)
 DELETE /live-activities/{token}   # Unregister Live Activity
 
 # Admin (NOT under /api/v2/ prefix)

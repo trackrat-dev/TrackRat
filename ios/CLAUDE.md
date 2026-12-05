@@ -111,7 +111,7 @@ xcodebuild -scheme TrackRat -sdk iphonesimulator build \
   | grep -E "(error|failed|BUILD FAILED)" || echo "BUILD SUCCESSFUL"
 ```
 
-CI: `.github/workflows/ios-ci.yml` builds and runs the test suite on every push/PR touching `ios/` (dynamically selects an available simulator on the macOS runner).
+CI: `.github/workflows/ios-ci.yml` builds and runs the test suite on every push/PR touching `ios/` (selects the newest available simulator by UDID, runs `build-for-testing`, pre-boots it, then `test-without-building` with `-parallel-testing-enabled NO` so no simulator clones are booted, #2042).
 
 ## Code Conventions
 
