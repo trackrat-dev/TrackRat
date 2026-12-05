@@ -505,9 +505,10 @@ class TestCollectJourneyDetailsPromotion:
             api_error_count=0,
         )
 
-        # API returns empty data (train not found)
+        # Healthy Amtrak feed that does not include A2150 (train not found)
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
 
         with patch.object(journey_collector, "client", mock_client):
             with patch("trackrat.collectors.amtrak.journey.now_et") as mock_now:

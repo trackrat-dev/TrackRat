@@ -744,11 +744,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([penultimate, terminal])
         await db_session.flush()
 
-        # Mock the client so the collector takes the "train not found" path.
+        # Mock the client with a healthy Amtrak feed that no longer contains A2150.
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -834,10 +835,11 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([origin, penultimate, terminal])
         await db_session.flush()
 
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -909,11 +911,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([origin, terminal])
         await db_session.flush()
 
-        # Train briefly absent from the Amtraker feed (pre-departure churn).
+        # Train briefly absent from an otherwise healthy Amtraker feed.
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -990,11 +993,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([upcoming_1, terminal])
         await db_session.flush()
 
-        # Train has vanished from the feed entirely (genuinely lost mid-run).
+        # Train has vanished from an otherwise healthy feed (genuinely lost mid-run).
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -1075,6 +1079,210 @@ class TestAmtrakCompletionOnExpiry:
         )
         assert journey.api_error_count == 0
         assert journey.update_count == 3
+
+
+class TestAmtrakEmptyFeedGuard:
+    """Regression tests for issue #2127.
+
+    When Amtraker returns HTTP 200 with an empty payload ({} / [] / null) or
+    only VIA Rail / Brightline trains (0 provider == "Amtrak" trains), refreshing
+    an active Amtrak journey must abort without accruing api_error_count strikes
+    or prematurely expiring/completing the journey.
+    """
+
+    @staticmethod
+    async def _create_mid_run_journey(
+        db_session: AsyncSession,
+        train_id: str = "A2150",
+        api_error_count: int = 2,
+    ) -> TrainJourney:
+        """Create a mid-run Amtrak journey one strike away from expiry/completion."""
+        scheduled_departure = now_et().replace(
+            hour=14, minute=30, second=0, microsecond=0
+        )
+        journey = TrainJourney(
+            train_id=train_id,
+            journey_date=date.today(),
+            line_code="NEC",
+            line_name="Acela",
+            destination="Washington",
+            origin_station_code="NY",
+            terminal_station_code="WS",
+            data_source="AMTRAK",
+            scheduled_departure=scheduled_departure,
+            actual_departure=scheduled_departure,
+            has_complete_journey=True,
+            is_completed=False,
+            is_expired=False,
+            api_error_count=api_error_count,
+            observation_type="OBSERVED",
+        )
+        db_session.add(journey)
+        await db_session.flush()
+
+        penultimate = JourneyStop(
+            journey_id=journey.id,
+            journey_date=journey.journey_date,
+            station_code="BWI",
+            station_name="Baltimore-Washington Intl",
+            stop_sequence=0,
+            scheduled_departure=scheduled_departure + timedelta(minutes=45),
+            has_departed_station=True,
+        )
+        terminal = JourneyStop(
+            journey_id=journey.id,
+            journey_date=journey.journey_date,
+            station_code="WS",
+            station_name="Washington Union",
+            stop_sequence=1,
+            scheduled_arrival=scheduled_departure + timedelta(hours=1),
+            has_departed_station=False,
+        )
+        db_session.add_all([penultimate, terminal])
+        await db_session.flush()
+        return journey
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_payload", [{}, [], None])
+    async def test_empty_http_200_leaves_journey_untouched(
+        self, db_session: AsyncSession, journey_collector, empty_payload
+    ):
+        """Real AmtrakClient + collector: empty HTTP 200 payload must not strike or expire."""
+        from trackrat.collectors.amtrak.client import AmtrakClient
+
+        journey = await self._create_mid_run_journey(db_session)
+
+        client = AmtrakClient()
+        mock_http_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=empty_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_http_session.get.return_value = mock_resp
+        client._session = mock_http_session
+        journey_collector.client = client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        assert journey.api_error_count == 2
+        assert journey.is_expired is False
+        assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_via_and_brightline_only_http_200_leaves_journey_untouched(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """Real AmtrakClient + collector: VIA/Brightline-only payload must not strike or expire."""
+        from tests.fixtures.amtrak_api_responses import AMTRAK_FULL_RESPONSE
+        from trackrat.collectors.amtrak.client import AmtrakClient
+
+        journey = await self._create_mid_run_journey(db_session, train_id="A2150")
+
+        via_payload = {
+            "v45": [
+                {
+                    **AMTRAK_FULL_RESPONSE["2150"][0],
+                    "trainNum": "v45",
+                    "trainID": "v45-5",
+                    "provider": "Via",
+                    "providerShort": "VIA",
+                }
+            ],
+            "2150": [
+                {
+                    **AMTRAK_FULL_RESPONSE["141"][0],
+                    "trainNum": "2150",  # Same train number, but Brightline
+                    "trainID": "2150-5",
+                    "provider": "Brightline",
+                    "providerShort": "BL",
+                }
+            ],
+        }
+
+        client = AmtrakClient()
+        mock_http_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=via_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_http_session.get.return_value = mock_resp
+        client._session = mock_http_session
+        journey_collector.client = client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        assert journey.api_error_count == 2
+        assert journey.is_expired is False
+        assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_defense_in_depth_on_empty_or_non_amtrak_client_dict(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """Collector itself refuses to strike if get_all_trains returns {} or only non-Amtrak rows."""
+        journey = await self._create_mid_run_journey(db_session, train_id="A2150")
+
+        via_train = create_amtrak_train_data(
+            train_id="v45-5", train_num="v45"
+        ).model_copy(update={"provider": "Via", "providerShort": "VIA"})
+        brightline_train = create_amtrak_train_data(
+            train_id="2150-5", train_num="2150"
+        ).model_copy(update={"provider": "Brightline", "providerShort": "BL"})
+
+        for snapshot in [{}, {"v45": [via_train], "2150": [brightline_train]}]:
+            mock_client = AsyncMock()
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__.return_value = None
+            mock_client.get_all_trains.return_value = snapshot
+            journey_collector.client = mock_client
+
+            await journey_collector.collect_journey_details(db_session, journey)
+            await db_session.refresh(journey)
+
+            assert journey.api_error_count == 2
+            assert journey.is_expired is False
+            assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_non_amtrak_train_never_matches_same_train_num_in_mixed_snapshot(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """In a healthy Amtrak snapshot, a Brightline train sharing trainNum must not overwrite the Amtrak journey."""
+        journey = await self._create_mid_run_journey(
+            db_session, train_id="A701", api_error_count=0
+        )
+
+        other_amtrak = create_amtrak_train_data(train_id="999-1", train_num="999")
+        brightline_collision = create_amtrak_train_data(
+            train_id="701-1",
+            train_num="701",
+            route="Brightline",
+            train_state="Terminated",
+        ).model_copy(
+            update={
+                "provider": "Brightline",
+                "providerShort": "BL",
+                "destName": "MiamiCentral",
+            }
+        )
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.return_value = {
+            "999": [other_amtrak],
+            "701": [brightline_collision],
+        }
+        journey_collector.client = mock_client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        # Brightline 701 must be ignored: destination stays Washington, not MiamiCentral,
+        # and A701 takes the normal missing-from-healthy-feed strike (0 -> 1).
+        assert journey.destination == "Washington"
+        assert journey.is_completed is False
+        assert journey.api_error_count == 1
 
 
 class TestConvertReobservationReset:

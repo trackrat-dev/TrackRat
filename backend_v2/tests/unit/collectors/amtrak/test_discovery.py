@@ -105,29 +105,78 @@ class TestAmtrakDiscoveryCollector:
         assert result == ["350-5"]
 
     async def test_discover_trains_api_error(self, collector, mock_client):
-        """Test handling of API errors."""
-        mock_client.get_all_trains.side_effect = Exception("API Error")
+        """Upstream API errors must log and propagate (issue #1507 / #2129)."""
+        mock_client.get_all_trains.side_effect = RuntimeError("API Error")
         collector.client = mock_client
 
-        with capture_logs() as entries:
-            result = await collector.discover_trains()
+        with capture_logs() as logs:
+            with pytest.raises(RuntimeError, match="API Error"):
+                await collector.discover_trains()
 
-        # Should return empty list on error
-        assert result == []
-        # Should log the error
-        assert len(entries) > 0, "Expected log entries"
         error_entry = next(
             (
                 entry
-                for entry in entries
+                for entry in logs
                 if entry.get("event") == "amtrak_discovery_failed"
             ),
             None,
         )
         assert (
             error_entry is not None
-        ), f"Expected 'amtrak_discovery_failed' event in {entries}"
+        ), f"Expected 'amtrak_discovery_failed' event in {logs}"
         assert error_entry["error"] == "API Error"
+        assert error_entry["error_type"] == "RuntimeError"
+
+    async def test_run_propagates_api_error_and_closes_client(
+        self, collector, mock_client
+    ):
+        """run() must propagate upstream errors while still closing the client."""
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.side_effect = RuntimeError("Amtraker 503")
+        collector.client = mock_client
+
+        with pytest.raises(RuntimeError, match="Amtraker 503"):
+            await collector.run()
+
+        mock_client.__aexit__.assert_awaited_once()
+
+    async def test_discover_trains_skips_non_amtrak_providers(
+        self, collector, mock_client
+    ):
+        """Non-Amtrak trains (VIA Rail / Brightline) are ignored even if stopping at a hub (#2127)."""
+        amtrak_train = create_amtrak_train_data(
+            train_id="2150-5", train_num="2150", stops_at_nyp=True
+        )
+        via_train = create_amtrak_train_data(
+            train_id="v45-5", train_num="v45", stops_at_nyp=True
+        ).model_copy(update={"provider": "Via", "providerShort": "VIA"})
+        brightline_train = create_amtrak_train_data(
+            train_id="701-5", train_num="701", stops_at_nyp=True
+        ).model_copy(update={"provider": "Brightline", "providerShort": "BL"})
+
+        mock_client.get_all_trains.return_value = {
+            "2150": [amtrak_train],
+            "v45": [via_train],
+            "701": [brightline_train],
+        }
+        collector.client = mock_client
+
+        result = await collector.discover_trains()
+
+        assert result == ["2150-5"]
+
+    async def test_discover_trains_propagates_empty_feed_error(
+        self, collector, mock_client
+    ):
+        """AmtrakEmptyFeedError from the client propagates out of discover_trains (#2127/#2129)."""
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
+        mock_client.get_all_trains.side_effect = AmtrakEmptyFeedError("empty")
+        collector.client = mock_client
+
+        with pytest.raises(AmtrakEmptyFeedError, match="empty"):
+            await collector.discover_trains()
 
     def test_stops_at_any_hub_true(self, collector):
         """Test _stops_at_any_hub method returns True for trains serving hub stations."""

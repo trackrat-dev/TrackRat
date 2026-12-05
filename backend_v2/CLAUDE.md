@@ -84,6 +84,7 @@ The V2 backend eliminates the complexity of V1 by:
    - Updates all stops with actual times and tracks
    - Only collects trains discovered in last 90 minutes
    - **NJT upstream-5xx cooldown** (#2007, `collectors/njt/client.py`): after `NJT_5XX_TRIP_COUNT` (5) 5xx responses within 30s with no success between, every NJT call process-wide raises `NJTransitCooldownError` without reaching NJT for 60s (`upstream_api_requests` status `cooldown`). The stop-list sweep waits cooldowns out, capped at `STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS` (600s) since the last train that reached NJT; past it the rest count as `stop_collections_abandoned` (#2033)
+   - **Amtrak shared cache, coalescing & upstream-5xx cooldown** (#2128, `collectors/amtrak/client.py`): all `AmtrakClient` instances share a module-level 30s `/v3/trains` positive cache and serialize concurrent cold-cache fetches behind an event-loop lock; after `AMTRAK_5XX_TRIP_COUNT` (2) 5xx responses within 30s with no valid Amtrak payload between, calls process-wide raise `AmtrakCooldownError` without reaching Amtraker for 60s (`upstream_api_requests` status `cooldown`)
 
 4. **JIT Update Phase** (On-demand)
    - Refreshes data when requested by users

@@ -247,7 +247,9 @@ class TestAmtrakEdgeCases:
 
     @pytest.mark.asyncio
     async def test_empty_response_handling(self):
-        """Test that empty API responses are handled gracefully."""
+        """Test that empty API responses raise AmtrakEmptyFeedError instead of returning {}."""
+        from trackrat.collectors.amtrak.client import AmtrakEmptyFeedError
+
         client = AmtrakClient()
 
         with patch.object(client, "_is_cache_valid", return_value=False):
@@ -261,9 +263,8 @@ class TestAmtrakEdgeCases:
             mock_session.get = AsyncMock(return_value=mock_response)
             mock_session.aclose = AsyncMock()
 
-            # Should return empty dict for None response
-            result = await client.get_all_trains()
-            assert result == {}
+            with pytest.raises(AmtrakEmptyFeedError):
+                await client.get_all_trains()
 
     @pytest.mark.asyncio
     async def test_malformed_train_data_handling(self):

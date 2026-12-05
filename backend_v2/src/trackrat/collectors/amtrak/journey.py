@@ -13,7 +13,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from trackrat.collectors.amtrak.client import AmtrakClient
+from trackrat.collectors.amtrak.client import AmtrakClient, AmtrakEmptyFeedError
 from trackrat.collectors.base import BaseJourneyCollector
 from trackrat.config.stations import AMTRAK_TO_INTERNAL_STATION_MAP, get_station_name
 from trackrat.db.engine import get_session, with_db_retry
@@ -201,7 +201,7 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             # Find the specific train by ID
             for train_list in all_trains.values():
                 for train in train_list:
-                    if train.trainID == train_id:
+                    if train.provider == "Amtrak" and train.trainID == train_id:
                         return train  # type: ignore[no-any-return]
 
         return None
@@ -680,19 +680,42 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
         )
 
         # Get the train data from Amtrak API
-        train_data = None
-        async with self.client:
-            # Get all trains (from cache if available)
-            all_trains = await self.client.get_all_trains()
+        try:
+            async with self.client:
+                # Get all trains (from cache if available)
+                all_trains = await self.client.get_all_trains()
+        except AmtrakEmptyFeedError as e:
+            logger.warning(
+                "amtrak_refresh_skipped_empty_feed",
+                train_id=journey.train_id,
+                train_num=train_num,
+                reason=str(e),
+            )
+            return
 
-            # Find train by train number (Amtrak uses train number not train ID)
-            for train_list in all_trains.values():
-                for train in train_list:
-                    if train.trainNum == train_num:
-                        train_data = train
-                        break
-                if train_data:
-                    break
+        # Filter to Amtrak-operated trains and guard against an empty or
+        # non-Amtrak-only snapshot (defense-in-depth if a caller bypasses
+        # AmtrakClient). Striking a journey on a zero-Amtrak snapshot would
+        # prematurely expire or complete active mid-run trains (#2127).
+        amtrak_trains = [
+            train
+            for train_list in all_trains.values()
+            for train in train_list
+            if train.provider == "Amtrak"
+        ]
+        if not amtrak_trains:
+            logger.warning(
+                "amtrak_refresh_skipped_empty_feed",
+                train_id=journey.train_id,
+                train_num=train_num,
+            )
+            return
+
+        # Find train by train number (Amtrak uses train number not train ID)
+        train_data = next(
+            (train for train in amtrak_trains if train.trainNum == train_num),
+            None,
+        )
 
         if not train_data:
             logger.warning(
