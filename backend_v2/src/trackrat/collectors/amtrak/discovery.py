@@ -95,9 +95,13 @@ class AmtrakDiscoveryCollector(BaseDiscoveryCollector):
 
         except Exception as e:
             logger.error(
-                "amtrak_discovery_failed", error=str(e), error_type=type(e).__name__
+                "amtrak_discovery_failed",
+                error=str(e) or repr(e),
+                error_type=type(e).__name__,
             )
-            return []
+            # Re-raise so run_with_freshness_check records a failed run
+            # instead of bumping last_successful_run (issue #1507 / #2129).
+            raise
 
     async def run(self) -> dict[str, Any]:
         """Run the discovery collector with a database session.
