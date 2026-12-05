@@ -53,6 +53,7 @@ def _make_journey(
     *,
     train_id: str,
     dep_time: datetime,
+    journey_date: date | None = None,
     data_source: str = "NJT",
     line_code: str = "NE",
     origin: str = "NY",
@@ -64,7 +65,7 @@ def _make_journey(
     updated = last_updated_at or dep_time
     journey = TrainJourney(
         train_id=train_id,
-        journey_date=dep_time.date(),
+        journey_date=journey_date or dep_time.date(),
         data_source=data_source,
         line_code=line_code,
         line_name="Northeast Corridor",
@@ -140,9 +141,12 @@ class TestJourneyStopsPartitionPruning:
         recent_dep = now - timedelta(minutes=30)
         old_dep = now - timedelta(days=95)
 
+        # Pin journey_date=today so running between 00:00-00:30 ET does not
+        # file the fixture under yesterday when recent_dep = now - 30m.
         recent = _make_journey(
             train_id="AE1",
             dep_time=recent_dep,
+            journey_date=today,
             stops=_three_stop_chain(recent_dep),
         )
         old = _make_journey(
@@ -207,7 +211,8 @@ class TestJourneyStopsPartitionPruning:
 
         analyzer = CongestionAnalyzer()
         expected = _partitions_for_range(
-            now.date() - timedelta(days=1), now.date() + timedelta(days=1)
+            (now - timedelta(hours=3)).date() - timedelta(days=1),
+            now.date() + timedelta(days=1),
         )
 
         segments = []
@@ -296,17 +301,27 @@ class TestJourneyStopsPartitionPruning:
             dep_time=dep,
             stops=_three_stop_chain(dep),
         )
+        # Day-3 multi-day Amtrak train: journey_date is its origin date 3 days
+        # ago while its stops depart now; must not be dropped by pruning.
+        multiday_amtrak = _make_journey(
+            train_id="5",
+            dep_time=dep,
+            journey_date=now.date() - timedelta(days=3),
+            data_source="AMTRAK",
+            line_code="CZ",
+            stops=_three_stop_chain(dep),
+        )
         old = _make_journey(
             train_id="SM_OLD",
             dep_time=old_dep,
             stops=_three_stop_chain(old_dep),
         )
-        db_session.add_all([recent, old])
+        db_session.add_all([recent, multiday_amtrak, old])
         await db_session.commit()
 
         service = SummaryService()
         expected_short = _partitions_for_range(
-            (now - timedelta(minutes=120)).date() - timedelta(days=1),
+            (now - timedelta(minutes=120)).date() - timedelta(days=3),
             now.date() + timedelta(days=1),
         )
 
@@ -333,6 +348,11 @@ class TestJourneyStopsPartitionPruning:
         )
         assert read_sim <= expected_short, f"Read {sorted(read_sim)}\n{plan_sim}"
         assert [j.train_id for j in similar] == ["SM1"]
+
+        amtrak_similar = await service._get_similar_trains_journeys(
+            db_session, "NY", "TR", "AMTRAK"
+        )
+        assert [j.train_id for j in amtrak_similar] == ["5"]
 
         read_train, plan_train = await journey_stops_partitions_read(
             db_session,
@@ -413,7 +433,7 @@ class TestJourneyStopsPartitionPruning:
 
         read_seg, plan_seg = await journey_stops_partitions_read(db_session, _run_seg)
         expected_seg = _partitions_for_range(
-            (now - timedelta(hours=2)).date() - timedelta(days=2),
+            (now - timedelta(hours=2)).date() - timedelta(days=3),
             now.date() + timedelta(days=1),
         )
         assert read_seg <= expected_seg, f"Read {sorted(read_seg)}\n{plan_seg}"
@@ -519,24 +539,31 @@ class TestJourneyStopsPartitionPruning:
     ):
         """Item 7: get_departures, get_recent_departures, and _get_path_cutoff_time."""
         now = now_et()
+        today = now.date()
         upcoming_dep = now + timedelta(minutes=20)
         recent_dep = now - timedelta(minutes=30)
         old_dep = now - timedelta(days=95)
 
+        # Pin journey_date=today so running between 23:40-23:59 ET does not
+        # file upcoming (now + 20m) under tomorrow where NJT date=today filters
+        # it out.
         upcoming = _make_journey(
             train_id="DP1",
             dep_time=upcoming_dep,
+            journey_date=today,
             last_updated_at=now - timedelta(seconds=10),
             stops=_three_stop_chain(upcoming_dep, actual=False, has_departed=False),
         )
         recent = _make_journey(
             train_id="DP2",
             dep_time=recent_dep,
+            journey_date=today,
             stops=_three_stop_chain(recent_dep, actual=True, has_departed=True),
         )
         path_upcoming = _make_journey(
             train_id="PATH1",
             dep_time=upcoming_dep,
+            journey_date=today,
             data_source="PATH",
             line_code="NWK-WTC",
             origin="WTC",
@@ -576,14 +603,14 @@ class TestJourneyStopsPartitionPruning:
                 db_session,
                 from_station="NY",
                 to_station="TR",
-                date=now.date(),
+                date=today,
                 data_sources=["NJT"],
                 skip_inline_refresh=True,
                 skip_individual_refresh=True,
             )
 
         read_dep, plan_dep = await journey_stops_partitions_read(db_session, _run_deps)
-        expected_dep = _partitions_for_range(now.date() - timedelta(days=1), now.date())
+        expected_dep = _partitions_for_range(today - timedelta(days=1), today)
         assert read_dep <= expected_dep, f"Read {sorted(read_dep)}\n{plan_dep}"
         assert "journey_stops_default" not in read_dep
         assert dep_resp is not None
@@ -606,7 +633,7 @@ class TestJourneyStopsPartitionPruning:
             db_session, _run_recent
         )
         expected_rec = _partitions_for_range(
-            (now - timedelta(minutes=120)).date() - timedelta(days=1), now.date()
+            (now - timedelta(minutes=120)).date() - timedelta(days=1), today
         )
         assert read_rec <= expected_rec, f"Read {sorted(read_rec)}\n{plan_rec}"
         assert "journey_stops_default" not in read_rec
@@ -619,14 +646,14 @@ class TestJourneyStopsPartitionPruning:
         async def _run_path() -> None:
             nonlocal cutoff_res
             cutoff_res = await service._get_path_cutoff_time(
-                db_session, "WTC", now, now.date()
+                db_session, "WTC", now, today
             )
 
         read_path, plan_path = await journey_stops_partitions_read(
             db_session, _run_path
         )
         expected_path = _partitions_for_range(
-            now.date() - timedelta(days=1), now.date() + timedelta(days=1)
+            today - timedelta(days=1), today + timedelta(days=1)
         )
         assert read_path <= expected_path, f"Read {sorted(read_path)}\n{plan_path}"
         assert "journey_stops_default" not in read_path

@@ -1260,7 +1260,7 @@ async def get_segment_train_details(
 
     seg_from_codes = expand_station_codes(from_station)
     seg_to_codes = expand_station_codes(to_station)
-    min_journey_date = start_time.astimezone(ET).date() - timedelta(days=2)
+    min_journey_date = start_time.astimezone(ET).date() - timedelta(days=3)
     max_journey_date = end_time.astimezone(ET).date() + timedelta(days=1)
 
     # Build base conditions

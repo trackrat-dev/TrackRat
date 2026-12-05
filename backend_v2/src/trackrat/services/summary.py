@@ -394,7 +394,9 @@ class SummaryService:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=SUMMARY_TIME_WINDOW_MINUTES)
         today = current_time.date()
-        min_journey_date = cutoff_time.date() - timedelta(days=1)
+        # 3-day lookback covers multi-day Amtrak trains whose journey_date is
+        # their origin departure date (e.g. California Zephyr, Southwest Chief).
+        min_journey_date = cutoff_time.date() - timedelta(days=3)
         max_journey_date = today + timedelta(days=1)
 
         # Query trains that departed from the origin station within the time window
@@ -517,7 +519,9 @@ class SummaryService:
         current_time = now_et()
         today = current_time.date()
         cutoff_time = current_time - timedelta(minutes=SUMMARY_TIME_WINDOW_MINUTES)
-        min_journey_date = cutoff_time.date() - timedelta(days=1)
+        # 3-day lookback covers multi-day Amtrak trains whose journey_date is
+        # their origin departure date (e.g. California Zephyr, Southwest Chief).
+        min_journey_date = cutoff_time.date() - timedelta(days=3)
         max_journey_date = today + timedelta(days=1)
 
         # Query trains that departed from the origin station within the time window

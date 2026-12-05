@@ -121,7 +121,8 @@ def _stop_pairs_cte(ds_filter: str) -> str:
     so to_station resolves to NULL. segment_data's
     `sp.from_scheduled_departure >= :cutoff_time` predicate narrows the
     admitted cancellations to the relevant window.
-    Requires :cutoff_time in the query's params dict.
+    Requires :cutoff_time, :min_journey_date, and :max_journey_date in the
+    query's params dict.
     """
     return f"""stop_pairs AS (
         SELECT
@@ -158,10 +159,10 @@ def _stop_pairs_cte(ds_filter: str) -> str:
           ON tj_pre.id = js.journey_id
          AND tj_pre.journey_date = js.journey_date
         WHERE js.station_code IS NOT NULL
-          AND tj_pre.journey_date >= CURRENT_DATE - 1
-          AND tj_pre.journey_date <= CURRENT_DATE + 1
-          AND js.journey_date >= CURRENT_DATE - 1
-          AND js.journey_date <= CURRENT_DATE + 1
+          AND tj_pre.journey_date >= :min_journey_date
+          AND tj_pre.journey_date <= :max_journey_date
+          AND js.journey_date >= :min_journey_date
+          AND js.journey_date <= :max_journey_date
           AND (
               tj_pre.last_updated_at >= :cutoff_time
               OR tj_pre.is_cancelled
@@ -608,9 +609,12 @@ class CongestionAnalyzer:
         """)
 
         # Execute query with performance logging
+        now_time = now_et()
         params: dict[str, Any] = {
             "cutoff_time": cutoff_time,
-            "now_time": now_et(),
+            "now_time": now_time,
+            "min_journey_date": cutoff_time.date() - timedelta(days=1),
+            "max_journey_date": now_time.date() + timedelta(days=1),
             "time_window_hours": time_window_hours,
         }
         if data_source:
@@ -924,9 +928,12 @@ class CongestionAnalyzer:
         # Execute query with performance logging
         # Global limit prevents unbounded response sizes (e.g. SUBWAY with 700+ station pairs)
         global_limit = 5000
+        now_time = now_et()
         seg_params: dict[str, Any] = {
             "cutoff_time": cutoff_time,
-            "now_time": now_et(),
+            "now_time": now_time,
+            "min_journey_date": cutoff_time.date() - timedelta(days=1),
+            "max_journey_date": now_time.date() + timedelta(days=1),
             "global_limit": global_limit,
         }
         if data_source:
