@@ -3,7 +3,7 @@ Track occupancy service for determining occupied tracks at stations.
 """
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from cachetools import TTLCache
 from sqlalchemy import and_, case, func, not_, or_, select
@@ -15,7 +15,7 @@ from trackrat.db.engine import get_session
 from trackrat.models.api import OccupiedTracksResponse
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.settings import get_settings
-from trackrat.utils.time import now_et
+from trackrat.utils.time import normalize_to_et, now_et
 
 logger = get_logger(__name__)
 
@@ -122,11 +122,45 @@ class TrackOccupancyService:
             # Return empty set on error
             return set()
 
-    async def _get_database_tracks(
-        self, station_code: str, session: AsyncSession
+    async def get_occupied_tracks_as_of(
+        self,
+        station_code: str,
+        session: AsyncSession,
+        as_of: datetime,
+        *,
+        exclude_train_id: str | None = None,
+        exclude_data_source: str | None = None,
     ) -> set[str]:
-        """Get tracks with a train at (or imminently at) the platform now."""
-        now = now_et()
+        """Get tracks occupied at a historical point in time.
+
+        Bypasses the wall-clock TTL cache and uses the caller's session so
+        backtest replays stay isolated to ``as_of`` and never leak tracks
+        posted after ``as_of`` or belonging to the target train itself.
+        """
+        return await self._get_database_tracks(
+            station_code,
+            session,
+            as_of=as_of,
+            exclude_train_id=exclude_train_id,
+            exclude_data_source=exclude_data_source,
+        )
+
+    async def _get_database_tracks(
+        self,
+        station_code: str,
+        session: AsyncSession,
+        as_of: datetime | None = None,
+        exclude_train_id: str | None = None,
+        exclude_data_source: str | None = None,
+    ) -> set[str]:
+        """Get tracks with a train at (or imminently at) the platform at ``now``.
+
+        When ``as_of`` is provided (historical replay), only tracks already
+        posted by ``as_of`` (``track_assigned_at <= as_of``) are visible, and
+        departure status is evaluated against ``as_of`` instead of the final
+        ``has_departed_station`` flag (which is True for every completed run).
+        """
+        now = normalize_to_et(as_of) if as_of is not None else now_et()
         window_start = now - timedelta(minutes=OCCUPIED_WINDOW_PAST_MINUTES)
         window_end = now + timedelta(minutes=OCCUPIED_WINDOW_FUTURE_MINUTES)
 
@@ -173,10 +207,25 @@ class TrackOccupancyService:
         departure_time = func.coalesce(live_departure, JourneyStop.scheduled_departure)
 
         # Departing/through trains: not yet departed, effective departure
-        # within the boarding/delay window.
+        # within the boarding/delay window. In historical replay every
+        # completed run already has has_departed_station=True, so reconstruct
+        # departure state as of `now` via actual_departure (falling back to
+        # departure_time when actual_departure wasn't recorded).
+        if as_of is not None:
+            not_yet_departed = or_(
+                JourneyStop.has_departed_station.is_not(True),
+                JourneyStop.actual_departure > now,
+                and_(
+                    JourneyStop.actual_departure.is_(None),
+                    departure_time > now,
+                ),
+            )
+        else:
+            not_yet_departed = JourneyStop.has_departed_station.is_not(True)
+
         departure_branch = and_(
             not_(is_terminal_stop),
-            JourneyStop.has_departed_station.is_not(True),
+            not_yet_departed,
             departure_time >= window_start,
             departure_time <= window_end,
         )
@@ -195,49 +244,66 @@ class TrackOccupancyService:
             arrival_time <= now,
         )
 
+        conditions = [
+            JourneyStop.station_code.in_(expand_station_codes(station_code)),
+            JourneyStop.track.is_not(None),
+            # Sargable pre-filters, deliberately wider than the exact
+            # branch windows below: without them the computed
+            # COALESCE/CASE expressions would force Postgres to scan
+            # the station's full retention window and filter by hand —
+            # the #1354 class of multi-minute scan. journey_date prunes
+            # partitions (any train on a track now began its journey
+            # within the last 2 days, including overnight runs). The
+            # scheduled_departure disjunction: an occupying row's
+            # scheduled departure is near now (a delay beyond 24h is
+            # stale data; +1h absorbs early terminal arrivals whose
+            # GTFS scheduled departure equals their arrival), absent
+            # entirely (terminating trains without one), or — the
+            # terminal-row exemption — an NJT turnaround DEP_TIME that
+            # journey collection persisted into scheduled_departure
+            # (the #1492 family), which can sit hours in the future
+            # while the train dwells; without the exemption a >1h
+            # layover would hide the occupied track. The two
+            # time-based arms keep idx_station_times fully usable on
+            # their own; the join-dependent terminal arm degrades the
+            # worst case to a station_code-prefix scan over the
+            # partition-pruned rows — still station-bounded, unlike
+            # #1354.
+            JourneyStop.journey_date >= now.date() - timedelta(days=2),
+            JourneyStop.journey_date <= now.date() + timedelta(days=1),
+            or_(
+                and_(
+                    JourneyStop.scheduled_departure >= now - timedelta(hours=24),
+                    JourneyStop.scheduled_departure <= now + timedelta(hours=1),
+                ),
+                JourneyStop.scheduled_departure.is_(None),
+                is_terminal_stop,
+            ),
+            TrainJourney.is_cancelled.is_not(True),
+            or_(departure_branch, terminal_branch),
+        ]
+
+        if as_of is not None:
+            # Only tracks already posted by `as_of` existed at replay time.
+            conditions.append(JourneyStop.track_assigned_at <= now)
+
+        if exclude_train_id is not None:
+            if exclude_data_source is not None:
+                conditions.append(
+                    not_(
+                        and_(
+                            TrainJourney.train_id == exclude_train_id,
+                            TrainJourney.data_source == exclude_data_source,
+                        )
+                    )
+                )
+            else:
+                conditions.append(TrainJourney.train_id != exclude_train_id)
+
         stmt = (
             select(JourneyStop.track)
             .join(TrainJourney)
-            .where(
-                and_(
-                    JourneyStop.station_code.in_(expand_station_codes(station_code)),
-                    JourneyStop.track.is_not(None),
-                    # Sargable pre-filters, deliberately wider than the exact
-                    # branch windows below: without them the computed
-                    # COALESCE/CASE expressions would force Postgres to scan
-                    # the station's full retention window and filter by hand —
-                    # the #1354 class of multi-minute scan. journey_date prunes
-                    # partitions (any train on a track now began its journey
-                    # within the last 2 days, including overnight runs). The
-                    # scheduled_departure disjunction: an occupying row's
-                    # scheduled departure is near now (a delay beyond 24h is
-                    # stale data; +1h absorbs early terminal arrivals whose
-                    # GTFS scheduled departure equals their arrival), absent
-                    # entirely (terminating trains without one), or — the
-                    # terminal-row exemption — an NJT turnaround DEP_TIME that
-                    # journey collection persisted into scheduled_departure
-                    # (the #1492 family), which can sit hours in the future
-                    # while the train dwells; without the exemption a >1h
-                    # layover would hide the occupied track. The two
-                    # time-based arms keep idx_station_times fully usable on
-                    # their own; the join-dependent terminal arm degrades the
-                    # worst case to a station_code-prefix scan over the
-                    # partition-pruned rows — still station-bounded, unlike
-                    # #1354.
-                    JourneyStop.journey_date >= now.date() - timedelta(days=2),
-                    or_(
-                        and_(
-                            JourneyStop.scheduled_departure
-                            >= now - timedelta(hours=24),
-                            JourneyStop.scheduled_departure <= now + timedelta(hours=1),
-                        ),
-                        JourneyStop.scheduled_departure.is_(None),
-                        is_terminal_stop,
-                    ),
-                    TrainJourney.is_cancelled.is_not(True),
-                    or_(departure_branch, terminal_branch),
-                )
-            )
+            .where(and_(*conditions))
             .distinct()
         )
 
