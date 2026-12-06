@@ -802,6 +802,7 @@ async def get_train_details(
                             data_source=data_source,
                             scheduled_departure=scheduled_departure,
                             db=track_db,
+                            target_date=journey.journey_date,
                         )
 
                     if prediction:

@@ -67,7 +67,7 @@ from trackrat.models.database import (
     JourneyStop,
     TrainJourney,
 )
-from trackrat.utils.sanitize import bounded_text
+from trackrat.utils.sanitize import bounded_text, sanitize_track, validate_track
 from trackrat.utils.time import (
     DATETIME_MAX_ET,
     ET,
@@ -1513,6 +1513,10 @@ class GTFSService:
                 seq_str = row.get("stop_sequence", "")
                 pickup_str = row.get("pickup_type", "0")
                 dropoff_str = row.get("drop_off_type", "0")
+                raw_track = row.get("track")
+                track = sanitize_track(raw_track) if raw_track else None
+                if track and station_code:
+                    track = validate_track(station_code, track, data_source)
 
                 stop_time = GTFSStopTime(
                     trip_id=trips[trip_id],
@@ -1523,6 +1527,7 @@ class GTFSService:
                     departure_time=row.get("departure_time"),
                     pickup_type=int(pickup_str) if pickup_str.isdigit() else 0,
                     drop_off_type=int(dropoff_str) if dropoff_str.isdigit() else 0,
+                    track=track,
                 )
                 batch.append(stop_time)
                 count += 1
@@ -3398,6 +3403,54 @@ class GTFSService:
                 )
             return None
         return self._parse_gtfs_time(departure_times[0], target_date, data_source)
+
+    async def get_planned_track_at_station(
+        self,
+        db: AsyncSession,
+        data_source: str,
+        train_id: str,
+        target_date: date,
+        station_code: str,
+    ) -> str | None:
+        """Static-schedule planned track for a train at one station (issue #2078).
+
+        Mirrors ``get_scheduled_departure_at_station``: resolves active GTFS
+        services for ``target_date``, strips any display prefix from
+        ``train_id`` (e.g., ``M671`` -> ``671``), and returns the planned track
+        when active trips agree on a single non-empty track at ``station_code``.
+        """
+        if not train_id or not data_source:
+            return None
+        gtfs_train_id = _strip_source_prefix(train_id, data_source)
+        service_ids = await self.get_active_service_ids(db, data_source, target_date)
+        if not service_ids:
+            return None
+        station_codes = expand_station_codes(station_code)
+        result = await db.execute(
+            select(GTFSStopTime.track)
+            .join(GTFSTrip, GTFSStopTime.trip_id == GTFSTrip.id)
+            .where(
+                GTFSTrip.data_source == data_source,
+                GTFSTrip.service_id.in_(service_ids),
+                GTFSTrip.train_id == gtfs_train_id,
+                GTFSStopTime.station_code.in_(station_codes),
+                GTFSStopTime.track.is_not(None),
+            )
+            .distinct()
+        )
+        tracks = [t for t in result.scalars().all() if t]
+        if len(tracks) != 1:
+            if tracks:
+                logger.warning(
+                    "gtfs_planned_track_ambiguous",
+                    data_source=data_source,
+                    train_id=train_id,
+                    target_date=str(target_date),
+                    station_code=station_code,
+                    tracks=sorted(tracks),
+                )
+            return None
+        return tracks[0]
 
     async def _resolve_subway_static_trip_id(
         self,

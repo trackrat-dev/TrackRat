@@ -976,6 +976,9 @@ class GTFSStopTime(Base):
     pickup_type = Column(Integer, default=0)
     drop_off_type = Column(Integer, default=0)
 
+    # Planned track from GTFS stop_times.txt when provided (e.g., MNR GCT; issue #2078)
+    track = Column(String(10))
+
     # Relationships
     trip: Mapped["GTFSTrip"] = relationship(
         "GTFSTrip", back_populates="stop_times", lazy="raise_on_sql"
