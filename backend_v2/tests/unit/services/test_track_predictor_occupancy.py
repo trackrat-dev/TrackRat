@@ -70,6 +70,7 @@ def _make_predictor(
     predictor._get_train_id_distribution = AsyncMock(  # type: ignore[method-assign]
         return_value=train_id_dist
     )
+    predictor._get_planned_track_distribution = AsyncMock(return_value=None)  # type: ignore[method-assign]
     predictor._get_time_line_distribution = AsyncMock(return_value=None)  # type: ignore[method-assign]
     predictor._get_line_code_distribution = AsyncMock(return_value=None)  # type: ignore[method-assign]
     predictor._get_service_distribution = AsyncMock(return_value=None)  # type: ignore[method-assign]
@@ -223,11 +224,19 @@ async def test_end_to_end_occupancy_filtering_real_db(db_session: AsyncSession):
     is directly observable end to end."""
     now = now_et()
 
-    # Historical runs of train 9001 at NP: 6 on track 1, 4 on track 2 —
+    # Historical weekday runs of train 9001 at NP: 6 on track 1, 4 on track 2 —
     # journey_dates older than the occupancy service's 2-day bound so only
-    # the boarding train below contributes to the occupied set.
-    for i in range(MIN_TRAIN_ID_RECORDS):
-        day = now - timedelta(days=3 + i)
+    # the boarding train below contributes to the occupied set. Using weekdays
+    # keeps the test deterministic even when run on a Saturday or Sunday,
+    # since weekday/Saturday/Sunday histories are not mixed (#2078).
+    historical_weekdays: list[datetime] = []
+    cursor = now - timedelta(days=3)
+    while len(historical_weekdays) < MIN_TRAIN_ID_RECORDS:
+        if cursor.weekday() < 5:
+            historical_weekdays.append(cursor)
+        cursor -= timedelta(days=1)
+
+    for i, day in enumerate(historical_weekdays):
         await _seed_np_journey(
             db_session,
             "9001",
@@ -250,6 +259,11 @@ async def test_end_to_end_occupancy_filtering_real_db(db_session: AsyncSession):
     # carry state across tests.
     predictor._occupancy_service = TrackOccupancyService()
 
+    # Predict for a weekday (today if weekday, else upcoming Monday) while
+    # occupancy is still evaluated against the train boarding right now.
+    days_until_weekday = (7 - now.weekday()) if now.weekday() >= 5 else 0
+    weekday_target = (now + timedelta(days=days_until_weekday)).date()
+
     result = await predictor.predict_track(
         station_code="NP",
         train_id="9001",
@@ -257,6 +271,7 @@ async def test_end_to_end_occupancy_filtering_real_db(db_session: AsyncSession):
         data_source="NJT",
         scheduled_departure=now + timedelta(minutes=30),
         db=db_session,
+        target_date=weekday_target,
     )
 
     assert result is not None

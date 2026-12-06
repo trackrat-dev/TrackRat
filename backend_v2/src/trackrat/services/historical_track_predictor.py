@@ -5,7 +5,8 @@ Uses hierarchical historical data to predict tracks with high accuracy.
 No ML models required - just SQL queries and simple logic.
 """
 
-from datetime import datetime, timedelta
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, case, func, select
@@ -15,11 +16,11 @@ from structlog import get_logger
 from trackrat.config.station_configs import get_station_config
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.track_occupancy import get_track_occupancy_service
-from trackrat.utils.time import now_et
+from trackrat.utils.time import ET, now_et
 
 logger = get_logger(__name__)
 
-# Configuration thresholds
+# Configuration thresholds (evaluated against raw run counts, not weights)
 MIN_TRAIN_ID_RECORDS = 10  # Need at least 10 historical records for train ID
 MIN_TIME_LINE_RECORDS = 10  # Need at least 10 historical records for time+line code
 MIN_LINE_CODE_RECORDS = 25  # Need at least 25 historical records for line code
@@ -39,6 +40,77 @@ TIME_WINDOW_MINUTES = 30
 # query never scans for journeys the retention sweep has already deleted.
 HISTORICAL_LOOKBACK_DAYS = 60
 
+# Recency and day-of-week weighting (issue #2078).
+# Runs halve in weight every 28 days of age. Within a service type
+# (weekday / Saturday / Sunday — never mixed), runs on the exact same
+# weekday receive 1.35 and runs on other days of the same service type
+# receive 0.8.
+RECENCY_HALF_LIFE_DAYS = 28.0
+SAME_WEEKDAY_WEIGHT = 1.35
+OTHER_SAME_SERVICE_DAY_WEIGHT = 0.8
+
+
+def _service_type(d: date) -> str:
+    """Classify a calendar date into weekday, saturday, or sunday."""
+    wd = d.weekday()
+    if wd < 5:
+        return "weekday"
+    return "saturday" if wd == 5 else "sunday"
+
+
+def _date_from_departure(scheduled_departure: datetime | None) -> date:
+    """Resolve an Eastern-time service date from a scheduled departure."""
+    if scheduled_departure is None:
+        return now_et().date()
+    if scheduled_departure.tzinfo is not None:
+        return scheduled_departure.astimezone(ET).date()
+    return scheduled_departure.date()
+
+
+def _aggregate_weighted_distribution(
+    rows: Sequence[tuple[str, date, int]],
+    target_date: date,
+    reference_date: date,
+) -> dict[str, Any] | None:
+    """Aggregate ``(track, journey_date, count)`` rows into a weighted distribution.
+
+    Filters rows to the same service type as ``target_date`` (weekday /
+    Saturday / Sunday), weights each run by recency (28-day half-life) and
+    day-of-week affinity, and tracks ``total_records`` as the unweighted count
+    of matching runs so ``MIN_*_RECORDS`` thresholds stay count-based.
+    """
+    target_service = _service_type(target_date)
+    target_weekday = target_date.weekday()
+
+    track_weights: dict[str, float] = {}
+    total_records = 0
+
+    for track, row_date, count in rows:
+        if _service_type(row_date) != target_service:
+            continue
+        total_records += count
+        age_days = max(0, (reference_date - row_date).days)
+        recency_weight = 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+        dow_weight = (
+            SAME_WEEKDAY_WEIGHT
+            if row_date.weekday() == target_weekday
+            else OTHER_SAME_SERVICE_DAY_WEIGHT
+        )
+        track_weights[track] = (
+            track_weights.get(track, 0.0) + count * recency_weight * dow_weight
+        )
+
+    if total_records == 0:
+        return None
+
+    total_weight = sum(track_weights.values())
+    if total_weight <= 0:
+        return None
+
+    sorted_tracks = sorted(track_weights.items(), key=lambda kv: kv[1], reverse=True)
+    probabilities = {track: weight / total_weight for track, weight in sorted_tracks}
+    return {"track_probabilities": probabilities, "total_records": total_records}
+
 
 class HistoricalTrackPredictor:
     """
@@ -46,10 +118,14 @@ class HistoricalTrackPredictor:
 
     Hierarchical approach:
     1. Try exact train ID (if >= 10 records)
-    2. Fallback to time-of-day + line code within ±30 min window (if >= 10 records)
-    3. Fallback to line code (if >= 25 records)
-    4. Fallback to service provider (if >= 250 records)
-    5. Fallback to static distribution (configurable values)
+    2. Fallback to static GTFS planned track when available (e.g., MNR GCT)
+    3. Fallback to time-of-day + line code within ±30 min window (if >= 10 records)
+    4. Fallback to line code (if >= 25 records)
+    5. Fallback to service provider (if >= 250 records)
+    6. Fallback to static distribution (configurable values)
+
+    Historical levels filter to the target's service type (weekday / Saturday /
+    Sunday) and weight runs by recency (28-day half-life) and day-of-week.
 
     Then remove occupied tracks (at every level, including the static
     fallback) and renormalize probabilities. If every candidate track is
@@ -59,12 +135,21 @@ class HistoricalTrackPredictor:
     def __init__(self) -> None:
         """Initialize the predictor."""
         self._occupancy_service: Any = None
+        self._gtfs_service: Any = None
 
     @property
     def occupancy_service(self) -> Any:
         if self._occupancy_service is None:
             self._occupancy_service = get_track_occupancy_service()
         return self._occupancy_service
+
+    @property
+    def gtfs_service(self) -> Any:
+        if self._gtfs_service is None:
+            from trackrat.services.gtfs import GTFSService
+
+            self._gtfs_service = GTFSService()
+        return self._gtfs_service
 
     async def predict_track(
         self,
@@ -74,6 +159,7 @@ class HistoricalTrackPredictor:
         data_source: str,
         scheduled_departure: datetime,
         db: AsyncSession,
+        target_date: date | None = None,
     ) -> dict[str, Any] | None:
         """
         Predict track assignment using historical data.
@@ -85,11 +171,15 @@ class HistoricalTrackPredictor:
             data_source: Service provider ('NJT' or 'AMTRAK')
             scheduled_departure: When the train is scheduled to depart
             db: Database session
+            target_date: Optional service date override for day-of-week
+                weighting and GTFS service lookup (defaults to
+                ``scheduled_departure`` in ET)
 
         Returns:
             Dictionary with track probabilities and metadata, or None if
             insufficient data to make a prediction.
         """
+        effective_target_date = target_date or _date_from_departure(scheduled_departure)
 
         logger.info(
             "historical_prediction_start",
@@ -104,12 +194,12 @@ class HistoricalTrackPredictor:
         # confidence threshold. Each level is the most expensive scan we run
         # (station+source spans every train at the station), so skipping
         # levels once a higher-priority match is found avoids running all
-        # four aggregates on every request.
+        # aggregates on every request.
         selected_dist = None
         prediction_level = None
 
         train_id_dist = await self._get_train_id_distribution(
-            db, station_code, train_id
+            db, station_code, train_id, target_date=effective_target_date
         )
         if train_id_dist and train_id_dist["total_records"] >= MIN_TRAIN_ID_RECORDS:
             selected_dist = train_id_dist
@@ -120,9 +210,31 @@ class HistoricalTrackPredictor:
                 records=train_id_dist["total_records"],
             )
 
+        if selected_dist is None:
+            planned_dist = await self._get_planned_track_distribution(
+                db,
+                station_code,
+                train_id,
+                data_source,
+                effective_target_date,
+            )
+            if planned_dist:
+                selected_dist = planned_dist
+                prediction_level = "planned_track"
+                logger.info(
+                    "using_planned_track_prediction",
+                    train_id=train_id,
+                    station_code=station_code,
+                    data_source=data_source,
+                )
+
         if selected_dist is None and line_code and scheduled_departure:
             time_line_dist = await self._get_time_line_distribution(
-                db, station_code, line_code, scheduled_departure
+                db,
+                station_code,
+                line_code,
+                scheduled_departure,
+                target_date=effective_target_date,
             )
             if (
                 time_line_dist
@@ -138,7 +250,7 @@ class HistoricalTrackPredictor:
 
         if selected_dist is None and line_code:
             line_code_dist = await self._get_line_code_distribution(
-                db, station_code, line_code
+                db, station_code, line_code, target_date=effective_target_date
             )
             if (
                 line_code_dist
@@ -155,7 +267,7 @@ class HistoricalTrackPredictor:
         service_dist = None
         if selected_dist is None:
             service_dist = await self._get_service_distribution(
-                db, station_code, data_source
+                db, station_code, data_source, target_date=effective_target_date
             )
             if (
                 service_dist
@@ -263,18 +375,25 @@ class HistoricalTrackPredictor:
             },
         }
 
-    async def _get_train_id_distribution(
-        self, db: AsyncSession, station_code: str, train_id: str
+    async def _query_weighted_distribution(
+        self,
+        db: AsyncSession,
+        station_code: str,
+        extra_filters: list[Any],
+        target_date: date | None = None,
     ) -> dict[str, Any] | None:
-        """Get track distribution for specific train ID."""
-
+        """Query partition-pruned ``(track, journey_date, count)`` history and weight it."""
         today = now_et().date()
         cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
         max_date = today + timedelta(days=1)
+        effective_target_date = target_date or today
 
-        # Query historical track assignments for this train
         query = (
-            select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
+            select(
+                JourneyStop.track,
+                TrainJourney.journey_date,
+                func.count(JourneyStop.id).label("count"),
+            )
             .join(
                 TrainJourney,
                 and_(
@@ -285,15 +404,14 @@ class HistoricalTrackPredictor:
             .where(
                 and_(
                     JourneyStop.station_code == station_code,
-                    TrainJourney.train_id == train_id,
                     TrainJourney.journey_date >= cutoff_date,
                     JourneyStop.journey_date >= cutoff_date,
                     JourneyStop.journey_date <= max_date,
                     JourneyStop.track.is_not(None),
+                    *extra_filters,
                 )
             )
-            .group_by(JourneyStop.track)
-            .order_by(func.count(JourneyStop.id).desc())
+            .group_by(JourneyStop.track, TrainJourney.journey_date)
         )
 
         result = await db.execute(query)
@@ -302,17 +420,61 @@ class HistoricalTrackPredictor:
         if not rows:
             return None
 
-        total = sum(row[1] for row in rows)
-        probabilities = {row[0]: row[1] / total for row in rows}
-
-        logger.debug(
-            "train_id_distribution",
-            train_id=train_id,
-            total_records=total,
-            unique_tracks=len(probabilities),
+        return _aggregate_weighted_distribution(
+            [(row[0], row[1], row[2]) for row in rows],
+            target_date=effective_target_date,
+            reference_date=today,
         )
 
-        return {"track_probabilities": probabilities, "total_records": total}
+    async def _get_train_id_distribution(
+        self,
+        db: AsyncSession,
+        station_code: str,
+        train_id: str,
+        target_date: date | None = None,
+    ) -> dict[str, Any] | None:
+        """Get weighted track distribution for specific train ID."""
+        dist = await self._query_weighted_distribution(
+            db,
+            station_code,
+            [TrainJourney.train_id == train_id],
+            target_date=target_date,
+        )
+        if dist:
+            logger.debug(
+                "train_id_distribution",
+                train_id=train_id,
+                total_records=dist["total_records"],
+                unique_tracks=len(dist["track_probabilities"]),
+            )
+        return dist
+
+    async def _get_planned_track_distribution(
+        self,
+        db: AsyncSession,
+        station_code: str,
+        train_id: str,
+        data_source: str,
+        target_date: date,
+    ) -> dict[str, Any] | None:
+        """Get a point distribution from the static GTFS planned track, if any."""
+        planned_track = await self.gtfs_service.get_planned_track_at_station(
+            db=db,
+            data_source=data_source,
+            train_id=train_id,
+            target_date=target_date,
+            station_code=station_code,
+        )
+        if not planned_track:
+            return None
+        logger.debug(
+            "planned_track_distribution",
+            train_id=train_id,
+            station_code=station_code,
+            data_source=data_source,
+            track=planned_track,
+        )
+        return {"track_probabilities": {planned_track: 1.0}, "total_records": 0}
 
     async def _get_time_line_distribution(
         self,
@@ -320,13 +482,13 @@ class HistoricalTrackPredictor:
         station_code: str,
         line_code: str,
         scheduled_departure: datetime,
+        target_date: date | None = None,
     ) -> dict[str, Any] | None:
-        """Get track distribution for trains on this line at a similar time of day.
+        """Get weighted track distribution for trains on this line at a similar time of day.
 
         Matches stops where the scheduled departure is within ±TIME_WINDOW_MINUTES
         of the target time, handling midnight wraparound.
         """
-
         target_minutes = scheduled_departure.hour * 60 + scheduled_departure.minute
 
         stop_minutes = func.extract(
@@ -341,153 +503,72 @@ class HistoricalTrackPredictor:
             else_=1440 - raw_diff,
         )
 
-        today = now_et().date()
-        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
-        max_date = today + timedelta(days=1)
-
-        query = (
-            select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(
-                TrainJourney,
-                and_(
-                    JourneyStop.journey_id == TrainJourney.id,
-                    JourneyStop.journey_date == TrainJourney.journey_date,
-                ),
-            )
-            .where(
-                and_(
-                    JourneyStop.station_code == station_code,
-                    TrainJourney.line_code == line_code,
-                    TrainJourney.journey_date >= cutoff_date,
-                    JourneyStop.journey_date >= cutoff_date,
-                    JourneyStop.journey_date <= max_date,
-                    JourneyStop.track.is_not(None),
-                    JourneyStop.scheduled_departure.is_not(None),
-                    circular_diff <= TIME_WINDOW_MINUTES,
-                )
-            )
-            .group_by(JourneyStop.track)
-            .order_by(func.count(JourneyStop.id).desc())
+        effective_target_date = target_date or _date_from_departure(scheduled_departure)
+        dist = await self._query_weighted_distribution(
+            db,
+            station_code,
+            [
+                TrainJourney.line_code == line_code,
+                JourneyStop.scheduled_departure.is_not(None),
+                circular_diff <= TIME_WINDOW_MINUTES,
+            ],
+            target_date=effective_target_date,
         )
-
-        result = await db.execute(query)
-        rows = result.all()
-
-        if not rows:
-            return None
-
-        total = sum(row[1] for row in rows)
-        probabilities = {row[0]: row[1] / total for row in rows}
-
-        logger.debug(
-            "time_line_distribution",
-            line_code=line_code,
-            target_minutes=target_minutes,
-            total_records=total,
-            unique_tracks=len(probabilities),
-        )
-
-        return {"track_probabilities": probabilities, "total_records": total}
+        if dist:
+            logger.debug(
+                "time_line_distribution",
+                line_code=line_code,
+                target_minutes=target_minutes,
+                total_records=dist["total_records"],
+                unique_tracks=len(dist["track_probabilities"]),
+            )
+        return dist
 
     async def _get_line_code_distribution(
-        self, db: AsyncSession, station_code: str, line_code: str
+        self,
+        db: AsyncSession,
+        station_code: str,
+        line_code: str,
+        target_date: date | None = None,
     ) -> dict[str, Any] | None:
-        """Get track distribution for trains on this line."""
-
-        today = now_et().date()
-        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
-        max_date = today + timedelta(days=1)
-
-        query = (
-            select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(
-                TrainJourney,
-                and_(
-                    JourneyStop.journey_id == TrainJourney.id,
-                    JourneyStop.journey_date == TrainJourney.journey_date,
-                ),
-            )
-            .where(
-                and_(
-                    JourneyStop.station_code == station_code,
-                    TrainJourney.line_code == line_code,
-                    TrainJourney.journey_date >= cutoff_date,
-                    JourneyStop.journey_date >= cutoff_date,
-                    JourneyStop.journey_date <= max_date,
-                    JourneyStop.track.is_not(None),
-                )
-            )
-            .group_by(JourneyStop.track)
-            .order_by(func.count(JourneyStop.id).desc())
+        """Get weighted track distribution for trains on this line."""
+        dist = await self._query_weighted_distribution(
+            db,
+            station_code,
+            [TrainJourney.line_code == line_code],
+            target_date=target_date,
         )
-
-        result = await db.execute(query)
-        rows = result.all()
-
-        if not rows:
-            return None
-
-        total = sum(row[1] for row in rows)
-        probabilities = {row[0]: row[1] / total for row in rows}
-
-        logger.debug(
-            "line_code_distribution",
-            line_code=line_code,
-            total_records=total,
-            unique_tracks=len(probabilities),
-        )
-
-        return {"track_probabilities": probabilities, "total_records": total}
+        if dist:
+            logger.debug(
+                "line_code_distribution",
+                line_code=line_code,
+                total_records=dist["total_records"],
+                unique_tracks=len(dist["track_probabilities"]),
+            )
+        return dist
 
     async def _get_service_distribution(
-        self, db: AsyncSession, station_code: str, data_source: str
+        self,
+        db: AsyncSession,
+        station_code: str,
+        data_source: str,
+        target_date: date | None = None,
     ) -> dict[str, Any] | None:
-        """Get track distribution for service provider."""
-
-        today = now_et().date()
-        cutoff_date = today - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
-        max_date = today + timedelta(days=1)
-
-        query = (
-            select(JourneyStop.track, func.count(JourneyStop.id).label("count"))
-            .join(
-                TrainJourney,
-                and_(
-                    JourneyStop.journey_id == TrainJourney.id,
-                    JourneyStop.journey_date == TrainJourney.journey_date,
-                ),
-            )
-            .where(
-                and_(
-                    JourneyStop.station_code == station_code,
-                    TrainJourney.data_source == data_source,
-                    TrainJourney.journey_date >= cutoff_date,
-                    JourneyStop.journey_date >= cutoff_date,
-                    JourneyStop.journey_date <= max_date,
-                    JourneyStop.track.is_not(None),
-                )
-            )
-            .group_by(JourneyStop.track)
-            .order_by(func.count(JourneyStop.id).desc())
+        """Get weighted track distribution for service provider."""
+        dist = await self._query_weighted_distribution(
+            db,
+            station_code,
+            [TrainJourney.data_source == data_source],
+            target_date=target_date,
         )
-
-        result = await db.execute(query)
-        rows = result.all()
-
-        if not rows:
-            return None
-
-        total = sum(row[1] for row in rows)
-        probabilities = {row[0]: row[1] / total for row in rows}
-
-        logger.debug(
-            "service_distribution",
-            data_source=data_source,
-            total_records=total,
-            unique_tracks=len(probabilities),
-        )
-
-        return {"track_probabilities": probabilities, "total_records": total}
+        if dist:
+            logger.debug(
+                "service_distribution",
+                data_source=data_source,
+                total_records=dist["total_records"],
+                unique_tracks=len(dist["track_probabilities"]),
+            )
+        return dist
 
     def _get_static_distribution(
         self, station_code: str, data_source: str

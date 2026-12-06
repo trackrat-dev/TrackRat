@@ -232,6 +232,7 @@ async def predict_track(
         data_source=resolved_data_source,
         scheduled_departure=scheduled_departure,
         db=db,
+        target_date=journey_date,
     )
 
     prediction_duration = time.time() - prediction_start

@@ -156,18 +156,31 @@ def _journey(
     return journey
 
 
+def _target_weekday():
+    """Most recent weekday at 13:30 ET (today on Mon-Fri, Friday on weekends).
+
+    Using a weekday ensures 14 consecutive prior days always include 10
+    same-service-type (weekday) runs regardless of what day of the week the
+    test suite runs (#2078).
+    """
+    target = now_et().replace(hour=13, minute=30, second=0, microsecond=0)
+    if target.weekday() >= 5:
+        target -= timedelta(days=target.weekday() - 4)
+    return target
+
+
 async def _seed(db_session: AsyncSession) -> None:
-    """Seed NY Penn and Newark Penn departure-track history plus today's runs.
+    """Seed NY Penn and Newark Penn departure-track history plus the target day's runs.
 
     The southbound train has run daily for HISTORY_DAYS off tracks 1-4 (Penn's
     NJT-side tracks) with a track also recorded at Newark Penn, each departure
-    at the same clock time so the ±30 minute time+line window covers today's
+    at the same clock time so the ±30 minute time+line window covers the
     northbound arrival too.
     """
-    today = now_et().replace(hour=13, minute=30, second=0, microsecond=0)
+    target = _target_weekday()
 
     for days_ago in range(1, HISTORY_DAYS + 1):
-        historical_departure = today - timedelta(days=days_ago)
+        historical_departure = target - timedelta(days=days_ago)
         db_session.add(
             _journey(
                 DEPARTING_TRAIN_ID,
@@ -183,26 +196,26 @@ async def _seed(db_session: AsyncSession) -> None:
             )
         )
 
-    # Today's southbound run: departs NY Penn, no tracks posted yet.
+    # Target day's southbound run: departs NY Penn, no tracks posted yet.
     db_session.add(
         _journey(
             DEPARTING_TRAIN_ID,
-            today.date(),
+            target.date(),
             SOUTHBOUND_STOPS,
-            today,
+            target,
             tracks=None,
         )
     )
 
-    # Today's northbound run: reaches NY Penn 70 min after it leaves Trenton,
+    # Target day's northbound run: reaches NY Penn 70 min after it leaves Trenton,
     # at the same clock time as the southbound departures — inside the ±30
     # minute time+line window that produced the bug.
     db_session.add(
         _journey(
             TERMINATING_TRAIN_ID,
-            today.date(),
+            target.date(),
             NORTHBOUND_STOPS,
-            today - timedelta(minutes=70),
+            target - timedelta(minutes=70),
             tracks=None,
         )
     )
@@ -224,12 +237,12 @@ class TestPredictTrackEndpoint:
         the next test can only come from the terminal guard.
         """
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         response = await predict_track(
             station_code="NY",
             train_id=DEPARTING_TRAIN_ID,
-            journey_date=today,
+            journey_date=target_date,
             db=db_session,
         )
 
@@ -250,13 +263,13 @@ class TestPredictTrackEndpoint:
         would be the reported defect reproduced.
         """
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         with pytest.raises(HTTPException) as exc_info:
             await predict_track(
                 station_code="NY",
                 train_id=TERMINATING_TRAIN_ID,
-                journey_date=today,
+                journey_date=target_date,
                 db=db_session,
             )
 
@@ -291,9 +304,7 @@ class TestPredictTrackEndpoint:
         await _seed(db_session)
 
         # The re-cut run, dated after every seeded one.
-        recut = (now_et() + timedelta(days=1)).replace(
-            hour=13, minute=30, second=0, microsecond=0
-        )
+        recut = _target_weekday() + timedelta(days=1)
         db_session.add(
             _journey(
                 DEPARTING_TRAIN_ID,
@@ -309,7 +320,7 @@ class TestPredictTrackEndpoint:
             await predict_track(
                 station_code="NY",
                 train_id=DEPARTING_TRAIN_ID,
-                journey_date=(now_et() + timedelta(days=7)).date(),
+                journey_date=(_target_weekday() + timedelta(days=7)).date(),
                 db=db_session,
             )
 
@@ -333,12 +344,12 @@ class TestPredictTrackEndpoint:
         origin".
         """
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         response = await predict_track(
             station_code="NP",
             train_id=DEPARTING_TRAIN_ID,
-            journey_date=today,
+            journey_date=target_date,
             db=db_session,
         )
 
@@ -358,13 +369,13 @@ class TestPredictTrackEndpoint:
         Hoboken platforms presented as this train's.
         """
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         with pytest.raises(HTTPException) as exc_info:
             await predict_track(
                 station_code=UNSERVED_STATION,
                 train_id=DEPARTING_TRAIN_ID,
-                journey_date=today,
+                journey_date=target_date,
                 db=db_session,
             )
 
@@ -392,11 +403,11 @@ class TestInlineTrackPredictionOnTrainDetails:
         the rider's home station.
         """
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         response = await get_train_details(
             train_id=TERMINATING_TRAIN_ID,
-            date=today,
+            date=target_date,
             refresh=False,
             include_predictions=True,
             from_station="NY",
@@ -415,11 +426,11 @@ class TestInlineTrackPredictionOnTrainDetails:
     ):
         """Control: the same request shape for a train that does depart NY Penn."""
         await _seed(db_session)
-        today = now_et().date()
+        target_date = _target_weekday().date()
 
         response = await get_train_details(
             train_id=DEPARTING_TRAIN_ID,
-            date=today,
+            date=target_date,
             refresh=False,
             include_predictions=True,
             from_station="NY",
