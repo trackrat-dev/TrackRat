@@ -316,6 +316,8 @@ GET /trains/recent-departures?from=NY&data_sources=NJT&limit=50  # Recent depart
 # /routes/history and /routes/summary?scope=route
 GET /trains/{train_id}?date=2024-01-01&refresh=true   # Get specific train journey
 GET /trains/{train_id}/history?date=2024-01-01        # Historical train performance
+# /trains/{train_id}, /predictions/track|delay and /share/train/{train_id}[/image] accept an
+# optional `data_source` to disambiguate train IDs shared by two systems (#2103)
 GET /trains/stations/{station_code}/tracks/occupied   # Real-time track occupancy
 
 # Route Analytics
@@ -900,6 +902,7 @@ The backend is organized into service classes for better maintainability:
 ## Recent Improvements & Known Issues
 
 ### Recent Improvements (December 2026)
+- ✅ SUBWAY no longer expires a recently active trip on its first missed snapshot (issue #2130). NYCT routinely drops and re-adds trips for one poll, often at origin terminals, which blacked out imminent departures for a full 4-minute cycle. Trips updated within the replacement window now need 2 consecutive missed succeeded snapshots (`_REPLACEMENT_MISS_THRESHOLD`, ~4–8 min, inside `SUBWAY_REALTIME_STALE_AFTER`); older ones keep the 3-strike rule (`_STALE_MISS_THRESHOLD`). Both count on `api_error_count`, which reobservation resets (#2088). (`collectors/subway/collector.py`)
 - ✅ Reobserving a live GTFS-RT train clears `is_expired` and resets `api_error_count = 0` across every GTFS-RT collector and JIT path (issue #2088). Single-sourced in `mta_common.update_journey_metadata` guarded by `is_completed is not True and is_cancelled is not True`, so LIRR, MNR, Subway JIT, BART, MBTA, and Metra can neither accumulate non-consecutive feed blips into permanent 3-strike expiry nor strand a mid-route expired train off departure boards when it reappears, while completed/cancelled rows remain final. (`collectors/mta_common.py`, `collectors/subway/collector.py`, `collectors/mnr/collector.py`, `docs/journey-lifecycle.md`)
 
 ### Recent Improvements (November 2026)
