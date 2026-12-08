@@ -75,7 +75,6 @@ class HistoricalTrackPredictor:
         scheduled_departure: datetime,
         db: AsyncSession,
         as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
     ) -> dict[str, Any] | None:
         """
         Predict track assignment using historical data.
@@ -91,9 +90,6 @@ class HistoricalTrackPredictor:
                 distributions only use journeys from dates strictly before
                 ``as_of`` (and stops before ``as_of``), and track occupancy only
                 sees tracks already posted for other trains by ``as_of``.
-            exclude_journey_id: Optional target ``TrainJourney.id`` to exclude
-                from historical distributions during replay (guards post-midnight
-                runs whose ``journey_date`` is the previous calendar day).
 
         Returns:
             Dictionary with track/platform probabilities and metadata, or None
@@ -118,11 +114,7 @@ class HistoricalTrackPredictor:
         prediction_level = None
 
         train_id_dist = await self._get_train_id_distribution(
-            db,
-            station_code,
-            train_id,
-            as_of=as_of,
-            exclude_journey_id=exclude_journey_id,
+            db, station_code, train_id, as_of=as_of
         )
         if train_id_dist and train_id_dist["total_records"] >= MIN_TRAIN_ID_RECORDS:
             selected_dist = train_id_dist
@@ -135,12 +127,7 @@ class HistoricalTrackPredictor:
 
         if selected_dist is None and line_code and scheduled_departure:
             time_line_dist = await self._get_time_line_distribution(
-                db,
-                station_code,
-                line_code,
-                scheduled_departure,
-                as_of=as_of,
-                exclude_journey_id=exclude_journey_id,
+                db, station_code, line_code, scheduled_departure, as_of=as_of
             )
             if (
                 time_line_dist
@@ -156,11 +143,7 @@ class HistoricalTrackPredictor:
 
         if selected_dist is None and line_code:
             line_code_dist = await self._get_line_code_distribution(
-                db,
-                station_code,
-                line_code,
-                as_of=as_of,
-                exclude_journey_id=exclude_journey_id,
+                db, station_code, line_code, as_of=as_of
             )
             if (
                 line_code_dist
@@ -177,11 +160,7 @@ class HistoricalTrackPredictor:
         service_dist = None
         if selected_dist is None:
             service_dist = await self._get_service_distribution(
-                db,
-                station_code,
-                data_source,
-                as_of=as_of,
-                exclude_journey_id=exclude_journey_id,
+                db, station_code, data_source, as_of=as_of
             )
             if (
                 service_dist
@@ -304,20 +283,17 @@ class HistoricalTrackPredictor:
             },
         }
 
-    def _historical_date_filters(
-        self,
-        as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
-    ) -> list[Any]:
+    def _historical_date_filters(self, as_of: datetime | None = None) -> list[Any]:
         """Date-window and point-in-time filters for historical distributions.
 
         Live mode (``as_of is None``) bounds the scan to the last
         ``HISTORICAL_LOOKBACK_DAYS`` through tomorrow for partition pruning.
 
-        Replay mode (``as_of is not None``) restricts history strictly to
-        earlier dates before ``as_of`` (and excludes any stop whose departure
-        or track assignment occurred at or after ``as_of``, plus the target
-        journey itself) so future data can never leak into a backtest.
+        Replay mode (``as_of is not None``) restricts history to service dates
+        strictly before ``as_of``'s date, and to stops scheduled to depart
+        before ``as_of``. The second filter is what keeps out a post-midnight
+        run filed under the previous service date — including the target
+        itself, which always departs at or after ``as_of``.
         """
         if as_of is None:
             today = now_et().date()
@@ -333,23 +309,16 @@ class HistoricalTrackPredictor:
         as_of_date = as_of_et.date()
         cutoff_date = as_of_date - timedelta(days=HISTORICAL_LOOKBACK_DAYS)
         max_date = as_of_date - timedelta(days=1)
-        filters: list[Any] = [
+        return [
             TrainJourney.journey_date >= cutoff_date,
             TrainJourney.journey_date <= max_date,
             JourneyStop.journey_date >= cutoff_date,
             JourneyStop.journey_date <= max_date,
             or_(
-                JourneyStop.track_assigned_at.is_(None),
-                JourneyStop.track_assigned_at <= as_of_et,
-            ),
-            or_(
                 JourneyStop.scheduled_departure.is_(None),
                 JourneyStop.scheduled_departure < as_of_et,
             ),
         ]
-        if exclude_journey_id is not None:
-            filters.append(TrainJourney.id != exclude_journey_id)
-        return filters
 
     async def _get_train_id_distribution(
         self,
@@ -357,7 +326,6 @@ class HistoricalTrackPredictor:
         station_code: str,
         train_id: str,
         as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Get track distribution for specific train ID."""
 
@@ -375,7 +343,7 @@ class HistoricalTrackPredictor:
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.train_id == train_id,
-                    *self._historical_date_filters(as_of, exclude_journey_id),
+                    *self._historical_date_filters(as_of),
                     JourneyStop.track.is_not(None),
                 )
             )
@@ -408,7 +376,6 @@ class HistoricalTrackPredictor:
         line_code: str,
         scheduled_departure: datetime,
         as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Get track distribution for trains on this line at a similar time of day.
 
@@ -445,7 +412,7 @@ class HistoricalTrackPredictor:
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.line_code == line_code,
-                    *self._historical_date_filters(as_of, exclude_journey_id),
+                    *self._historical_date_filters(as_of),
                     JourneyStop.track.is_not(None),
                     JourneyStop.scheduled_departure.is_not(None),
                     circular_diff <= TIME_WINDOW_MINUTES,
@@ -480,7 +447,6 @@ class HistoricalTrackPredictor:
         station_code: str,
         line_code: str,
         as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Get track distribution for trains on this line."""
 
@@ -497,7 +463,7 @@ class HistoricalTrackPredictor:
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.line_code == line_code,
-                    *self._historical_date_filters(as_of, exclude_journey_id),
+                    *self._historical_date_filters(as_of),
                     JourneyStop.track.is_not(None),
                 )
             )
@@ -529,7 +495,6 @@ class HistoricalTrackPredictor:
         station_code: str,
         data_source: str,
         as_of: datetime | None = None,
-        exclude_journey_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Get track distribution for service provider."""
 
@@ -546,7 +511,7 @@ class HistoricalTrackPredictor:
                 and_(
                     JourneyStop.station_code == station_code,
                     TrainJourney.data_source == data_source,
-                    *self._historical_date_filters(as_of, exclude_journey_id),
+                    *self._historical_date_filters(as_of),
                     JourneyStop.track.is_not(None),
                 )
             )

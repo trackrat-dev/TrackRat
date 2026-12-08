@@ -7,6 +7,8 @@ HistoricalTrackPredictor and TrackOccupancyService:
 - tracks already posted for *other* trains by as_of DO count as occupied even
   after those historical runs are marked departed in the database,
 - trains that already departed before as_of do not occupy tracks,
+- same-day departures and runs outside the as_of-anchored lookback stay out,
+- a UTC-aware scheduled departure matches time-of-day history in Eastern time,
 - exact-track vs platform scoring, missing-prediction misses, per-level summary,
   CSV export, and end-to-end replay filtering (cancels, terminal arrivals,
   missing tracks).
@@ -14,7 +16,7 @@ HistoricalTrackPredictor and TrackOccupancyService:
 
 import csv
 import importlib.util
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,7 @@ from trackrat.db.partitioning import ensure_future_partitions
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.historical_track_predictor import (
     HISTORICAL_LOOKBACK_DAYS,
+    MIN_TIME_LINE_RECORDS,
     MIN_TRAIN_ID_RECORDS,
     HistoricalTrackPredictor,
 )
@@ -143,7 +146,7 @@ async def test_as_of_excludes_target_own_track_and_future_dates(
         )
 
     # Target departure on track 42 — posted 10 min BEFORE as_of (08:00).
-    target = await _seed_gct_stop(
+    await _seed_gct_stop(
         db_session,
         train_id="M671",
         journey_date=target_day,
@@ -175,7 +178,6 @@ async def test_as_of_excludes_target_own_track_and_future_dates(
         scheduled_departure=_et(target_day, 8, 30),
         db=db_session,
         as_of=_et(target_day, 8, 0),
-        exclude_journey_id=target.id,
     )
 
     assert result is not None
@@ -192,7 +194,8 @@ async def test_as_of_excludes_post_midnight_target_own_track(
     db_session: AsyncSession,
 ) -> None:
     """A post-midnight departure filed under the previous service date must not
-    leak into its own historical distribution even without exclude_journey_id."""
+    leak into its own historical distribution: its service date passes the
+    date filter, so only the scheduled-departure cutoff keeps it out."""
     target_day = now_et().date() - timedelta(days=2)
     await ensure_future_partitions(
         db_session, reference_date=target_day - timedelta(days=20)
@@ -266,7 +269,7 @@ async def test_as_of_excludes_target_own_track_from_occupancy(
 
     # Target train's track was posted at 08:10, and we predict at T-15 (08:15),
     # inside OCCUPIED_WINDOW_FUTURE_MINUTES (20 min).
-    target = await _seed_gct_stop(
+    await _seed_gct_stop(
         db_session,
         train_id="M671",
         journey_date=target_day,
@@ -286,7 +289,6 @@ async def test_as_of_excludes_target_own_track_from_occupancy(
         scheduled_departure=_et(target_day, 8, 30),
         db=db_session,
         as_of=_et(target_day, 8, 15),
-        exclude_journey_id=target.id,
     )
 
     assert result is not None
@@ -470,8 +472,12 @@ async def test_as_of_occupancy_excludes_already_departed_train(
 async def test_as_of_lookback_window_anchored_at_as_of(
     db_session: AsyncSession,
 ) -> None:
-    """The 60-day lookback window is computed relative to as_of, not wall clock."""
-    target_day = now_et().date() - timedelta(days=5)
+    """The 60-day lookback window is computed relative to as_of, not wall clock.
+
+    The target sits 30 days back, so the runs that must be used are more than
+    60 days before today: a wall-clock window would drop every one of them.
+    """
+    target_day = now_et().date() - timedelta(days=30)
     oldest_day = target_day - timedelta(days=HISTORICAL_LOOKBACK_DAYS + 15)
     await ensure_future_partitions(db_session, reference_date=oldest_day)
     await db_session.commit()
@@ -488,8 +494,9 @@ async def test_as_of_lookback_window_anchored_at_as_of(
             track_assigned_at=_et(day, 8, 10),
         )
 
-    # 10 runs inside the 60-day window -> must be used.
-    for offset in range(1, MIN_TRAIN_ID_RECORDS + 1):
+    # 10 runs 45-54 days before target_day: inside the as_of window, but 75-84
+    # days before today -> must be used.
+    for offset in range(45, 45 + MIN_TRAIN_ID_RECORDS):
         day = target_day - timedelta(days=offset)
         await _seed_gct_stop(
             db_session,
@@ -511,8 +518,111 @@ async def test_as_of_lookback_window_anchored_at_as_of(
         as_of=_et(target_day, 8, 0),
     )
 
-    assert result is not None
+    print("as_of-anchored lookback result:", result)
+    assert result is not None, "runs inside the as_of window were not used"
+    assert result["features_used"]["prediction_level"] == "train_id"
     assert result["features_used"]["historical_records"] == MIN_TRAIN_ID_RECORDS
+    assert result["primary_track"] == "36"
+
+
+@pytest.mark.asyncio
+async def test_as_of_excludes_same_day_departures_already_gone(
+    db_session: AsyncSession,
+) -> None:
+    """History is earlier dates only: a same-day train that left before as_of
+    passes the scheduled-departure cutoff, so only the date filter keeps it out."""
+    target_day = now_et().date() - timedelta(days=2)
+    await ensure_future_partitions(
+        db_session, reference_date=target_day - timedelta(days=20)
+    )
+    await db_session.commit()
+
+    # 10 earlier days of line NH at 08:30 on track 36.
+    for offset in range(1, MIN_TIME_LINE_RECORDS + 1):
+        day = target_day - timedelta(days=offset)
+        await _seed_gct_stop(
+            db_session,
+            train_id=f"H{offset}",
+            journey_date=day,
+            scheduled_departure=_et(day, 8, 30),
+            track="36",
+            track_assigned_at=_et(day, 8, 10),
+        )
+
+    # 15 same-day NH trains that left at 08:10 from track 42, before as_of.
+    for n in range(15):
+        await _seed_gct_stop(
+            db_session,
+            train_id=f"S{n}",
+            journey_date=target_day,
+            scheduled_departure=_et(target_day, 8, 10),
+            track="42",
+            track_assigned_at=_et(target_day, 7, 50),
+            actual_departure=_et(target_day, 8, 10),
+            has_departed_station=True,
+        )
+
+    predictor = _real_predictor()
+    result = await predictor.predict_track(
+        station_code="GCT",
+        train_id="NEW1",
+        line_code="NH",
+        data_source="MNR",
+        scheduled_departure=_et(target_day, 8, 30),
+        db=db_session,
+        as_of=_et(target_day, 8, 25),
+    )
+
+    print("same-day exclusion result:", result)
+    assert result is not None
+    assert result["features_used"]["prediction_level"] == "time_line_code"
+    assert result["features_used"]["historical_records"] == MIN_TIME_LINE_RECORDS
+    assert result["track_probabilities"] == {"36": pytest.approx(1.0)}
+
+
+@pytest.mark.asyncio
+async def test_time_of_day_match_with_utc_aware_scheduled_departure(
+    db_session: AsyncSession,
+) -> None:
+    """asyncpg returns timestamptz as UTC-aware, and that is what the live
+    /predictions/track handler passes in. An 08:30 ET departure arriving as
+    13:30Z must still match the 08:30 ET history; reading its UTC hour looked
+    five hours away and silently skipped the time_line_code level."""
+    target_day = now_et().date() - timedelta(days=2)
+    await ensure_future_partitions(
+        db_session, reference_date=target_day - timedelta(days=20)
+    )
+    await db_session.commit()
+
+    for offset in range(1, MIN_TIME_LINE_RECORDS + 1):
+        day = target_day - timedelta(days=offset)
+        await _seed_gct_stop(
+            db_session,
+            train_id=f"H{offset}",
+            journey_date=day,
+            scheduled_departure=_et(day, 8, 30),
+            track="36",
+            track_assigned_at=_et(day, 8, 10),
+        )
+
+    scheduled_utc = _et(target_day, 8, 30).astimezone(UTC)
+    assert scheduled_utc.hour != 8, "fixture must carry a non-Eastern hour"
+
+    predictor = _real_predictor()
+    result = await predictor.predict_track(
+        station_code="GCT",
+        train_id="NEW1",
+        line_code="NH",
+        data_source="MNR",
+        scheduled_departure=scheduled_utc,
+        db=db_session,
+        as_of=scheduled_utc - timedelta(minutes=30),
+    )
+
+    print("UTC-aware scheduled_departure result:", result)
+    assert result is not None, "UTC-aware departure matched no time-of-day history"
+    assert result["features_used"]["prediction_level"] == "time_line_code"
+    assert result["features_used"]["historical_records"] == MIN_TIME_LINE_RECORDS
     assert result["primary_track"] == "36"
 
 
@@ -568,6 +678,7 @@ def test_format_summary_and_csv_output(backtest, tmp_path: Path) -> None:
             scheduled_departure=_et(day, 8, 30),
             as_of=_et(day, 8, 0),
             track_assigned_at=_et(day, 8, 12),
+            track_posted_by_as_of=False,
             actual_track="37",
             actual_platform="36 & 37",
             predicted_track="36",
@@ -585,7 +696,8 @@ def test_format_summary_and_csv_output(backtest, tmp_path: Path) -> None:
             line_code="NH",
             scheduled_departure=_et(day, 8, 45),
             as_of=_et(day, 8, 15),
-            track_assigned_at=_et(day, 8, 25),
+            track_assigned_at=_et(day, 8, 5),
+            track_posted_by_as_of=True,
             actual_track="38",
             actual_platform="38",
             predicted_track="38",
@@ -604,6 +716,7 @@ def test_format_summary_and_csv_output(backtest, tmp_path: Path) -> None:
             scheduled_departure=_et(day, 9, 0),
             as_of=_et(day, 8, 30),
             track_assigned_at=None,
+            track_posted_by_as_of=None,
             actual_track="18",
             actual_platform="18 & 19",
             predicted_track=None,
@@ -642,6 +755,14 @@ def test_format_summary_and_csv_output(backtest, tmp_path: Path) -> None:
     assert "time_line_code 100.0% (n=1)" in first_line
     assert "none 0.0% (n=1)" in first_line
 
+    # Only M671's track was still unposted at as_of: platform hit, exact miss.
+    assert summary.not_yet_posted.total == 1
+    assert summary.posting_time_unknown == 1
+    assert "  track not yet posted at T-30: platform 100.0% (n=1), exact 0.0%" in (
+        text.splitlines()
+    )
+    assert "  already posted: n=1, posting time unknown: n=1" in text.splitlines()
+
     # Empty summary does not divide by zero.
     empty = backtest.summarize_rows(
         [],
@@ -664,8 +785,26 @@ def test_format_summary_and_csv_output(backtest, tmp_path: Path) -> None:
     assert parsed[0]["actual_platform"] == "36 & 37"
     assert parsed[0]["platform_hit"] == "True"
     assert parsed[0]["exact_hit"] == "False"
+    assert [r["track_posted_by_as_of"] for r in parsed] == ["False", "True", ""]
     assert parsed[2]["prediction_level"] == "none"
     assert parsed[2]["predicted_track"] == ""
+
+
+def test_format_history_warning_only_when_lookback_is_truncated(backtest) -> None:
+    """Warn exactly when the range starts before a full lookback of stored history."""
+    oldest = date(2026, 10, 1)
+    full_from = oldest + timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+
+    warning = backtest.format_history_warning(oldest, full_from - timedelta(days=1))
+    print(warning)
+    assert warning is not None
+    assert "stored history starts 2026-10-01" in warning
+    assert f"departures before {full_from.isoformat()}" in warning
+    assert f"{HISTORICAL_LOOKBACK_DAYS}-day lookback" in warning
+
+    assert backtest.format_history_warning(oldest, full_from) is None
+    # No stored journeys at all: nothing to compare against.
+    assert backtest.format_history_warning(None, full_from) is None
 
 
 def test_parse_args_defaults_and_validation(backtest) -> None:
@@ -722,24 +861,26 @@ async def test_run_backtest_end_to_end_real_db(
     )
     # Target 2: M999 (unseen train_id, same line NH at 08:35) -> falls back to
     # time_line_code predicting 36; actual is 36 -> platform HIT, exact HIT.
+    # Its track was posted at 08:00, before its as_of (08:05).
     await _seed_gct_stop(
         db_session,
         train_id="M999",
         journey_date=target_day,
         scheduled_departure=_et(target_day, 8, 35),
         track="36",
-        track_assigned_at=_et(target_day, 8, 15),
+        track_assigned_at=_et(target_day, 8, 0),
         line_code="NH",
     )
     # Target 3: M888 on line XX with no history (and GCT has no static fallback)
     # -> returns None -> counts as miss (level "none"), lowers coverage.
+    # No posting time was ever stamped for it.
     await _seed_gct_stop(
         db_session,
         train_id="M888",
         journey_date=target_day,
         scheduled_departure=_et(target_day, 9, 0),
         track="18",
-        track_assigned_at=_et(target_day, 8, 40),
+        track_assigned_at=None,
         line_code="XX",
     )
     # Excluded: cancelled train.
@@ -795,3 +936,16 @@ async def test_run_backtest_end_to_end_real_db(
     assert by_level["time_line_code"].exact_hits == 1
     assert by_level["none"].total == 1
     assert by_level["none"].platform_hits == 0
+
+    # M671 unposted at as_of, M999 already posted, M888 never stamped.
+    assert [r.track_posted_by_as_of for r in rows] == [False, True, None]
+    assert summary.not_yet_posted.total == 1
+    assert summary.not_yet_posted.platform_hits == 1
+    assert summary.not_yet_posted.exact_hits == 0
+    assert summary.posting_time_unknown == 1
+
+    oldest = await backtest.fetch_oldest_journey_date(db_session, data_source="MNR")
+    assert oldest == target_day - timedelta(days=MIN_TRAIN_ID_RECORDS)
+    assert (
+        await backtest.fetch_oldest_journey_date(db_session, data_source="LIRR") is None
+    )

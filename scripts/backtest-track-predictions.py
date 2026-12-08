@@ -10,6 +10,10 @@ that ended up with a known track. Each departure is predicted *as of*
   ``as_of`` and had not yet departed by ``as_of``,
 - the target departure's own track never leaks into either query.
 
+Every departure with a known track is scored, including those whose track was
+already on the board at ``as_of``. A rider only needs a prediction for the rest,
+so the summary reports the "not yet posted" subset on its own line.
+
 Run from ``backend_v2/`` using Poetry:
     poetry run python3 ../scripts/backtest-track-predictions.py \
         --station GCT --source MNR --start 2026-12-01 --end 2026-12-28
@@ -28,7 +32,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, not_, select
+from sqlalchemy import and_, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 # Add backend src to path so the trackrat package is importable.
@@ -37,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend_v2", "
 from trackrat.config.station_configs import get_platform_for_track  # noqa: E402
 from trackrat.models.database import JourneyStop, TrainJourney  # noqa: E402
 from trackrat.services.historical_track_predictor import (  # noqa: E402
+    HISTORICAL_LOOKBACK_DAYS,
     HistoricalTrackPredictor,
 )
 from trackrat.services.track_occupancy import TrackOccupancyService  # noqa: E402
@@ -58,6 +63,7 @@ CSV_FIELDS: tuple[str, ...] = (
     "scheduled_departure",
     "as_of",
     "track_assigned_at",
+    "track_posted_by_as_of",
     "actual_track",
     "actual_platform",
     "predicted_track",
@@ -81,6 +87,8 @@ class BacktestRow:
     scheduled_departure: datetime
     as_of: datetime
     track_assigned_at: datetime | None
+    # None when the collector never stamped a posting time for this stop.
+    track_posted_by_as_of: bool | None
     actual_track: str
     actual_platform: str
     predicted_track: str | None
@@ -95,7 +103,7 @@ class BacktestRow:
 
 @dataclass(frozen=True)
 class LevelStats:
-    """Aggregated accuracy metrics for one prediction level."""
+    """Aggregated accuracy metrics for one group of departures."""
 
     level: str
     total: int
@@ -125,6 +133,10 @@ class BacktestSummary:
     platform_hits: int
     exact_hits: int
     by_level: tuple[LevelStats, ...]
+    # Departures whose track was not on the board at as_of: the only ones a
+    # rider needs a prediction for.
+    not_yet_posted: LevelStats
+    posting_time_unknown: int
 
     @property
     def coverage(self) -> float:
@@ -199,6 +211,8 @@ def summarize_rows(
     predicted = 0
     platform_hits = 0
     exact_hits = 0
+    not_yet_posted = [0, 0, 0]
+    posting_time_unknown = 0
 
     for row in rows:
         if row.prediction_level != "none":
@@ -214,6 +228,13 @@ def summarize_rows(
             bucket[1] += 1
         if row.exact_hit:
             bucket[2] += 1
+
+        if row.track_posted_by_as_of is None:
+            posting_time_unknown += 1
+        elif not row.track_posted_by_as_of:
+            not_yet_posted[0] += 1
+            not_yet_posted[1] += row.platform_hit
+            not_yet_posted[2] += row.exact_hit
 
     order_index = {lvl: idx for idx, lvl in enumerate(LEVEL_ORDER)}
     ordered_levels = sorted(
@@ -241,6 +262,13 @@ def summarize_rows(
         platform_hits=platform_hits,
         exact_hits=exact_hits,
         by_level=level_stats,
+        not_yet_posted=LevelStats(
+            level="not_yet_posted",
+            total=not_yet_posted[0],
+            platform_hits=not_yet_posted[1],
+            exact_hits=not_yet_posted[2],
+        ),
+        posting_time_unknown=posting_time_unknown,
     )
 
 
@@ -273,7 +301,41 @@ def format_summary(summary: BacktestSummary) -> str:
             f"  {lvl.level:<18} {lvl.total:>6} {share:>6.1f}% "
             f"{lvl.platform_accuracy * 100:>8.1f}% {lvl.exact_accuracy * 100:>7.1f}%"
         )
+
+    unposted = summary.not_yet_posted
+    already_posted = summary.total - unposted.total - summary.posting_time_unknown
+    lines += [
+        "",
+        f"  track not yet posted at T-{summary.lead_minutes}: "
+        f"platform {unposted.platform_accuracy * 100:.1f}% (n={unposted.total}), "
+        f"exact {unposted.exact_accuracy * 100:.1f}%",
+        f"  already posted: n={already_posted}, "
+        f"posting time unknown: n={summary.posting_time_unknown}",
+    ]
     return "\n".join(lines)
+
+
+def format_history_warning(
+    oldest_journey_date: date | None, start_date: date
+) -> str | None:
+    """Warn when the stored history is too short to replay ``start_date`` fairly.
+
+    Production always has ``HISTORICAL_LOOKBACK_DAYS`` of history behind it. A
+    database whose retention equals the lookback does not: a departure N days
+    back is replayed with N fewer days of history than production had, so it
+    falls through to the coarser levels more often.
+    """
+    if oldest_journey_date is None:
+        return None
+    full_lookback_from = oldest_journey_date + timedelta(days=HISTORICAL_LOOKBACK_DAYS)
+    if start_date >= full_lookback_from:
+        return None
+    return (
+        f"WARNING: stored history starts {oldest_journey_date.isoformat()}, so "
+        f"departures before {full_lookback_from.isoformat()} are replayed with "
+        f"less than the {HISTORICAL_LOOKBACK_DAYS}-day lookback production had. "
+        "Compare runs over the same range; absolute accuracy is understated."
+    )
 
 
 def write_csv(rows: list[BacktestRow], path: Path) -> None:
@@ -294,6 +356,11 @@ def write_csv(rows: list[BacktestRow], path: Path) -> None:
                         row.track_assigned_at.isoformat()
                         if row.track_assigned_at is not None
                         else ""
+                    ),
+                    "track_posted_by_as_of": (
+                        ""
+                        if row.track_posted_by_as_of is None
+                        else row.track_posted_by_as_of
                     ),
                     "actual_track": row.actual_track,
                     "actual_platform": row.actual_platform,
@@ -358,6 +425,19 @@ async def fetch_target_departures(
     return [(journey, stop) for journey, stop in result.all()]
 
 
+async def fetch_oldest_journey_date(
+    db: AsyncSession, *, data_source: str
+) -> date | None:
+    """Earliest stored ``journey_date`` for a data source, or None if it has none."""
+    result = await db.execute(
+        select(func.min(TrainJourney.journey_date)).where(
+            TrainJourney.data_source == data_source
+        )
+    )
+    oldest: date | None = result.scalar_one_or_none()
+    return oldest
+
+
 async def run_backtest(
     db: AsyncSession,
     *,
@@ -391,6 +471,11 @@ async def run_backtest(
         scheduled_dep = normalize_to_et(stop.scheduled_departure)
         as_of = scheduled_dep - timedelta(minutes=lead_minutes)
         actual_track = str(stop.track).strip()
+        track_assigned_at = (
+            normalize_to_et(stop.track_assigned_at)
+            if stop.track_assigned_at is not None
+            else None
+        )
 
         prediction = await predictor.predict_track(
             station_code=station_code,
@@ -400,7 +485,6 @@ async def run_backtest(
             scheduled_departure=scheduled_dep,
             db=db,
             as_of=as_of,
-            exclude_journey_id=int(journey.id),
         )
         scored = score_prediction(station_code, actual_track, prediction)
         rows.append(
@@ -412,9 +496,10 @@ async def run_backtest(
                 ),
                 scheduled_departure=scheduled_dep,
                 as_of=as_of,
-                track_assigned_at=(
-                    normalize_to_et(stop.track_assigned_at)
-                    if stop.track_assigned_at is not None
+                track_assigned_at=track_assigned_at,
+                track_posted_by_as_of=(
+                    track_assigned_at <= as_of
+                    if track_assigned_at is not None
                     else None
                 ),
                 actual_track=actual_track,
@@ -563,10 +648,16 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 lead_minutes=args.lead_minutes,
                 limit=args.limit,
             )
+            oldest_journey_date = await fetch_oldest_journey_date(
+                session, data_source=args.source
+            )
     finally:
         await engine.dispose()
 
     print(format_summary(summary))
+    history_warning = format_history_warning(oldest_journey_date, args.start)
+    if history_warning:
+        print(f"\n{history_warning}")
     if args.csv is not None:
         write_csv(rows, args.csv)
         print(f"Wrote {len(rows)} rows to {args.csv}")
