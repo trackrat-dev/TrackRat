@@ -848,6 +848,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    // Beta feature: Show car counts and how full a train is (off until the data is stable)
+    @Published var showSeatEstimates: Bool = false {
+        didSet {
+            UserDefaults.standard.set(showSeatEstimates, forKey: "showSeatEstimates")
+        }
+    }
+
     // Beta feature: Enable tapping route segments to view details
     @Published var enableSegmentTap: Bool = true {
         didSet {
@@ -1019,6 +1026,7 @@ final class AppState: ObservableObject {
 
         // Load beta features
         showDepartureOdds = UserDefaults.standard.bool(forKey: "showDepartureOdds")
+        showSeatEstimates = UserDefaults.standard.bool(forKey: "showSeatEstimates")
         // Migration: previous bug stored false for users who never toggled this setting
         if !UserDefaults.standard.bool(forKey: "enableSegmentTap_defaultFixed") {
             UserDefaults.standard.set(true, forKey: "enableSegmentTap")

@@ -247,6 +247,39 @@ struct SettingsSection: View {
         .disabled(access == .restricted)
     }
 
+    private var seatEstimatesRow: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "person.3.fill")
+                .font(.title2)
+                .foregroundColor(.orange)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Beta: Show Seat Estimates")
+                    .font(.headline)
+                    .fontWeight(.medium)
+                    .foregroundColor(.white)
+
+                Text("Shows how many cars a train has and how full it is, where the railroad reports it.")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.6))
+                    .multilineTextAlignment(.leading)
+            }
+
+            Spacer()
+
+            Toggle("Beta: Show Seat Estimates", isOn: $appState.showSeatEstimates)
+                .labelsHidden()
+                .tint(.orange)
+        }
+        .padding()
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(.ultraThinMaterial)
+        )
+    }
+
     nonisolated static func locationActionTitle(for access: LocationService.Access) -> String {
         switch access {
         case .notAsked: return "Enable"
@@ -648,6 +681,9 @@ struct SettingsSection: View {
             // Location — the only other place to grant it is onboarding, and a
             // refusal can only be undone in the iOS Settings app.
             locationRow
+
+            // Car counts and crowding stay hidden until the rider opts in
+            seatEstimatesRow
 
             // Report an Issue
             Button {

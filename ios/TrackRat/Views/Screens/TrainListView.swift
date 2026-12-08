@@ -468,7 +468,19 @@ struct TrainCard: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            // Show cancellation, departed, or scheduled-only status
+            // Train length and how full it is, right-aligned directly under the
+            // times (the negative padding closes most of the card's 12pt row gap)
+            if appState.showSeatEstimates, !isCancelled, !hasDeparted,
+               let crowdingLine = train.crowdingLine {
+                Text(crowdingLine)
+                    .font(.caption)
+                    .foregroundColor(isBoardingAtOrigin ? .white.opacity(0.9) : .black.opacity(0.6))
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, -8)
+            }
+
+            // Show cancellation or departed status
             if isCancelled {
                 Text("Cancelled")
                     .font(.caption)
@@ -478,10 +490,6 @@ struct TrainCard: View {
                 Text("Departed")
                     .font(.caption)
                     .foregroundColor(Color.black.opacity(0.5))
-            } else if let crowdingLine = train.crowdingLine {
-                Text(crowdingLine)
-                    .font(.caption)
-                    .foregroundColor(isBoardingAtOrigin ? .white.opacity(0.9) : .black.opacity(0.6))
             }
 
             // Track and status - only show for boarding trains at origin
