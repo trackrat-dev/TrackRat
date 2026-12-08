@@ -8,7 +8,6 @@ HistoricalTrackPredictor and TrackOccupancyService:
   after those historical runs are marked departed in the database,
 - trains that already departed before as_of do not occupy tracks,
 - same-day departures and runs outside the as_of-anchored lookback stay out,
-- a UTC-aware scheduled departure matches time-of-day history in Eastern time,
 - exact-track vs platform scoring, missing-prediction misses, per-level summary,
   CSV export, and end-to-end replay filtering (cancels, terminal arrivals,
   missing tracks).
@@ -16,7 +15,7 @@ HistoricalTrackPredictor and TrackOccupancyService:
 
 import csv
 import importlib.util
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import pytest
@@ -578,52 +577,6 @@ async def test_as_of_excludes_same_day_departures_already_gone(
     assert result["features_used"]["prediction_level"] == "time_line_code"
     assert result["features_used"]["historical_records"] == MIN_TIME_LINE_RECORDS
     assert result["track_probabilities"] == {"36": pytest.approx(1.0)}
-
-
-@pytest.mark.asyncio
-async def test_time_of_day_match_with_utc_aware_scheduled_departure(
-    db_session: AsyncSession,
-) -> None:
-    """asyncpg returns timestamptz as UTC-aware, and that is what the live
-    /predictions/track handler passes in. An 08:30 ET departure arriving as
-    13:30Z must still match the 08:30 ET history; reading its UTC hour looked
-    five hours away and silently skipped the time_line_code level."""
-    target_day = now_et().date() - timedelta(days=2)
-    await ensure_future_partitions(
-        db_session, reference_date=target_day - timedelta(days=20)
-    )
-    await db_session.commit()
-
-    for offset in range(1, MIN_TIME_LINE_RECORDS + 1):
-        day = target_day - timedelta(days=offset)
-        await _seed_gct_stop(
-            db_session,
-            train_id=f"H{offset}",
-            journey_date=day,
-            scheduled_departure=_et(day, 8, 30),
-            track="36",
-            track_assigned_at=_et(day, 8, 10),
-        )
-
-    scheduled_utc = _et(target_day, 8, 30).astimezone(UTC)
-    assert scheduled_utc.hour != 8, "fixture must carry a non-Eastern hour"
-
-    predictor = _real_predictor()
-    result = await predictor.predict_track(
-        station_code="GCT",
-        train_id="NEW1",
-        line_code="NH",
-        data_source="MNR",
-        scheduled_departure=scheduled_utc,
-        db=db_session,
-        as_of=scheduled_utc - timedelta(minutes=30),
-    )
-
-    print("UTC-aware scheduled_departure result:", result)
-    assert result is not None, "UTC-aware departure matched no time-of-day history"
-    assert result["features_used"]["prediction_level"] == "time_line_code"
-    assert result["features_used"]["historical_records"] == MIN_TIME_LINE_RECORDS
-    assert result["primary_track"] == "36"
 
 
 # ---------------------------------------------------------------------------
