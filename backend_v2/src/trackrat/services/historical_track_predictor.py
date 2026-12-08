@@ -380,7 +380,9 @@ class HistoricalTrackPredictor:
         """Get track distribution for trains on this line at a similar time of day.
 
         Matches stops where the scheduled departure is within ±TIME_WINDOW_MINUTES
-        of the target time, handling midnight wraparound.
+        of the target time, handling midnight wraparound. Both sides compare
+        Eastern wall-clock time: asyncpg hands timestamptz back as UTC-aware,
+        so reading ``.hour`` off it directly would look five hours away.
         """
 
         scheduled_et = normalize_to_et(scheduled_departure)
