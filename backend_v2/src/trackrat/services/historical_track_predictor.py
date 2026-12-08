@@ -15,7 +15,7 @@ from structlog import get_logger
 from trackrat.config.station_configs import get_station_config
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.track_occupancy import get_track_occupancy_service
-from trackrat.utils.time import now_et
+from trackrat.utils.time import normalize_to_et, now_et
 
 logger = get_logger(__name__)
 
@@ -324,14 +324,18 @@ class HistoricalTrackPredictor:
         """Get track distribution for trains on this line at a similar time of day.
 
         Matches stops where the scheduled departure is within ±TIME_WINDOW_MINUTES
-        of the target time, handling midnight wraparound.
+        of the target time, handling midnight wraparound. Both sides compare
+        Eastern wall-clock time: asyncpg hands timestamptz back as UTC-aware,
+        so reading ``.hour`` off it directly would look five hours away.
         """
 
-        target_minutes = scheduled_departure.hour * 60 + scheduled_departure.minute
+        scheduled_et = normalize_to_et(scheduled_departure)
+        target_minutes = scheduled_et.hour * 60 + scheduled_et.minute
 
-        stop_minutes = func.extract(
-            "hour", JourneyStop.scheduled_departure
-        ) * 60 + func.extract("minute", JourneyStop.scheduled_departure)
+        stop_et = func.timezone("America/New_York", JourneyStop.scheduled_departure)
+        stop_minutes = func.extract("hour", stop_et) * 60 + func.extract(
+            "minute", stop_et
+        )
 
         # Absolute difference in minutes, handling midnight wraparound via
         # LEAST(|diff|, 1440 - |diff|)
