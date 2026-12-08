@@ -320,6 +320,92 @@ class TestMatchJourneys:
         assert matched == {}
         assert outcomes == {"MNR_ambiguous": 2}
 
+    def test_completed_run_does_not_claim_same_minute_opposite_direction_train(
+        self,
+    ) -> None:
+        # Staging, 2026-12-08 (#2158): L769 (HEM 19:52 -> GCT 20:46) completed
+        # and dropped from candidates while still on the board; L780 (GCT 19:52
+        # -> HEM 20:45) kept the same minutes. 769 must not claim L780 and
+        # trigger the collision guard against 780.
+        run_769 = _run("lirr_1978")
+        run_769["train_id"] = "LIRR_2026-12-04_769"
+        run_769["train_num"] = "769"
+        run_769["details"]["stops"][0]["sched_time"] = int(_et(19, 52).timestamp())
+        run_769["details"]["stops"][-1]["sched_time"] = int(_et(20, 46).timestamp())
+
+        run_780 = _run("lirr_1978")
+        run_780["train_id"] = "LIRR_2026-12-04_780"
+        run_780["train_num"] = "780"
+        run_780["details"]["stops"][0]["sched_time"] = int(_et(19, 52).timestamp())
+        run_780["details"]["stops"][-1]["sched_time"] = int(_et(20, 45).timestamp())
+
+        # L769 is completed so only L780 is in candidates.
+        journeys = [
+            _Journey(
+                id=80,
+                train_id="L780",
+                data_source="LIRR",
+                scheduled_departure=_et(19, 52),
+                scheduled_arrival=_et(20, 45),
+            )
+        ]
+        matched, outcomes = match_journeys([run_769, run_780], journeys)
+        print(f"matched={ {k: v['train_num'] for k, v in matched.items()} } {outcomes}")
+        assert {k: v["train_num"] for k, v in matched.items()} == {80: "780"}
+        assert outcomes == {"LIRR_matched": 1, "LIRR_unmatched": 1}
+
+    def test_run_alone_does_not_claim_journey_with_different_train_id(self) -> None:
+        # Even without 780 on the board, 769 must not silently write onto L780.
+        run_769 = _run("lirr_1978")
+        run_769["train_id"] = "LIRR_2026-12-04_769"
+        run_769["train_num"] = "769"
+        run_769["details"]["stops"][0]["sched_time"] = int(_et(19, 52).timestamp())
+        run_769["details"]["stops"][-1]["sched_time"] = int(_et(20, 46).timestamp())
+
+        journeys = [
+            _Journey(
+                id=80,
+                train_id="L780",
+                data_source="LIRR",
+                scheduled_departure=_et(19, 52),
+                scheduled_arrival=_et(20, 45),
+            )
+        ]
+        matched, outcomes = match_journeys([run_769], journeys)
+        print(f"matched={matched} {outcomes}")
+        assert matched == {}
+        assert outcomes == {"LIRR_unmatched": 1}
+
+    def test_missing_train_num_falls_back_to_time_matching(self) -> None:
+        run = _run("lirr_1978")
+        run.pop("train_num", None)
+        journeys = [
+            _Journey(
+                id=1,
+                train_id="L1978",
+                scheduled_departure=_et(20, 21),
+                scheduled_arrival=_et(21, 42),
+            )
+        ]
+        matched, outcomes = match_journeys([run], journeys)
+        print(f"matched={list(matched)} {outcomes}")
+        assert list(matched) == [1]
+        assert outcomes == {"LIRR_matched": 1}
+
+    def test_same_train_id_outside_time_tolerance_does_not_match(self) -> None:
+        journeys = [
+            _Journey(
+                id=1,
+                train_id="L1978",
+                scheduled_departure=_et(20, 25),
+                scheduled_arrival=_et(21, 42),
+            )
+        ]
+        matched, outcomes = match_journeys([_run("lirr_1978")], journeys)
+        print(f"matched={matched} {outcomes}")
+        assert matched == {}
+        assert outcomes == {"LIRR_unmatched": 1}
+
     def test_malformed_run_is_skipped_without_affecting_valid_runs(self) -> None:
         bad_runs: list[Any] = [
             {"train_id": "BAD_1", "railroad": "LIRR", "details": None},
@@ -635,6 +721,32 @@ class TestCollect:
         db_session.expire_all()
         stored = await db_session.get(TrainJourney, journey_id)
         assert stored is not None and stored.car_count == 10
+
+    async def test_completed_same_minute_train_does_not_block_active_train(
+        self, db_session: AsyncSession
+    ) -> None:
+        active_id = (await _add_lirr_1978(db_session, train_id="L1978")).id
+        completed_id = (
+            await _add_lirr_1978(db_session, train_id="L1979", is_completed=True)
+        ).id
+
+        run_1978 = _run("lirr_1978")
+        run_1979 = _run("lirr_1978")
+        run_1979["train_id"] = "LIRR_2026-12-04_1979"
+        run_1979["train_num"] = "1979"
+
+        stats = await TrainTimeCollector().collect(db_session, [run_1979, run_1978])
+        print(f"stats={stats}")
+        assert stats["LIRR_matched"] == 1
+        assert stats["LIRR_unmatched"] == 1
+        assert stats.get("LIRR_ambiguous", 0) == 0
+
+        db_session.expire_all()
+        active = await db_session.get(TrainJourney, active_id)
+        completed = await db_session.get(TrainJourney, completed_id)
+        assert active is not None and active.car_count == 10
+        assert active.crowding is not None
+        assert completed is not None and completed.crowding is None
 
     async def test_reading_from_another_day_matches_nothing(
         self, db_session: AsyncSession
