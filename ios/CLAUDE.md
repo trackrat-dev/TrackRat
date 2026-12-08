@@ -165,6 +165,7 @@ Physical device recommended for:
 - Pro is sold as a monthly (`com.trackrat.pro.monthly`) or yearly (`com.trackrat.pro.yearly`) plan, both with a 1-week Apple introductory trial. The paywall only advertises the trial when StoreKit reports `isEligibleForIntroOffer` — eligibility is per subscription group, so lapsed subscribers of either plan don't get it again.
 - Route alerts beyond `SubscriptionService.freeRouteAlertLimit` are the only paywalled feature. Every transit system is free and unlimited, and both directions of a route are configurable for free — a round trip is 2 subscriptions, which is why the limit has to clear 2. Gate on `AlertSubscriptionService.isAtFreeLimit` before opening an editor and `wouldExceedFreeLimit(adding:)` when saving a batch — never a raw `count >= limit`, which a two-direction save overshoots.
 - `debugOverrideEnabled` in SubscriptionService controls Pro feature override (defaults to `false`)
+- Car counts and crowding (`TrainV2.crowdingLine`, labelled "Beta:") are opt-in: every view that renders them gates on `AppState.showSeatEstimates` (Settings → "Beta: Show Seat Estimates", off by default). The web shows them unconditionally.
 
 ---
 

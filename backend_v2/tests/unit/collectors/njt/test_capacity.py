@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import NJTransitClient
+from trackrat.collectors.njt.discovery import TrainDiscoveryCollector
 from trackrat.collectors.njt.journey import JourneyCollector
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
@@ -282,3 +283,154 @@ async def test_journey_collection_stores_the_count(
         "level": "MANY_SEATS",
         "quieter_section": None,
     }
+
+
+def _board_item(
+    train_id: str, departure: datetime, counted_at: datetime
+) -> dict[str, Any]:
+    """A getTrainSchedule item for a Raritan Valley train seen at Raritan."""
+    capacity = _capacity("5150")
+    capacity[0]["CREATED_TIME"] = counted_at.strftime(NJT_TIME_FORMAT)
+    return {
+        "TRAIN_ID": train_id,
+        "LINE": "RARV",
+        "LINE_NAME": "Raritan Valley",
+        "DESTINATION": "Newark Penn",
+        "SCHED_DEP_DATE": departure.strftime(NJT_TIME_FORMAT),
+        "STOPS": [
+            {
+                "STATION_2CHAR": code,
+                "TIME": at.strftime(NJT_TIME_FORMAT),
+                "DEP_TIME": at.strftime(NJT_TIME_FORMAT),
+            }
+            for code, at in [
+                ("RA", departure),
+                ("NP", departure + timedelta(minutes=45)),
+            ]
+        ],
+        "CAPACITY": capacity,
+    }
+
+
+async def _discovered(
+    session: AsyncSession, njt_client: NJTransitClient, item: dict[str, Any]
+) -> TrainJourney:
+    await TrainDiscoveryCollector(njt_client).process_discovered_trains(
+        session, "RA", [item]
+    )
+    await session.commit()
+    journey = await session.scalar(
+        select(TrainJourney).where(TrainJourney.train_id == item["TRAIN_ID"])
+    )
+    assert journey is not None, f"discovery stored no row for {item['TRAIN_ID']}"
+    await session.refresh(journey)
+    print(
+        f"train={journey.train_id} observation={journey.observation_type} "
+        f"crowding={journey.crowding}"
+    )
+    return journey
+
+
+class TestDiscoveryStoresTheCount:
+    """Discovery reads the same board as the board refresh, so it must keep
+    CAPACITY too: it marks the row fresh, which delays the next collection."""
+
+    # Midday, so the sighting cannot belong to a run dated the day before.
+    departure = now_et().replace(hour=13, minute=0, second=0, microsecond=0)
+    counted_at = departure - timedelta(minutes=1)
+    expected = {
+        "observed_at": counted_at.isoformat(),
+        "level": "MANY_SEATS",
+        "quieter_section": None,
+    }
+
+    def _scheduled(self, train_id: str) -> TrainJourney:
+        return TrainJourney(
+            train_id=train_id,
+            journey_date=self.departure.date(),
+            data_source="NJT",
+            observation_type="SCHEDULED",
+            line_code="RV",
+            destination="Newark Penn",
+            origin_station_code="RA",
+            terminal_station_code="NP",
+            scheduled_departure=self.departure,
+            has_complete_journey=True,
+            stops=[
+                JourneyStop(
+                    station_code=code,
+                    station_name=code,
+                    stop_sequence=sequence,
+                    scheduled_departure=at,
+                    scheduled_arrival=at,
+                )
+                for sequence, (code, at) in enumerate(
+                    [
+                        ("RA", self.departure),
+                        ("NP", self.departure + timedelta(minutes=45)),
+                    ]
+                )
+            ],
+        )
+
+    async def test_on_a_train_already_on_record(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        db_session.add(self._scheduled("5150"))
+        await db_session.commit()
+
+        journey = await _discovered(
+            db_session,
+            njt_client,
+            _board_item("5150", self.departure, self.counted_at),
+        )
+        assert journey.observation_type == "OBSERVED"
+        assert journey.crowding == self.expected
+
+    async def test_on_a_scheduled_train_matched_under_another_number(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        # The timetable called it 5148; the live board calls it 5150.
+        db_session.add(self._scheduled("5148"))
+        await db_session.commit()
+
+        journey = await _discovered(
+            db_session,
+            njt_client,
+            _board_item("5150", self.departure, self.counted_at),
+        )
+        assert journey.observation_type == "OBSERVED"
+        assert journey.crowding == self.expected
+
+    async def test_on_a_train_seen_for_the_first_time(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        journey = await _discovered(
+            db_session,
+            njt_client,
+            _board_item("5150", self.departure, self.counted_at),
+        )
+        assert journey.crowding == self.expected
+
+    async def test_board_without_a_count_stores_nothing(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        db_session.add(self._scheduled("5150"))
+        await db_session.commit()
+        item = _board_item("5150", self.departure, self.counted_at)
+        del item["CAPACITY"]
+
+        journey = await _discovered(db_session, njt_client, item)
+        assert journey.observation_type == "OBSERVED"
+        assert journey.crowding is None
+
+    async def test_count_is_kept_when_the_board_lists_no_stops(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        # The fuzzy-match and new-train paths mark the row fresh with or
+        # without STOPS, so the count must not depend on them.
+        item = _board_item("5150", self.departure, self.counted_at)
+        del item["STOPS"]
+
+        journey = await _discovered(db_session, njt_client, item)
+        assert journey.crowding == self.expected

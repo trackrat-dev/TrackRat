@@ -510,25 +510,6 @@ struct CombinedDetailsCard: View {
                         .cornerRadius(TrackRatTheme.CornerRadius.md)
                         .padding(.top, 8)
                     }
-
-                    // Train length and how full it is, with when a live reading was taken
-                    if contextStatus != .cancelled, !train.isCompleted,
-                       let crowdingLine = train.crowdingLine {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Image(systemName: "person.3.fill")
-                                .accessibilityHidden(true)
-                            if let observedAt = train.crowding?.observedAt {
-                                Text("\(crowdingLine) · as of \(DateFormatter.easternTimeShort.string(from: observedAt))")
-                            } else {
-                                Text(crowdingLine)
-                            }
-                        }
-                        .font(.subheadline)
-                        .foregroundColor(.black.opacity(0.7))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-                        .accessibilityElement(children: .combine)
-                    }
                 }
                 
                 // Track predictions section
@@ -539,6 +520,26 @@ struct CombinedDetailsCard: View {
                         prefetchedPredictions: prefetchedTrackPrediction,
                         refreshGeneration: refreshGeneration
                     )
+                }
+
+                // Train length and how full it is, with when a live reading was taken
+                if appState.showSeatEstimates, !train.isCancelled, !train.isCompleted,
+                   let crowdingLine = train.crowdingLine {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "person.3.fill")
+                            .accessibilityHidden(true)
+                        if let observedAt = train.crowding?.observedAt {
+                            Text("\(crowdingLine) · as of \(DateFormatter.easternTimeShort.string(from: observedAt))")
+                        } else {
+                            Text(crowdingLine)
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.black.opacity(0.7))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 12)
+                    .accessibilityElement(children: .combine)
                 }
             }
             .padding([.horizontal, .top])
