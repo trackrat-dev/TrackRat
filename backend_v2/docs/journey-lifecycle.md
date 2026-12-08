@@ -180,10 +180,16 @@ the date any code happened to run:
   another station) fall back to the 6h offset. When no candidate matches,
   discovery files a new row under `SCHED_DEP_DATE`'s date — or skips if that
   date already holds a different run.
-- NJT schedule generation derives each train's date from its **earliest**
-  departure across all stations in the 27-hour window (#1499 — stamping the
-  run date created a zombie duplicate for every after-midnight departure;
-  per-item dates would split cross-midnight trains into two rows).
+- NJT schedule generation clusters each train's departures across the 27-hour
+  window into runs (>6h gap starts a new run) and dates each run by its
+  **earliest** departure (#1499 — stamping the run date created a zombie
+  duplicate for every after-midnight departure; per-item dates would split
+  cross-midnight trains into two rows). Any cluster starting within
+  `STALE_PRIOR_RUN_THRESHOLD_SECONDS` (6h) after midnight is skipped when it
+  matches the previous service day's row via `njt_row_for_board_item` (sharing
+  one rule with discovery and `DepartureService`) or collides with a later
+  cluster starting on the same date (#2157 — prevents last night's in-progress
+  tail from creating a phantom row or overwriting tonight's `scheduled_departure`).
 - Amtrak derives it from the first *surviving* feed stop's `schDep` —
   imperfect mid-run because the feed trims passed stations (see §4).
 - Queries over active NJT trains must use a yesterday-inclusive window
