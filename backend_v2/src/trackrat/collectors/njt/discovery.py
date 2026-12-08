@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.collectors.base import BaseDiscoveryCollector
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import NJTransitClient
 from trackrat.collectors.njt.journey import (
     STALE_PRIOR_RUN_THRESHOLD_SECONDS,
@@ -762,6 +763,13 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                                 await self._populate_stop_times_from_discovery(
                                     session, existing, stops_data
                                 )
+                                # The board carries the same CAPACITY block the
+                                # board refresh and stop list store; dropping it
+                                # here while marking the row fresh hid the train's
+                                # crowding until its next full collection.
+                                await apply_njt_capacity(
+                                    session, existing, train_data.get("CAPACITY")
+                                )
                                 existing.last_updated_at = now_et()
 
                             continue
@@ -815,6 +823,11 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                                     if stops_data:
                                         await self._populate_stop_times_from_discovery(
                                             session, scheduled_match, stops_data
+                                        )
+                                        await apply_njt_capacity(
+                                            session,
+                                            scheduled_match,
+                                            train_data.get("CAPACITY"),
                                         )
 
                                 logger.info(
@@ -881,6 +894,9 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                             if stops_data:
                                 await self._populate_stop_times_from_discovery(
                                     session, journey, stops_data
+                                )
+                                await apply_njt_capacity(
+                                    session, journey, train_data.get("CAPACITY")
                                 )
 
                             logger.debug(
