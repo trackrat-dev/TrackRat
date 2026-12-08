@@ -368,6 +368,9 @@ python3 scripts/generate_septa_data.py
 # defaults to the weekday 08:10-08:35 ET ground-truth failure window, JSON lines out)
 cd backend_v2 && poetry run python3 ../scripts/path-capture.py [base_url] [--start 08:10] [--end 08:35] [--interval 30] [--output FILE]
 
+# Replay HistoricalTrackPredictor over stored history as of T-lead_minutes (#2077)
+cd backend_v2 && poetry run python3 ../scripts/backtest-track-predictions.py --station GCT --source MNR --start 2026-12-01 --end 2026-12-28 [--lead-minutes 30] [--csv out.csv]
+
 # Generate route shape coordinates from GTFS for iOS map rendering
 cd backend_v2 && poetry run python3 ../scripts/generate_route_shapes.py
 
