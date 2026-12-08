@@ -42,7 +42,7 @@ This document contains detailed design specifications, screen documentation, and
 - Gradient background with glassmorphism
 
 ### 6. **TrainListView**
-- 30-second auto-refresh with Timer.publish
+- 30-second auto-refresh, with one quick re-fetch 5 seconds after the list appears (the backend answers before its own station-board refresh lands)
 - Pull-to-refresh gesture
 - Boarding status highlighting with orange theme
 - Owl predictions inline with Live Activity controls

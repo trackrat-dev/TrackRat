@@ -26,6 +26,16 @@ class TrainListViewModelTests: XCTestCase {
         super.tearDown()
     }
 
+    // MARK: - Auto-Refresh Cadence
+
+    func testFirstAutoRefreshComesSoonThenSettlesToThePollInterval() {
+        let first = TrainListViewModel.autoRefreshDelay(isFirst: true)
+        let later = TrainListViewModel.autoRefreshDelay(isFirst: false)
+        print("🐀 auto-refresh delays: first=\(first) later=\(later)")
+        XCTAssertEqual(first, .seconds(5), "The first refresh picks up what the backend's own board refresh brought in")
+        XCTAssertEqual(later, .seconds(30), "After that the list polls at the normal rate")
+    }
+
     // MARK: - Loading States Tests
 
     func testInitialState() {
