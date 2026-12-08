@@ -6,10 +6,11 @@ length, a live load rating per car, and a crowding forecast per stop. The
 backend is undocumented, so a failure only leaves the crowding fields as they
 were (services/crowding.py stops showing a stale live reading by itself).
 
-TrainTime identifies trains by train number, while TrackRat's Metro-North ids
-come from GTFS trip ids, so runs are matched to journeys by scheduled times:
-the origin departure, then the terminal arrival to break ties. Stops are
-matched the same way, which needs no station-code map.
+Runs are matched to journeys by train number (``TRAIN_ID_PREFIXES`` +
+``train_num``) and verified against scheduled origin and terminal times
+(±60s), so a run whose own journey is completed cannot claim a different train
+at the same minute. Stops are matched by scheduled time, which needs no
+station-code map.
 """
 
 from collections import Counter, defaultdict
@@ -129,6 +130,14 @@ def _run_stops(run: dict[str, Any]) -> list[dict[str, Any]]:
     return [stop for stop in stops if isinstance(stop, dict)]
 
 
+def _run_train_id(source: str, run: dict[str, Any]) -> str | None:
+    prefix = TRAIN_ID_PREFIXES.get(source)
+    train_num = run.get("train_num")
+    if prefix is None or not isinstance(train_num, str) or not train_num.strip():
+        return None
+    return f"{prefix}{train_num.strip()}"
+
+
 def _parse_epoch(value: Any) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -170,13 +179,15 @@ def unknown_ratings(runs: list[dict[str, Any]]) -> list[str]:
 def match_journeys(
     runs: list[dict[str, Any]], journeys: Sequence[Row[Any]]
 ) -> tuple[dict[int, dict[str, Any]], Counter[str]]:
-    """Pair runs with journeys by their scheduled origin and terminal times.
+    """Pair runs with journeys by train number and scheduled origin/terminal times.
 
-    When several journeys fit both times, as trains a minute apart can, the
-    one with the run's train number wins, else the one whose terminal arrival
-    is known. ``journeys`` rows carry id, train_id, data_source,
-    scheduled_departure and scheduled_arrival. Returns runs keyed by journey id, and counts of
-    matched, unmatched and ambiguous runs per data source.
+    A run carrying a train number only matches a journey with that ``train_id``
+    (or no ``train_id``), and origin and terminal times must still fall within
+    ``JOURNEY_TIME_TOLERANCE`` so runs from another day cannot match. When the
+    train number is absent, scheduled times and a known terminal arrival break
+    ties. ``journeys`` rows carry id, train_id, data_source,
+    scheduled_departure and scheduled_arrival. Returns runs keyed by journey
+    id, and counts of matched, unmatched and ambiguous runs per data source.
     """
     claims: dict[int, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
     outcomes: Counter[str] = Counter()
@@ -205,10 +216,16 @@ def match_journeys(
                 reason="missing_sched_time",
             )
             continue
+        train_id = _run_train_id(source, run)
         candidates = [
             journey
             for journey in journeys
             if journey.data_source == source
+            and (
+                train_id is None
+                or journey.train_id is None
+                or journey.train_id == train_id
+            )
             and journey.scheduled_departure is not None
             and abs(journey.scheduled_departure - origin) <= JOURNEY_TIME_TOLERANCE
             and (
@@ -216,13 +233,12 @@ def match_journeys(
                 or abs(journey.scheduled_arrival - terminal) <= JOURNEY_TIME_TOLERANCE
             )
         ]
+        if len(candidates) > 1 and train_id is not None:
+            candidates = [j for j in candidates if j.train_id == train_id] or candidates
         if len(candidates) > 1:
-            train_id = f"{TRAIN_ID_PREFIXES.get(source, '')}{run.get('train_num')}"
-            candidates = (
-                [j for j in candidates if j.train_id == train_id]
-                or [j for j in candidates if j.scheduled_arrival is not None]
-                or candidates
-            )
+            candidates = [
+                j for j in candidates if j.scheduled_arrival is not None
+            ] or candidates
         if len(candidates) == 1:
             claims[candidates[0].id].append((source, run))
         else:
