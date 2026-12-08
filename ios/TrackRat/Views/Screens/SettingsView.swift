@@ -250,7 +250,8 @@ struct SettingsSection: View {
     private var seatEstimatesRow: some View {
         HStack(spacing: 16) {
             Image(systemName: "person.3.fill")
-                .font(.title2)
+                .resizable()
+                .scaledToFit()
                 .foregroundColor(.orange)
                 .frame(width: 24, height: 24)
 
