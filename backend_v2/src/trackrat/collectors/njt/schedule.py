@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.collectors.njt.client import (
@@ -21,7 +22,9 @@ from trackrat.collectors.njt.client import (
 from trackrat.collectors.njt.journey import (
     STALE_PRIOR_RUN_THRESHOLD_SECONDS,
     is_prior_run_response,
+    njt_row_for_board_item,
 )
+from trackrat.config.stations import expand_station_codes
 from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.utils.locks import acquire_njt_journey_lock
@@ -36,6 +39,53 @@ logger = get_logger(__name__)
 # sustained outage trips a fresh one every few trains, and waiting through all
 # of them stretched the ~3-minute sweep to hours while every train still failed.
 STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS = 600.0
+
+_ScheduleEntry = tuple[datetime, str, str, dict[str, Any]]
+
+
+def _is_within_after_midnight_window(dt: datetime) -> bool:
+    """True when ``dt`` is within STALE_PRIOR_RUN_THRESHOLD_SECONDS after midnight."""
+    since_midnight = timedelta(hours=dt.hour, minutes=dt.minute, seconds=dt.second)
+    return since_midnight.total_seconds() <= STALE_PRIOR_RUN_THRESHOLD_SECONDS
+
+
+def _cluster_matches_prior_row(
+    prior_row: TrainJourney,
+    cluster: list[_ScheduleEntry],
+    cluster_date: date,
+) -> bool:
+    """True when a post-midnight schedule cluster belongs to ``prior_row``.
+
+    Delegates stop and run-offset matching to ``njt_row_for_board_item`` so
+    schedule generation shares the same rule as discovery and DepartureService
+    (#2066, #2157). When ``prior_row`` has scheduled stops at any station in
+    the cluster, check only those overlapping stations so an incomplete row
+    cannot override a stop-level disagreement via another station's 6h fallback.
+    """
+    prior_scheduled_stations = {
+        code
+        for stop in prior_row.stops
+        if stop.station_code
+        and (stop.scheduled_departure is not None or stop.scheduled_arrival is not None)
+        for code in expand_station_codes(stop.station_code)
+    }
+    overlap = [
+        (station_code, item)
+        for _, _, station_code, item in cluster
+        if station_code in prior_scheduled_stations
+    ]
+    items_to_check = (
+        overlap
+        if overlap
+        else [(station_code, item) for _, _, station_code, item in cluster]
+    )
+    return any(
+        njt_row_for_board_item(
+            [prior_row], item, cluster_date, station_code=station_code
+        )
+        is not None
+        for station_code, item in items_to_check
+    )
 
 
 class NJTScheduleCollector:
@@ -102,6 +152,153 @@ class NJTScheduleCollector:
             )
             raise
 
+    async def _build_schedule_date_maps(
+        self, session: AsyncSession, schedule_data: list[dict[str, Any]]
+    ) -> tuple[dict[str, dict[str, date]], set[tuple[str, str]]]:
+        """Cluster each train's departures into runs and identify prior-day tails.
+
+        Derives each item's ``journey_date`` from its run's origin departure,
+        NOT from the nightly run date (#1499). Each train's departures are
+        clustered into runs because the 27h window can contain both service
+        days' occurrence of an overnight train (PR #1510 review): gaps within
+        ``STALE_PRIOR_RUN_THRESHOLD_SECONDS`` chain into one run, while larger
+        gaps start a new run.
+
+        At the 00:30 ET run, last night's cross-midnight trains are still in
+        progress, so their post-midnight stops appear as a cluster starting
+        shortly after midnight (#2157). Without filtering, that tail would be
+        dated today — either creating a phantom row when the train does not
+        run tonight, or colliding with tonight's run on ``(train_id, today)``
+        and winning ``scheduled_departure`` via the earliest-wins guard.
+
+        Any cluster starting within ``STALE_PRIOR_RUN_THRESHOLD_SECONDS`` after
+        midnight is skipped when:
+        - the previous service day's row for that ``train_id`` matches the
+          cluster via ``njt_row_for_board_item`` (sharing one rule with
+          discovery and ``DepartureService``, #2066), or
+        - a later cluster for the same ``train_id`` also starts on that same
+          date (two runs >6h apart cannot share ``(train_id, cluster_date)``;
+          the post-midnight one is the prior night's tail even if yesterday's
+          row is absent from the DB).
+
+        Returns:
+            ``(origin_date_by_departure, prior_run_departures)`` where the
+            first maps ``train_id -> {raw_sched_dep_str: run_origin_date}``
+            and the second holds ``(train_id, raw_sched_dep_str)`` pairs to
+            skip as prior-day tails.
+        """
+        entries_by_train: dict[str, list[_ScheduleEntry]] = {}
+        for station_data in schedule_data:
+            station_code = station_data.get("STATION_2CHAR")
+            if not station_code:
+                continue
+            for item in station_data.get("ITEMS") or []:
+                item_train_id = item.get("TRAIN_ID")
+                item_dep_str = item.get("SCHED_DEP_DATE")
+                if not item_train_id or not item_dep_str:
+                    continue
+                try:
+                    item_departure = parse_njt_time(item_dep_str)
+                except Exception:
+                    # _process_schedule_item re-parses and reports the error
+                    # for this item; the train may still get dates from its
+                    # parseable items at other stations.
+                    continue
+                if not item_departure:
+                    continue
+                entries_by_train.setdefault(item_train_id, []).append(
+                    (item_departure, item_dep_str, station_code, item)
+                )
+
+        clusters_by_train: dict[str, list[list[_ScheduleEntry]]] = {}
+        prior_lookup_train_ids: set[str] = set()
+        prior_lookup_dates: set[date] = set()
+        for train_id, entries in entries_by_train.items():
+            entries.sort(key=lambda entry: entry[0])
+            clusters: list[list[_ScheduleEntry]] = []
+            current: list[_ScheduleEntry] = []
+            for entry in entries:
+                if (
+                    current
+                    and (entry[0] - current[-1][0]).total_seconds()
+                    > STALE_PRIOR_RUN_THRESHOLD_SECONDS
+                ):
+                    clusters.append(current)
+                    current = []
+                current.append(entry)
+            clusters.append(current)
+            clusters_by_train[train_id] = clusters
+
+            for cluster in clusters:
+                cluster_origin = cluster[0][0]
+                cluster_date = cluster_origin.date()
+                if _is_within_after_midnight_window(
+                    cluster_origin
+                ) and validate_journey_date(cluster_date):
+                    prior_lookup_train_ids.add(train_id)
+                    prior_lookup_dates.add(cluster_date - timedelta(days=1))
+
+        # Batch-load previous-day candidate rows once for all post-midnight
+        # clusters rather than querying per train.
+        prior_rows_by_key: dict[tuple[str, date], TrainJourney] = {}
+        if prior_lookup_train_ids:
+            prior_result = await session.execute(
+                select(TrainJourney)
+                .where(
+                    TrainJourney.data_source == "NJT",
+                    TrainJourney.train_id.in_(prior_lookup_train_ids),
+                    TrainJourney.journey_date.in_(prior_lookup_dates),
+                )
+                .options(selectinload(TrainJourney.stops))
+                .execution_options(populate_existing=True)
+            )
+            for row in prior_result.scalars().all():
+                if row.train_id is not None and row.journey_date is not None:
+                    prior_rows_by_key[(row.train_id, row.journey_date)] = row
+
+        origin_date_by_departure: dict[str, dict[str, date]] = {}
+        prior_run_departures: set[tuple[str, str]] = set()
+        for train_id, clusters in clusters_by_train.items():
+            mapping: dict[str, date] = {}
+            for idx, cluster in enumerate(clusters):
+                cluster_origin = cluster[0][0]
+                cluster_date = cluster_origin.date()
+                if _is_within_after_midnight_window(
+                    cluster_origin
+                ) and validate_journey_date(cluster_date):
+                    prior_row = prior_rows_by_key.get(
+                        (train_id, cluster_date - timedelta(days=1))
+                    )
+                    matched_prior = (
+                        prior_row is not None
+                        and _cluster_matches_prior_row(prior_row, cluster, cluster_date)
+                    )
+                    same_date_later_run = any(
+                        later[0][0].date() == cluster_date
+                        for later in clusters[idx + 1 :]
+                    )
+                    if matched_prior or same_date_later_run:
+                        for _, item_dep_str, _, _ in cluster:
+                            prior_run_departures.add((train_id, item_dep_str))
+                        logger.info(
+                            "schedule_prior_run_cluster_skipped",
+                            train_id=train_id,
+                            cluster_date=cluster_date.isoformat(),
+                            cluster_origin=cluster_origin.isoformat(),
+                            item_count=len(cluster),
+                            reason=(
+                                "matched_prior_row"
+                                if matched_prior
+                                else "same_date_later_run"
+                            ),
+                        )
+                        continue
+                for _, item_dep_str, _, _ in cluster:
+                    mapping[item_dep_str] = cluster_date
+            origin_date_by_departure[train_id] = mapping
+
+        return origin_date_by_departure, prior_run_departures
+
     async def _process_schedule_data(
         self, session: AsyncSession, schedule_data: list[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -118,63 +315,14 @@ class NJTScheduleCollector:
             "total_schedules": 0,
             "new_schedules": 0,
             "skipped_observed": 0,
+            "skipped_prior_run": 0,
             "updated_schedules": 0,
             "errors": 0,
         }
 
-        # Derive each item's journey_date from its RUN's origin departure,
-        # NOT from the nightly run date. The schedule window spans ~27 hours,
-        # so a train departing after the next midnight belongs to the NEXT
-        # service date; stamping it with the run date made discovery — which
-        # derives journey_date from SCHED_DEP_DATE (see discovery.py) — miss
-        # the row on both its exact and fuzzy matches and create a duplicate
-        # OBSERVED journey, leaving the run-dated SCHEDULED row as a
-        # permanent zombie on departure boards (issue #1499).
-        #
-        # Each train's departures are clustered into runs because the 27h
-        # window can contain BOTH service days' occurrence of an overnight
-        # train (~00:30-03:30 departures): a single earliest-per-train date
-        # would collapse the two runs onto the earlier date, costing the
-        # next day's run its SCHEDULED visibility (PR #1510 review).
-        # Departures within STALE_PRIOR_RUN_THRESHOLD_SECONDS of the
-        # previous one chain into the same run — which keeps a cross-midnight
-        # run (origin before midnight, later stops minutes after) on a
-        # single row dated by its origin — while a larger gap (~24h for a
-        # daily train) starts a new run. The mapping is keyed by the item's
-        # raw SCHED_DEP_DATE string so the item loop needs no re-parse and
-        # the lookup is exact.
-        departures_by_train: dict[str, list[tuple[datetime, str]]] = {}
-        for station_data in schedule_data:
-            for item in station_data.get("ITEMS") or []:
-                item_train_id = item.get("TRAIN_ID")
-                item_dep_str = item.get("SCHED_DEP_DATE")
-                if not item_train_id or not item_dep_str:
-                    continue
-                try:
-                    item_departure = parse_njt_time(item_dep_str)
-                except Exception:
-                    # _process_schedule_item re-parses and reports the error
-                    # for this item; the train may still get dates from its
-                    # parseable items at other stations.
-                    continue
-                if not item_departure:
-                    continue
-                departures_by_train.setdefault(item_train_id, []).append(
-                    (item_departure, item_dep_str)
-                )
-
-        origin_date_by_departure: dict[str, dict[str, date]] = {}
-        for train_id, departures in departures_by_train.items():
-            departures.sort(key=lambda pair: pair[0])
-            mapping: dict[str, date] = {}
-            run_origin = previous = departures[0][0]
-            for item_departure, item_dep_str in departures:
-                gap_seconds = (item_departure - previous).total_seconds()
-                if gap_seconds > STALE_PRIOR_RUN_THRESHOLD_SECONDS:
-                    run_origin = item_departure
-                mapping[item_dep_str] = run_origin.date()
-                previous = item_departure
-            origin_date_by_departure[train_id] = mapping
+        origin_date_by_departure, prior_run_departures = (
+            await self._build_schedule_date_maps(session, schedule_data)
+        )
 
         # Fallback only for items whose own SCHED_DEP_DATE is missing or
         # unparseable — _process_schedule_item skips or errors those before
@@ -204,6 +352,14 @@ class NJTScheduleCollector:
                 try:
                     item_train_id = item.get("TRAIN_ID")
                     item_dep_str = item.get("SCHED_DEP_DATE")
+                    if (
+                        item_train_id
+                        and item_dep_str
+                        and (item_train_id, item_dep_str) in prior_run_departures
+                    ):
+                        stats["skipped_prior_run"] += 1
+                        continue
+
                     run_origin_date = (
                         origin_date_by_departure.get(item_train_id, {}).get(
                             item_dep_str
