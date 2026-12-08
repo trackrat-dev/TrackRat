@@ -102,14 +102,13 @@ struct TrainV2: Identifiable, Codable {
         arrival?.code
     }
     
-    /// One line about the train's size and how full it is, e.g. "Beta: 10 cars ·
-    /// Few seats left · more room in the back"; nil when neither is known. The
-    /// web's formatCrowdingLine plus the "Beta:" label, since on iOS this is
-    /// opt-in (`AppState.showSeatEstimates`) until the data is stable.
+    /// One line about the train's size and how full it is, e.g. "10 cars · Few
+    /// seats left · more room in the back"; nil when neither is known. Mirrors
+    /// the web's formatCrowdingLine.
     var crowdingLine: String? {
         let cars = carCount.flatMap { $0 > 0 ? "\($0) \($0 == 1 ? "car" : "cars")" : nil }
         let parts = [cars, crowding?.summary].compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : "Beta: " + parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     // Track prediction data - now handled async in UI components

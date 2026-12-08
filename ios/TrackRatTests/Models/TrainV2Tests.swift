@@ -1995,22 +1995,22 @@ class TrainV2Tests: XCTestCase {
         var train = createTestTrainV2()
         train.carCount = 10
         train.crowding = fewSeats
-        XCTAssertEqual(train.crowdingLine, "Beta: 10 cars · Few seats left · more room in the back")
+        XCTAssertEqual(train.crowdingLine, "10 cars · Few seats left · more room in the back")
     }
 
     func testCrowdingLineShowsEitherPartAlone() {
         var train = createTestTrainV2()
         train.carCount = 8
-        XCTAssertEqual(train.crowdingLine, "Beta: 8 cars")
+        XCTAssertEqual(train.crowdingLine, "8 cars")
         train.carCount = nil
         train.crowding = fewSeats
-        XCTAssertEqual(train.crowdingLine, "Beta: Few seats left · more room in the back")
+        XCTAssertEqual(train.crowdingLine, "Few seats left · more room in the back")
     }
 
     func testCrowdingLineUsesSingularForOneCar() {
         var train = createTestTrainV2()
         train.carCount = 1
-        XCTAssertEqual(train.crowdingLine, "Beta: 1 car")
+        XCTAssertEqual(train.crowdingLine, "1 car")
     }
 
     func testCrowdingLineIsNilWhenNothingIsKnown() {
@@ -2027,7 +2027,7 @@ class TrainV2Tests: XCTestCase {
         )
         XCTAssertNil(train.crowdingLine)
         train.carCount = 8
-        XCTAssertEqual(train.crowdingLine, "Beta: 8 cars")
+        XCTAssertEqual(train.crowdingLine, "8 cars")
     }
 
     @MainActor
