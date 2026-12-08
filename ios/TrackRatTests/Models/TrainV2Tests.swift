@@ -2040,6 +2040,10 @@ class TrainV2Tests: XCTestCase {
         let fresh = AppState()
         print("🐀 seat estimates on a fresh install: \(fresh.showSeatEstimates)")
         XCTAssertFalse(fresh.showSeatEstimates, "Seat estimates are a beta: hidden until opted into")
+        XCTAssertNil(
+            defaults.object(forKey: "showSeatEstimates"),
+            "Launching must not store the default, or a later default change can't tell untouched from off"
+        )
 
         fresh.showSeatEstimates = true
         print("🐀 seat estimates after opting in, on relaunch: \(AppState().showSeatEstimates)")

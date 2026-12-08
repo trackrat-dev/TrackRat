@@ -423,3 +423,14 @@ class TestDiscoveryStoresTheCount:
         journey = await _discovered(db_session, njt_client, item)
         assert journey.observation_type == "OBSERVED"
         assert journey.crowding is None
+
+    async def test_count_is_kept_when_the_board_lists_no_stops(
+        self, db_session: AsyncSession, njt_client: NJTransitClient
+    ) -> None:
+        # The fuzzy-match and new-train paths mark the row fresh with or
+        # without STOPS, so the count must not depend on them.
+        item = _board_item("5150", self.departure, self.counted_at)
+        del item["STOPS"]
+
+        journey = await _discovered(db_session, njt_client, item)
+        assert journey.crowding == self.expected

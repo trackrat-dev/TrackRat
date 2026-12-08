@@ -523,8 +523,7 @@ struct CombinedDetailsCard: View {
                 }
 
                 // Train length and how full it is, with when a live reading was taken
-                if appState.showSeatEstimates, !train.isCompleted,
-                   train.calculateStatus(fromStationCode: appState.departureStationCode ?? "") != .cancelled,
+                if appState.showSeatEstimates, !train.isCancelled, !train.isCompleted,
                    let crowdingLine = train.crowdingLine {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "person.3.fill")

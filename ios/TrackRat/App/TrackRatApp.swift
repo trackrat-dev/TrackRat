@@ -1026,7 +1026,12 @@ final class AppState: ObservableObject {
 
         // Load beta features
         showDepartureOdds = UserDefaults.standard.bool(forKey: "showDepartureOdds")
-        showSeatEstimates = UserDefaults.standard.bool(forKey: "showSeatEstimates")
+        // Assigned only when opted in: assigning the default would write it
+        // back, and a later change of default could no longer tell "never
+        // touched" from "turned off" (what enableSegmentTap needed a fix for).
+        if UserDefaults.standard.bool(forKey: "showSeatEstimates") {
+            showSeatEstimates = true
+        }
         // Migration: previous bug stored false for users who never toggled this setting
         if !UserDefaults.standard.bool(forKey: "enableSegmentTap_defaultFixed") {
             UserDefaults.standard.set(true, forKey: "enableSegmentTap")

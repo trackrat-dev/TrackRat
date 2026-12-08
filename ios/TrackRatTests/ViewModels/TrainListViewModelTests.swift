@@ -26,14 +26,53 @@ class TrainListViewModelTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Auto-Refresh Cadence
+    // MARK: - Follow-Up Refresh
 
-    func testFirstAutoRefreshComesSoonThenSettlesToThePollInterval() {
-        let first = TrainListViewModel.autoRefreshDelay(isFirst: true)
-        let later = TrainListViewModel.autoRefreshDelay(isFirst: false)
-        print("🐀 auto-refresh delays: first=\(first) later=\(later)")
-        XCTAssertEqual(first, .seconds(5), "The first refresh picks up what the backend's own board refresh brought in")
-        XCTAssertEqual(later, .seconds(30), "After that the list polls at the normal rate")
+    private func makeTrip(dataSources: [String]) -> TripOption {
+        let start = Date().addingTimeInterval(600)
+        let legs = dataSources.enumerated().map { index, dataSource in
+            TripLeg(
+                trainId: "T\(index)",
+                journeyDate: Date(),
+                line: LineInfo(code: "L\(index)", name: "Line \(index)", color: "#FF0000"),
+                dataSource: dataSource,
+                destination: "Destination",
+                boarding: StationTiming(code: "A\(index)", name: "Board \(index)",
+                                        scheduledTime: start, updatedTime: nil, actualTime: nil, track: nil),
+                alighting: StationTiming(code: "B\(index)", name: "Alight \(index)",
+                                         scheduledTime: start.addingTimeInterval(1800),
+                                         updatedTime: nil, actualTime: nil, track: nil),
+                observationType: nil,
+                isCancelled: false,
+                trainPosition: nil
+            )
+        }
+        return TripOption(
+            legs: legs, transfers: [],
+            departureTime: start, arrivalTime: start.addingTimeInterval(1800),
+            totalDurationMinutes: 30, isDirect: legs.count == 1
+        )
+    }
+
+    func testFollowUpRefreshIsOnlyForListsShowingNJT() throws {
+        XCTAssertNil(viewModel.followUpRefreshDelay, "An empty list has nothing to re-fetch early")
+
+        viewModel.trains = [try XCTUnwrap(makeTrip(dataSources: ["LIRR"]).asTrainV2())]
+        print("🐀 LIRR list follow-up: \(String(describing: viewModel.followUpRefreshDelay))")
+        XCTAssertNil(viewModel.followUpRefreshDelay, "Only NJT refreshes its board behind the response")
+
+        viewModel.trains.append(try XCTUnwrap(makeTrip(dataSources: ["NJT"]).asTrainV2()))
+        print("🐀 LIRR + NJT list follow-up: \(String(describing: viewModel.followUpRefreshDelay))")
+        XCTAssertEqual(viewModel.followUpRefreshDelay, .seconds(5))
+    }
+
+    func testFollowUpRefreshCoversAnNJTLegOfATransferTrip() {
+        viewModel.transferTrips = [makeTrip(dataSources: ["PATH", "SUBWAY"])]
+        XCTAssertNil(viewModel.followUpRefreshDelay)
+
+        viewModel.transferTrips = [makeTrip(dataSources: ["PATH", "NJT"])]
+        print("🐀 PATH → NJT transfer follow-up: \(String(describing: viewModel.followUpRefreshDelay))")
+        XCTAssertEqual(viewModel.followUpRefreshDelay, .seconds(5))
     }
 
     // MARK: - Loading States Tests

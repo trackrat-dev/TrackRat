@@ -277,15 +277,19 @@ struct TrainListView: View {
                 date: selectedDate,
                 selectedSystems: effectiveSystems
             )
+            // One early re-fetch for today's NJT boards, timed from the load's
+            // own response rather than from when the view appeared.
+            guard !isFutureDate, let delay = viewModel.followUpRefreshDelay else { return }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await viewModel.refreshTrains(date: selectedDate, selectedSystems: effectiveSystems)
         }
         .task(id: isViewVisible) {
             // Auto-refresh task that cancels automatically when view disappears
             // Only auto-refresh for today (real-time data)
             guard isViewVisible, !isFutureDate else { return }
-            var isFirstRefresh = true
             while !Task.isCancelled {
-                try? await Task.sleep(for: TrainListViewModel.autoRefreshDelay(isFirst: isFirstRefresh))
-                isFirstRefresh = false
+                try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, isViewVisible, !isFutureDate else { break }
                 await viewModel.refreshTrains(date: selectedDate, selectedSystems: effectiveSystems)
             }
@@ -532,12 +536,15 @@ class TrainListViewModel: ObservableObject {
     private var currentDestination: String?
     private var currentFromStationCode: String?
 
-    /// How long the list waits before each auto-refresh. The first wait is
-    /// short because the backend answers a search before its own refresh of
-    /// the station board lands, so what that refresh brought in (crowding,
-    /// tracks, newly observed trains) only reaches the list on the next fetch.
-    nonisolated static func autoRefreshDelay(isFirst: Bool) -> Duration {
-        .seconds(isFirst ? 5 : 30)
+    /// How long after a load to re-fetch once more, or nil when the list needs
+    /// no early re-fetch. Only NJT gets one: the backend answers an NJT search
+    /// before its own refresh of the station board lands, so what that refresh
+    /// brought in (crowding, tracks, newly observed trains) would otherwise
+    /// wait for the next 30-second poll. No other system refreshes that way.
+    var followUpRefreshDelay: Duration? {
+        let showsNJT = trains.contains { $0.dataSource == "NJT" }
+            || transferTrips.contains { $0.legs.contains { $0.dataSource == "NJT" } }
+        return showsNJT ? .seconds(5) : nil
     }
 
     // MARK: - Express Train Identification
