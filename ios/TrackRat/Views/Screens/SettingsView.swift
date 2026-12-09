@@ -248,20 +248,43 @@ struct SettingsSection: View {
     }
 
     private var seatEstimatesRow: some View {
+        toggleSettingRow(
+            icon: "person.3.fill",
+            title: "Show Seat Estimates",
+            subtitle: "Experimental: Car counts and crowding when available.",
+            isOn: $appState.showSeatEstimates
+        )
+    }
+
+    private var departureOddsRow: some View {
+        toggleSettingRow(
+            icon: "chart.bar.fill",
+            title: "Show Departure Odds",
+            subtitle: "Experimental: On-time and delay odds on train details.",
+            isOn: $appState.showDepartureOdds
+        )
+    }
+
+    private func toggleSettingRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>
+    ) -> some View {
         HStack(spacing: 16) {
-            Image(systemName: "person.3.fill")
+            Image(systemName: icon)
                 .resizable()
                 .scaledToFit()
                 .foregroundColor(.orange)
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Show Seat Estimates")
+                Text(title)
                     .font(.headline)
                     .fontWeight(.medium)
                     .foregroundColor(.white)
 
-                Text("Shows how many cars a train has and how full it is, where the railroad reports it.")
+                Text(subtitle)
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.6))
                     .multilineTextAlignment(.leading)
@@ -269,7 +292,7 @@ struct SettingsSection: View {
 
             Spacer()
 
-            Toggle("Show Seat Estimates", isOn: $appState.showSeatEstimates)
+            Toggle(title, isOn: isOn)
                 .labelsHidden()
                 .tint(.orange)
         }
@@ -683,8 +706,9 @@ struct SettingsSection: View {
             // refusal can only be undone in the iOS Settings app.
             locationRow
 
-            // Car counts and crowding stay hidden until the rider opts in
+            // Experimental toggles stay hidden until the rider opts in
             seatEstimatesRow
+            departureOddsRow
 
             // Report an Issue
             Button {
