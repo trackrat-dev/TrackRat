@@ -255,7 +255,7 @@ struct SettingsSection: View {
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Beta: Show Seat Estimates")
+                Text("Show Seat Estimates")
                     .font(.headline)
                     .fontWeight(.medium)
                     .foregroundColor(.white)
@@ -268,7 +268,7 @@ struct SettingsSection: View {
 
             Spacer()
 
-            Toggle("Beta: Show Seat Estimates", isOn: $appState.showSeatEstimates)
+            Toggle("Show Seat Estimates", isOn: $appState.showSeatEstimates)
                 .labelsHidden()
                 .tint(.orange)
         }
