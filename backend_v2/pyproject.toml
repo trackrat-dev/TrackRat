@@ -24,7 +24,7 @@ asyncpg = ">=0.31,<0.33"
 psycopg2-binary = "^2.9.11"  # For Alembic migrations (sync driver)
 
 # HTTP Client
-httpx = {extras = ["http2"], version = "^0.28.1"}
+httpx = {extras = ["http2"], version = ">=0.28.1,<0.30.0"}
 
 # GTFS Realtime (for LIRR)
 gtfs-realtime-bindings = ">=2,<4"
