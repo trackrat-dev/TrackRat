@@ -864,34 +864,63 @@ final class APIService: ObservableObject {
     
     // MARK: - Live Activity Token Registration (V2)
     
-    func registerLiveActivityToken(pushToken: String, activityId: String, trainNumber: String, originCode: String, destinationCode: String, dataSource: String? = nil) async throws {
+    /// Body of `POST /v2/live-activities/register`.
+    struct LiveActivityRegisterRequest: Encodable {
+        let push_token: String
+        let activity_id: String
+        let train_number: String
+        let origin_code: String
+        let destination_code: String
+        /// Disambiguates trains that share an ID across transit systems.
+        let data_source: String?
+        /// The run being followed, as its ET service day ("yyyy-MM-dd"). Overnight
+        /// runs are dated by their own departure, so at 23:45 the train number alone
+        /// names this morning's completed run instead of tonight's (issue #2046).
+        /// Omitted when unknown; the backend then falls back to its date window.
+        let journey_date: String?
+
+        init(pushToken: String, activityId: String, trainNumber: String, originCode: String, destinationCode: String, dataSource: String?, journeyDate: Date?) {
+            push_token = pushToken
+            activity_id = activityId
+            train_number = trainNumber
+            origin_code = originCode
+            destination_code = destinationCode
+            data_source = (dataSource?.isEmpty ?? true) ? nil : dataSource
+            journey_date = journeyDate.map { DateFormatter.easternDay.string(from: $0) }
+        }
+
+        init(pushToken: String, activityId: String, train: TrainV2, originCode: String, destinationCode: String) {
+            self.init(
+                pushToken: pushToken,
+                activityId: activityId,
+                trainNumber: train.trainId,
+                originCode: originCode,
+                destinationCode: destinationCode,
+                dataSource: train.dataSource,
+                journeyDate: train.journeyDate
+            )
+        }
+
+        init(pushToken: String, activityId: String, attributes: TrainActivityAttributes) {
+            self.init(
+                pushToken: pushToken,
+                activityId: activityId,
+                trainNumber: attributes.trainId,
+                originCode: attributes.originStationCode,
+                destinationCode: attributes.destinationStationCode,
+                dataSource: attributes.dataSource,
+                journeyDate: attributes.journeyDate
+            )
+        }
+    }
+
+    func registerLiveActivityToken(_ body: LiveActivityRegisterRequest) async throws {
         // Create V2 endpoint
         let endpoint = "/v2/live-activities/register"
         guard let url = URL(string: "\(baseURL)\(endpoint)") else {
             throw APIError.invalidURL
         }
 
-        // Create request body matching new backend.
-        // data_source disambiguates trains that share an ID across transit systems.
-        struct RegisterRequest: Encodable {
-            let push_token: String
-            let activity_id: String
-            let train_number: String
-            let origin_code: String
-            let destination_code: String
-            let data_source: String?
-        }
-
-        let normalizedDataSource = (dataSource?.isEmpty ?? true) ? nil : dataSource
-        let body = RegisterRequest(
-            push_token: pushToken,
-            activity_id: activityId,
-            train_number: trainNumber,
-            origin_code: originCode,
-            destination_code: destinationCode,
-            data_source: normalizedDataSource
-        )
-        
         // Create request
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -902,15 +931,15 @@ final class APIService: ObservableObject {
         
         #if DEBUG
         print("📱 Registering Live Activity token (V2):")
-        print("  Token: \(pushToken.prefix(10))...")
-        print("  Train: \(trainNumber)")
-        print("  Route: \(originCode) → \(destinationCode)")
+        print("  Token: \(body.push_token.prefix(10))...")
+        print("  Train: \(body.train_number) on \(body.journey_date ?? "unknown date")")
+        print("  Route: \(body.origin_code) → \(body.destination_code)")
         #endif
         
         let (_, response) = try await session.data(for: request)
         try validate(response)
 
-        print("✅ Live Activity token registered for train \(trainNumber)")
+        print("✅ Live Activity token registered for train \(body.train_number)")
     }
     
     func unregisterLiveActivityToken(pushToken: String) async throws {
@@ -1107,7 +1136,9 @@ final class APIService: ObservableObject {
             cancellationReason: departure.cancellationReason,
             isCompleted: false, // Departures are never completed at search time
             dataSource: departure.dataSource,
-            stops: nil
+            stops: nil,
+            carCount: departure.carCount,
+            crowding: departure.crowding
         )
     }
 
@@ -1147,7 +1178,9 @@ final class APIService: ObservableObject {
                         atStationCode: $0.atStationCode,
                         nextStationCode: $0.nextStationCode
                     )
-                }
+                },
+                carCount: leg.carCount,
+                crowding: leg.crowding
             )
         }
 
@@ -1299,7 +1332,9 @@ final class APIService: ObservableObject {
             isCompleted: details.isCompleted,
             dataSource: details.dataSource,
             stops: stops,
-            trackPrediction: trackPrediction
+            trackPrediction: trackPrediction,
+            carCount: details.carCount,
+            crowding: details.crowding
         )
     }
 

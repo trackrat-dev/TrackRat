@@ -277,4 +277,87 @@ describe('ServiceAlertBanner', () => {
 
     expect(lineCodes).toEqual(['MA', 'Ma', 'BE']);
   });
+
+  it('keeps LIRR alerts with numeric GTFS affected_route_ids when passed a TrackRat line code', async () => {
+    // LIRR trains/topology use "LIRR-PW" while MTA alerts use numeric route_id "9" (#2097).
+    mockAlerts([
+      makeAlert({
+        alert_id: 'lirr-9',
+        data_source: 'LIRR',
+        alert_type: 'planned_work',
+        affected_route_ids: ['9'],
+        header_text: 'Port Washington Branch weekend track work',
+      }),
+    ]);
+
+    render(<ServiceAlertBanner dataSource="LIRR" routeIds={['LIRR-PW']} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /show service alerts \(1\)/i }));
+    expect(await screen.findByText('Port Washington Branch weekend track work')).toBeInTheDocument();
+  });
+
+  it('keeps MNR alerts with numeric GTFS affected_route_ids when passed a TrackRat line code', async () => {
+    // MNR trains/topology use "MNR-HUD" while MTA alerts use numeric route_id "1" (#2097).
+    mockAlerts([
+      makeAlert({
+        alert_id: 'mnr-1',
+        data_source: 'MNR',
+        affected_route_ids: ['1'],
+        header_text: 'Hudson Line delays near Yonkers',
+      }),
+    ]);
+
+    render(<ServiceAlertBanner dataSource="MNR" routeIds={['MNR-HUD']} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /show service alerts \(1\)/i }));
+    expect(await screen.findByText('Hudson Line delays near Yonkers')).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      system: 'SEPTA_RR',
+      routeIds: ['SEPTA-TRE'],
+      matchingId: 'SEPTA-TRE',
+      siblingId: 'SEPTA-PAO',
+      matchingHeader: 'Trenton Line delays',
+      siblingHeader: 'Paoli/Thorndale Line delays',
+    },
+    {
+      system: 'SEPTA_METRO',
+      routeIds: ['SEPTA-L1'],
+      matchingId: 'SEPTA-L1',
+      siblingId: 'SEPTA-M1',
+      matchingHeader: 'Market-Frankford Line delays',
+      siblingHeader: 'Norristown High Speed Line delays',
+    },
+    {
+      system: 'SUBWAY',
+      routeIds: ['A'],
+      matchingId: 'A',
+      siblingId: '1',
+      matchingHeader: 'A train signal problems',
+      siblingHeader: '1 train delays',
+    },
+  ])('scopes $system alerts by line code while keeping system-wide alerts', async ({
+    system,
+    routeIds,
+    matchingId,
+    siblingId,
+    matchingHeader,
+    siblingHeader,
+  }) => {
+    mockAlerts([
+      makeAlert({ alert_id: 'match', data_source: system, affected_route_ids: [matchingId], header_text: matchingHeader }),
+      makeAlert({ alert_id: 'other', data_source: system, affected_route_ids: [siblingId], header_text: siblingHeader }),
+      makeAlert({ alert_id: 'wide', data_source: system, affected_route_ids: [], header_text: `${system} systemwide notice` }),
+    ]);
+
+    render(<ServiceAlertBanner dataSource={system} routeIds={routeIds} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /show service alerts \(2\)/i }));
+
+    expect(await screen.findByText(matchingHeader)).toBeInTheDocument();
+    expect(screen.getByText(`${system} systemwide notice`)).toBeInTheDocument();
+    expect(screen.queryByText(siblingHeader)).not.toBeInTheDocument();
+  });
 });

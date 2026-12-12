@@ -12,6 +12,7 @@ import httpx
 from google.transit import gtfs_realtime_pb2
 from pydantic import BaseModel
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.config.stations import (
     MBTA_GTFS_RT_FEED_URL,
     MBTA_GTFS_STOP_TO_INTERNAL_MAP,
@@ -214,21 +215,21 @@ class MBTAClient:
                 status_code=e.response.status_code,
                 error=str(e),
             )
-            return self._cache or []
+            raise FeedFetchError(f"MBTA feed HTTP {e.response.status_code}: {e}") from e
         except httpx.HTTPError as e:
             logger.error(
                 "mbta_feed_network_error",
                 error=str(e),
                 error_type=type(e).__name__,
             )
-            return self._cache or []
+            raise FeedFetchError(f"MBTA feed network error: {e}") from e
         except Exception as e:
             logger.error(
                 "mbta_feed_parse_error",
                 error=str(e),
                 error_type=type(e).__name__,
             )
-            return self._cache or []
+            raise FeedFetchError(f"MBTA feed parse error: {e}") from e
 
     async def get_station_arrivals(self, station_code: str) -> list[MbtaArrival]:
         """Get arrivals for a specific station."""

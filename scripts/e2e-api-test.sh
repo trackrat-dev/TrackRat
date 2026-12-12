@@ -31,11 +31,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 API="$BASE/api/v2"
-TODAY=$(date +%Y-%m-%d)
-DOW=$(date +%u)  # 1=Monday .. 7=Sunday
+# Backend schedules run on Eastern time regardless of where this script runs
+# (CI containers are UTC). Day-of-week must be Eastern too: from 19:00 ET the
+# UTC date has already rolled over, so Sunday evening would read as Monday and
+# test weekday-only routes that have no service (issue #1998).
+et_date() { TZ=America/New_York date "$@"; }
+TODAY=$(et_date +%Y-%m-%d)
+DOW=$(et_date +%u)  # 1=Monday .. 7=Sunday
 IS_WEEKEND=false
 [[ "$DOW" -ge 6 ]] && IS_WEEKEND=true
-DOW_NAME=$(date +%A)
+DOW_NAME=$(et_date +%A)
 PASS=0
 FAIL=0
 WARN=0
@@ -53,23 +58,47 @@ NC='\033[0m'
 
 FAILED_ROUTES=()
 SLOW_THRESHOLD=5  # seconds
-# Hour (ET) from which an all-OBSERVED Amtrak board stops being suspicious.
-# The 00:45 ET job (scheduler.generate_amtrak_schedules) creates SCHEDULED
+# Hour (ET) from which an all-OBSERVED NJT or Amtrak board stops being
+# suspicious. For Amtrak: the 00:45 ET job (scheduler.generate_amtrak_schedules) creates SCHEDULED
 # rows for both today AND tomorrow, so next-day rows exist in the DB all day —
 # but the departures endpoint serves a 26-hour window from today's midnight
 # ET, so only next-day departures before 02:00 ET can appear, and Amtrak runs
 # none then on these routes. Amtrak's last departures run to roughly 23:30 and
 # are discovered ~an hour ahead, so the day's visible SCHEDULED records are
-# exhausted well before midnight.
-AMTRAK_SCHEDULE_QUIET_FROM_HOUR=20
+# exhausted well before midnight. NJT shares the gate, but only on pairs with
+# no departure before 02:00 ET tomorrow (see the 0-SCHEDULED check, #2003).
+SCHEDULE_QUIET_FROM_HOUR=20
 
-# Backend schedules run on Eastern time regardless of where this script runs.
+# How far /trains/recent-departures looks back (its maximum) when a route's
+# board is empty: trains that already ran mean the service day is over, not
+# that the route is dark (issue #2003).
+RAN_RECENTLY_WINDOW_MINUTES=240
+
 # Sampled at each check site rather than once at startup: a full run makes
 # hundreds of curls and takes 20-40+ minutes, so a start-time snapshot drifts
 # across the very boundaries these checks key on (a 00:35 start reaching the
 # subway trip pairs at 01:10 would FAIL instead of WARNing as overnight; same
 # skew at the 06:00 boundary and the Amtrak evening gate).
-current_et_hour() { TZ=America/New_York date +%-H; }
+current_et_hour() { et_date +%-H; }
+
+# Departures in a departures-response FILE that leave on DATE (YYYY-MM-DD)
+# before HOUR:00, both in ET. A next-day board's 24:xx GTFS trips fall on the
+# day after DATE, so they are not counted.
+count_departures_before_et_hour() {
+  python3 -c "
+import json, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+path, day, hour = sys.argv[1], sys.argv[2], int(sys.argv[3])
+et = ZoneInfo('America/New_York')
+times = [
+    datetime.fromisoformat(d['departure']['scheduled_time']).astimezone(et)
+    for d in json.load(open(path))['departures']
+    if d['departure'].get('scheduled_time')
+]
+print(sum(1 for t in times if t.date().isoformat() == day and t.hour < hour))
+" "$1" "$2" "$3"
+}
 
 pass() { printf "  ${GREEN}PASS${NC} %s\n" "$1"; PASS=$((PASS + 1)); }
 fail() { printf "  ${RED}FAIL${NC} %s\n" "$1"; FAIL=$((FAIL + 1)); }
@@ -108,6 +137,27 @@ check_timing() {
   t=$(cat "$TMPDIR/last_time.txt" 2>/dev/null) || t="0"
   if [[ -n "$t" ]] && awk "BEGIN{exit !($t > $SLOW_THRESHOLD)}" 2>/dev/null; then
     printf "  ${YELLOW}SLOW${NC} %.1fs (threshold: ${SLOW_THRESHOLD}s)\n" "$t"
+  fi
+}
+
+# True unless the backend's own GTFS timetable has no trips on this pair today.
+# A failed lookup counts as service, so an outage can't hide behind a skip.
+# Usage: has_timetable_today from to source [lines]
+has_timetable_today() {
+  [[ "$(api "$API/trains/departures?from=$1&to=$2&date=$TODAY&schedule_only=true&limit=1&data_sources=$3&lines=${4:-}")" != "200" ]] ||
+    [[ "$(jq '.departures | length' "$TMPDIR/resp.json")" -gt 0 ]]
+}
+
+# Why a weekday-only pair has no service today; returns 1 when it has service.
+# Weekends come from the clock, weekday holidays from the timetable (#2017).
+# Usage: weekday_service_gap from to source [lines]
+weekday_service_gap() {
+  if [[ "$IS_WEEKEND" == "true" ]]; then
+    echo "today is $DOW_NAME"
+  elif ! has_timetable_today "$@"; then
+    echo "no timetabled trips today"
+  else
+    return 1
   fi
 }
 
@@ -170,7 +220,7 @@ station_system() {
 # empty board can be checked against the agency's own explanation rather than
 # guessed at from the clock.
 #
-# Indexed once here as `SOURCE<TAB>ROUTE_ID<TAB>headline<TAB>suspended`,
+# Indexed once here as `SOURCE<TAB>ROUTE_ID<TAB>headline<TAB>suspended<TAB>closed_stops`,
 # filtered to planned_work active at this moment. Alerts are advisory for this
 # suite — if the endpoint is unreachable the file is empty and every check keeps
 # its original strictness.
@@ -185,6 +235,18 @@ station_system() {
 # ("No [4] between … No [6] between …"), and later clauses fall past the cut.
 # The bracketed id must be the row's own, so the [6] row is judged by its own
 # clause, not the [4] one (issue #1884).
+#
+# `closed_stops` lists the stations a subway "no [7] at <stop>" alert closes to
+# that row's own line, as space-separated TrackRat codes, and is empty for every
+# other row. It comes from the alert's `affected_stop_ids`, never from the
+# station name in the text. TrackRat subway codes are "S" + the GTFS parent
+# stop id (config/stations/subway.py), and MTA names stations by parent id.
+# The API lists an alert's stops without saying which line each belongs to, so
+# an alert closing stations to two lines fills neither row: a miss keeps the
+# check strict, while a wrong attribution would hide a real empty search.
+# One station closure never excuses a line. It only lets a transfer pair whose
+# own origin or destination is closed count that line as down for the pair
+# (required_legs_note, issue #2008).
 echo -e "${BOLD}Service alerts...${NC}"
 : > "$TMPDIR/planned_work.tsv"
 if curl -s -f --max-time 20 -o "$TMPDIR/alerts.json" "$API/alerts/service" 2>/dev/null; then
@@ -214,13 +276,20 @@ for alert in alerts:
     if alert.get("alert_type") != "planned_work" or not active(alert):
         continue
     text = " ".join((alert.get("header_text") or "").split())
+    closure_lines = set(re.findall(r"\bno \[(\w+)\] at\b", text, re.IGNORECASE))
     for route_id in alert.get("affected_route_ids") or []:
         line = re.escape(f"[{route_id}]")
         suspended = re.search(
             rf"\bno {line} between|{line} (?:is|are) suspended", text, re.IGNORECASE
         )
+        closed_stops = ""
+        if alert.get("data_source") == "SUBWAY" and closure_lines == {route_id}:
+            closed_stops = " ".join(
+                f"S{stop_id}" for stop_id in alert.get("affected_stop_ids") or []
+            )
         rows.append(
-            f"{alert.get('data_source', '')}\t{route_id}\t{text[:120]}\t{int(bool(suspended))}"
+            f"{alert.get('data_source', '')}\t{route_id}\t{text[:120]}"
+            f"\t{int(bool(suspended))}\t{closed_stops}"
         )
 
 with open(sys.argv[2], "w") as out:
@@ -238,12 +307,17 @@ echo ""
 # means "advisory", not "closure" — a months-old line-scoped notice (fare
 # change, schedule pamphlet) would otherwise permanently excuse a dark NEC or
 # NJCL board. NJT rows therefore get an extra gate: the headline itself must
-# look closure-shaped. Other sources keep the alert_type contract as designed
-# (MTA's lmm:planned_work: entity ids are genuinely planned service changes).
-# Matches the NJT planned-work sample in the collector's own tests
-# (tests/unit/collectors/test_service_alerts.py: "Service suspended between
-# A and B." — caught by "suspend").
-NJT_CLOSURE_RE='suspend|no (rail |train )?service|bus(es)? (will )?(replace|substitut)|shuttle|not operat|closed|cancel'
+# look closure-shaped. LIRR and MNR rows get the same gate for a related
+# reason: MTA's railroad feeds tag system-wide notices as planned work against
+# every route id at once ("Alcohol is not allowed on LIRR trains…", "LIRR trains
+# run on a weekend schedule on Thanksgiving Day"), which would excuse every LIRR
+# or MNR pair while one was in force (issue #1994). Subway keeps the alert_type
+# contract as designed. Matches the NJT planned-work sample in the collector's
+# own tests (tests/unit/collectors/test_service_alerts.py: "Service suspended
+# between A and B." — caught by "suspend") and MTA's bus-substitution wording
+# ("Buses replace trains between Bridgeport and Waterbury").
+CLOSURE_GATED_SOURCES='^(NJT|LIRR|MNR)$'
+CLOSURE_HEADLINE_RE='suspend|no (rail |train )?service|bus(es)? (will )?(replace|substitut)|shuttle|not operat|closed|cancel'
 
 # Echo a planned-work headline when EVERY line serving a pair has active work.
 # Usage: planned_work_note <data_source> <comma-separated line codes>
@@ -256,15 +330,23 @@ NJT_CLOSURE_RE='suspend|no (rail |train )?service|bus(es)? (will )?(replace|subs
 # many-line pairs deliberately leave the field empty.
 #
 # Pass `suspended` as a third argument to count only rows the indexer
-# classified as a suspension of that line (see required_legs_note).
+# classified as a suspension of that line (see required_legs_note). A fourth
+# argument, the pair's space-separated endpoint codes, also counts a row that
+# closes one of those stations to that line.
 planned_work_note() {
-  local source="$1" lines="$2" only_suspended="${3:-}" line note first=""
+  local source="$1" lines="$2" only_suspended="${3:-}" endpoints="${4:-}" line note first=""
   [[ -z "$lines" || ! -s "$TMPDIR/planned_work.tsv" ]] && return 1
   local IFS=,
   for line in $lines; do
-    note=$(awk -F'\t' -v s="$source" -v l="$line" -v njt_re="$NJT_CLOSURE_RE" \
-      -v susp="$only_suspended" \
-      '$1 == s && $2 == l && (s != "NJT" || tolower($3) ~ njt_re) && (susp == "" || $4 == "1") { print $3; exit }' \
+    note=$(awk -F'\t' -v s="$source" -v l="$line" -v gated="$CLOSURE_GATED_SOURCES" \
+      -v closure_re="$CLOSURE_HEADLINE_RE" -v susp="$only_suspended" -v ends="$endpoints" '
+      function closes_endpoint(   n, i, e) {
+        n = split(ends, e, " ")
+        for (i = 1; i <= n; i++) if (index(" " $5 " ", " " e[i] " ")) return 1
+        return 0
+      }
+      $1 == s && $2 == l && (s !~ gated || tolower($3) ~ closure_re) &&
+        (susp == "" || $4 == "1" || closes_endpoint()) { print $3; exit }' \
       "$TMPDIR/planned_work.tsv")
     [[ -z "$note" ]] && return 1
     [[ -z "$first" ]] && first="$note"
@@ -274,26 +356,32 @@ planned_work_note() {
 
 # Echo a suspension headline when ANY required leg of a transfer itinerary has
 # EVERY one of its lines suspended.
-# Usage: required_legs_note <data_source> <leg groups>
+# Usage: required_legs_note <data_source> <leg groups> [endpoints]
 #   leg groups: ';'-separated legs, each the ','-separated lines that can serve
 #               it — "L;4,5" is "the L, then the 4 or the 5".
+#   endpoints:  the pair's origin and destination codes ("S701 SR01").
 #
 # A transfer trip is legitimately empty when one leg it cannot avoid is closed,
 # so legs are any-of. Within a leg, every alternative must be down: Coney Island
 # is reached by the D, F, N and Q, and a Q suspension alone still leaves three
 # ways in. Only suspensions count (planned_work_note's `suspended` mode) — an
 # any-planned-work rule would have excused nearly every transfer pair on
-# 2026-10-11 (issue #1884). Two deliberate limits:
+# 2026-10-11 (issue #1884). One exception: a line closed at the pair's own
+# origin or destination counts as down for that leg ("no [7] at Flushing-Main
+# St" empties Flushing↔Astoria, since only the 7 reaches Flushing). A closure
+# of any other station never does. Legs are not tied to a particular endpoint,
+# since the reverse search reuses the same groups (issue #2008). Two deliberate
+# limits:
 #   - Segment-blind, like the `lines` rule: a suspension anywhere on the L
 #     excuses every L leg. `--coverage --fail-empty` is the backstop.
 #   - Groups describe the lines trip search routes the pair over today, read
 #     from live responses. If it gains transfer points, they can go stale.
 required_legs_note() {
-  local source="$1" legs="$2" leg
+  local source="$1" legs="$2" endpoints="${3:-}" leg
   [[ -z "$legs" ]] && return 1
   local IFS=';'
   for leg in $legs; do
-    planned_work_note "$source" "$leg" suspended && return 0
+    planned_work_note "$source" "$leg" suspended "$endpoints" && return 0
   done
   return 1
 }
@@ -380,7 +468,9 @@ echo ""
 # --- Routes ---
 # Format: "label|from|to|data_source|ml_station|flags|lines"
 #   ml_station: station code for ML prediction tests (empty if none)
-#   flags:  w = weekday-only (skip on weekends)
+#   flags:  w = weekday-only (skip on weekends and on days the backend's
+#               timetable has no trips on the pair, e.g. holidays, along with
+#               any trip search over the same pair; see weekday_service_gap)
 #           s = schedule-only data source (skip OBSERVED check)
 #   lines:  comma-separated line codes serving this pair, as they appear in
 #           service alerts' `affected_route_ids`. Used only to explain an empty
@@ -394,12 +484,14 @@ echo ""
 #           which alerts never use. Since every listed code must have an alert,
 #           one stray alias would make the pair permanently inexcusable.
 #
-#           Deliberately empty in three cases, because a wrong or over-broad
+#           LIRR / MNR alerts carry numeric GTFS route ids (`LIRR|9` is the
+#           Port Washington Branch), not route_topology's `LIRR-PW`, so their
+#           rows list those ids: every route serving the pair, translated by
+#           LIRR_ROUTES / MNR_ROUTES. tests/unit/test_e2e_route_list.py pins
+#           each row to exactly that set (issue #1994).
+#
+#           Deliberately empty in two cases, because a wrong or over-broad
 #           value here silently suppresses real outages:
-#             - LIRR / MNR: MTA publishes numeric GTFS route ids in alerts
-#               (`LIRR|10`, `MNR|2`) which do not match route_topology's
-#               `LIRR-BB` / `MNR-HUD` codes. There is no mapping to key on, so
-#               these are left unset rather than guessed.
 #             - Pairs served by many lines (SEPTA RR through Center City runs
 #               13). Planned work on one branch is no reason to excuse the whole
 #               trunk being empty.
@@ -410,6 +502,8 @@ echo ""
 #               disabled in committed config); SEPTA's alert remapper likewise
 #               emits only "elevator"/"alert", so SEPTA_RR / SEPTA_METRO codes
 #               here could never fire.
+#           MNR New Haven (GCT->MSTM) is a trunk of four routes (New Haven plus
+#           the New Canaan, Danbury and Waterbury branches), so it stays empty.
 
 ROUTES=(
   # NJ Transit - high frequency, reliable all-week
@@ -441,18 +535,18 @@ ROUTES=(
   "PATH mid:GRV->WTC|PGR|PWC|PATH||"
   "PATH mid:NPT->33rd|PNP|P33|PATH||"
   # LIRR - high frequency
-  "LIRR Babylon|JAM|BTA|LIRR|JAM|"
-  "LIRR Ronkonkoma|JAM|RON|LIRR|JAM|"
-  "LIRR Port Washington|NY|PWS|LIRR||"
-  "LIRR Long Beach|JAM|LBH|LIRR|JAM|"
+  "LIRR Babylon|JAM|BTA|LIRR|JAM||1,5"
+  "LIRR Ronkonkoma|JAM|RON|LIRR|JAM||4,13"
+  "LIRR Port Washington|NY|PWS|LIRR|||9"
+  "LIRR Long Beach|JAM|LBH|LIRR|JAM||6"
   # LIRR - weekday-only (limited weekend branch service)
-  "LIRR Hempstead|JAM|LHEM|LIRR|JAM|w"
+  "LIRR Hempstead|JAM|LHEM|LIRR|JAM|w|2"
   # Metro-North
-  "MNR Hudson|GCT|MPOK|MNR|GCT|"
-  "MNR Harlem|GCT|MWPL|MNR|GCT|"
+  "MNR Hudson|GCT|MPOK|MNR|GCT||1"
+  "MNR Harlem|GCT|MWPL|MNR|GCT||2"
   "MNR New Haven|GCT|MSTM|MNR|GCT|"
-  "MNR New Haven Main|GCT|MNHV|MNR|GCT|"
-  "MNR Hudson Short|GCT|MCRH|MNR|GCT|"
+  "MNR New Haven Main|GCT|MNHV|MNR|GCT||3"
+  "MNR Hudson Short|GCT|MCRH|MNR|GCT||1"
   # Subway
   "Subway 1|S101|S142|SUBWAY|||1"
   "Subway A|SA55|SA24|SUBWAY|||A,C"
@@ -467,7 +561,7 @@ ROUTES=(
   # SEPTA Regional Rail — Center City pairs (all lines pass 30th St/Suburban).
   # No `lines` values for SEPTA: its alert remapper only ever emits
   # "elevator"/"alert", never "planned_work", so a code here could never match
-  # the index (same no-value-beats-wrong-value treatment as LIRR/MNR).
+  # the index.
   "SEPTA RR Center City|SEPR90004|SEPR90005|SEPTA_RR||"
   "SEPTA RR Trenton Line|SEPR90701|SEPR90004|SEPTA_RR||"
   # SEPTA Metro — NHSL is the real-time-upgraded Metro line (Broad St / MFL are
@@ -521,9 +615,9 @@ ${seed_arg}
 ml = set(sc.get_prediction_enabled_stations())
 is_weekend = datetime.date.today().weekday() >= 5
 # Sources whose route_topology line codes are the same strings the service-alert
-# feed puts in affected_route_ids. LIRR and MNR are excluded on purpose: MTA
-# publishes numeric GTFS route ids for them, so their topology codes would never
-# match and a guessed mapping could wrongly excuse a real outage. SEPTA_RR and
+# feed puts in affected_route_ids. LIRR and MNR are excluded: MTA publishes
+# numeric GTFS route ids for them, so only the fixed table (which translates
+# and test-pins every route serving its pairs) carries their codes. SEPTA_RR and
 # SEPTA_METRO are excluded for a different reason: the SEPTA alert remapper only
 # ever emits 'elevator' or 'alert', never 'planned_work', so a SEPTA code could
 # never match the planned-work index. See the 'lines' notes on the fixed table.
@@ -603,19 +697,19 @@ for route in "${ROUTES[@]}"; do
   flags="${flags:-}"
   lines="${lines:-}"
 
-  # Skip weekday-only routes on weekends
-  if [[ "$IS_WEEKEND" == "true" && "$flags" == *w* ]]; then
+  # Skip data sources this deployment has disabled (no data is served for them)
+  if is_source_disabled "$source"; then
     echo -e "${YELLOW}--- $label ($from -> $to) ---${NC}"
-    skip "$label (weekday-only, today is $DOW_NAME)"
+    skip "$label ($source disabled on this deployment)"
     echo ""
     IDX=$((IDX + 1))
     continue
   fi
 
-  # Skip data sources this deployment has disabled (no data is served for them)
-  if is_source_disabled "$source"; then
+  # Skip weekday-only routes with no weekday service today
+  if [[ "$flags" == *w* ]] && gap=$(weekday_service_gap "$from" "$to" "$source"); then
     echo -e "${YELLOW}--- $label ($from -> $to) ---${NC}"
-    skip "$label ($source disabled on this deployment)"
+    skip "$label (weekday-only, $gap)"
     echo ""
     IDX=$((IDX + 1))
     continue
@@ -643,8 +737,26 @@ for route in "${ROUTES[@]}"; do
     # service. When every line on this pair has active planned work, 0 trains
     # is the backend correctly reflecting a closure — WARN rather than SKIP,
     # because the run did test it and the headline is worth reading.
+    #
+    # Likewise after the route's last train of the day: the board then holds
+    # nothing until tomorrow. hide_departed=false can't tell that apart — the
+    # departures query drops completed journeys — so ask recent-departures,
+    # which keeps them (issue #2003). Only from SCHEDULE_QUIET_FROM_HOUR: the
+    # board's window ends at 02:00 ET tomorrow, so only in the evening can a
+    # route have legitimately run out of trains. Earlier in the day the GTFS
+    # merge fills the board from now on, so an empty board is a defect — and
+    # recent-departures is a separate query, so excusing it then would let a
+    # departures regression that empties every board pass as WARNs. SUBWAY
+    # runs all night and is never excused. What this gives up: a route that
+    # goes dark in the evening within RAN_RECENTLY_WINDOW_MINUTES of a train
+    # is a WARN.
     if pw_note=$(planned_work_note "$source" "$lines"); then
       warn "Departures: 0 trains — planned work: $pw_note"
+    elif [[ "$source" != "SUBWAY" && "$(current_et_hour)" -ge "$SCHEDULE_QUIET_FROM_HOUR" ]] &&
+         [[ "$(api "$API/trains/recent-departures?from=$from&to=$to&window_minutes=$RAN_RECENTLY_WINDOW_MINUTES&limit=50&data_sources=$source")" == "200" ]] &&
+         ran=$(jq '[.departures[] | select(.is_cancelled != true)] | length' "$TMPDIR/resp.json") &&
+         [[ "$ran" -gt 0 ]]; then
+      warn "Departures: 0 trains left — $ran ran in the last $((RAN_RECENTLY_WINDOW_MINUTES / 60))h (service over for the day)"
     else
       fail "Departures: 0 trains"
       FAILED_ROUTES+=("$label ($from -> $to): 0 trains")
@@ -674,7 +786,7 @@ for route in "${ROUTES[@]}"; do
       fail "No trains (OBSERVED or SCHEDULED)"
       FAILED_ROUTES+=("$label ($from -> $to): 0 trains")
     fi
-  elif [[ "$sched" -eq 0 && "$source" == "AMTRAK" && "$obs" -gt 0 && "$(current_et_hour)" -ge "$AMTRAK_SCHEDULE_QUIET_FROM_HOUR" ]]; then
+  elif [[ "$sched" -eq 0 && "$source" == "AMTRAK" && "$obs" -gt 0 && "$(current_et_hour)" -ge "$SCHEDULE_QUIET_FROM_HOUR" ]]; then
     # Amtrak's SCHEDULED records are upgraded to OBSERVED as each train is
     # discovered, so by late evening today's are all consumed. Tomorrow's do
     # exist — the 00:45 ET job generates today *and* tomorrow
@@ -694,13 +806,31 @@ for route in "${ROUTES[@]}"; do
     # board just after midnight means generation really failed.
     #
     # Three Amtrak routes failed this check at 22:00 ET and passed unchanged at
-    # 10:30 the next morning (issue #1771). NJT is deliberately not exempt: its
-    # 27-hour schedule collection lands post-midnight SCHEDULED trains inside
-    # that same 02:00 cutoff, so the check still holds there.
-    pass "Amtrak: $obs observed, 0 scheduled (after ${AMTRAK_SCHEDULE_QUIET_FROM_HOUR}:00 ET, tomorrow's board is past the 26h query window)"
+    # 10:30 the next morning (issue #1771). NJT is handled below.
+    pass "Amtrak: $obs observed, 0 scheduled (after ${SCHEDULE_QUIET_FROM_HOUR}:00 ET, tomorrow's board is past the 26h query window)"
   elif [[ "$sched" -eq 0 ]]; then
-    fail "No SCHEDULED trains ($obs observed, 0 scheduled)"
-    FAILED_ROUTES+=("$label ($from -> $to): 0 SCHEDULED trains")
+    # NJT's 27-hour schedule collection lands post-midnight SCHEDULED trains
+    # inside the same 02:00 cutoff, but only on pairs that have such trains.
+    # A pair whose service ends before midnight (HB->DV at 22:04, NP->HG at
+    # 23:08) has nothing left to be SCHEDULED once its last trains are
+    # OBSERVED (issue #2003). Trips GTFS files under today's service day as
+    # 24:xx (NY->TR's 01:22) are already on this board via the GTFS merge, so
+    # sched would not be 0 for them; what is left to rule out is a trip filed
+    # under tomorrow's service before 02:00, which tomorrow's GTFS board
+    # shows. When that lookup fails the check stays strict.
+    njt_early=""
+    if [[ "$source" == "NJT" && "$obs" -gt 0 && "$(current_et_hour)" -ge "$SCHEDULE_QUIET_FROM_HOUR" ]]; then
+      tomorrow=$(TZ=America/New_York date -v+1d +%Y-%m-%d 2>/dev/null || TZ=America/New_York date -d tomorrow +%Y-%m-%d)
+      if [[ "$(api "$API/trains/departures?from=$from&to=$to&date=$tomorrow&limit=50&data_sources=NJT")" == "200" ]]; then
+        njt_early=$(count_departures_before_et_hour "$TMPDIR/resp.json" "$tomorrow" 2 2>/dev/null || echo "")
+      fi
+    fi
+    if [[ "$njt_early" == "0" ]]; then
+      pass "NJT: $obs observed, 0 scheduled (after ${SCHEDULE_QUIET_FROM_HOUR}:00 ET, no departure before 02:00 ET tomorrow on this pair)"
+    else
+      fail "No SCHEDULED trains ($obs observed, 0 scheduled)"
+      FAILED_ROUTES+=("$label ($from -> $to): 0 SCHEDULED trains")
+    fi
   elif [[ "$obs" -eq 0 ]]; then
     # Nothing can be OBSERVED before it has run. Only fail if a SCHEDULED
     # train's departure is already in the past (real discovery miss) —
@@ -1029,7 +1159,7 @@ trip_test() {
     # search returning nothing is correct. Checked before the 24/7 assumption
     # below, which is exactly the assumption planned work suspends.
     if pw_note=$(planned_work_note "$source" "$lines") ||
-       pw_note=$(required_legs_note "$source" "$legs"); then
+       pw_note=$(required_legs_note "$source" "$legs" "$from $to"); then
       warn "$label: 0 trips ($search_type) — planned work: $pw_note"
       # Distinct from an ordinary miss so the caller can tell an excused
       # direction from a failing one when checking for asymmetry.
@@ -1085,6 +1215,23 @@ trip_test() {
   return 0
 }
 
+# True when a ROUTES entry flagged w (weekday-only) covers this pair, in either
+# direction, printing that entry's data source. Lets trip searches inherit the
+# route list's weekday flag instead of restating it per call.
+is_weekday_only_pair() {
+  local entry r_label r_from r_to r_source r_ml r_flags r_lines
+  for entry in "${ROUTES[@]}"; do
+    IFS='|' read -r r_label r_from r_to r_source r_ml r_flags r_lines <<< "$entry"
+    [[ "${r_flags:-}" == *w* ]] || continue
+    if [[ "$r_from" == "$1" && "$r_to" == "$2" ]] ||
+       [[ "$r_from" == "$2" && "$r_to" == "$1" ]]; then
+      echo "$r_source"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Test A→B and B→A. Flag asymmetry if only one direction works.
 # Usage: trip_bidi "label" from to expected [always_expect] [source] [lines] [legs]
 #   always_expect: "true" to FAIL on 0 trips (for 24/7 services like subway)
@@ -1093,7 +1240,7 @@ trip_test() {
 trip_bidi() {
   local label="$1" from="$2" to="$3" expected="$4" always_expect="${5:-false}"
   local source="${6:-}" lines="${7:-}" legs="${8:-}"
-  local fwd_rc=0 rev_rc=0 sys_from sys_to
+  local fwd_rc=0 rev_rc=0 sys_from sys_to w_source gap
 
   # Skip pairs whose endpoints belong to a disabled data source.
   sys_from=$(station_system "$from")
@@ -1102,6 +1249,16 @@ trip_bidi() {
      { [[ -n "$sys_to" ]] && is_source_disabled "$sys_to"; }; then
     echo -e "  ${BOLD}$label${NC}"
     skip "$label (data source disabled)"
+    return 0
+  fi
+
+  # A pair ROUTES marks weekday-only (w) serves no trains without weekday
+  # service, so 0 trips then is correct, not a failure (#1970: PATH
+  # Hoboken↔WTC on weekends; #2017: weekday holidays).
+  if w_source=$(is_weekday_only_pair "$from" "$to") &&
+     gap=$(weekday_service_gap "$from" "$to" "$w_source"); then
+    echo -e "  ${BOLD}$label${NC}"
+    skip "$label (weekday-only, $gap)"
     return 0
   fi
 
@@ -1185,11 +1342,11 @@ trip_bidi "SUBWAY L↔4/5 BedfordAv↔WallSt"    "SL08" "S419" "transfer" "true"
 # (W 4 St, Canal St or 145 St; any of the four lines can take the Coney Island leg)
 trip_bidi "SUBWAY A↔D Inwood↔ConeyIsland"    "SA02" "SD43" "transfer" "true" "SUBWAY" "" "A;D,F,N,Q"
 # Flushing(7) ↔ Astoria(N/W) — no shared stations, requires 7↔N transfer.
-# The W serves Astoria on weekdays only.
-if [[ "$DOW" -le 5 ]]; then
-  trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N,W"
-else
+# The W serves Astoria on weekdays only, so not on weekends or holidays.
+if weekday_service_gap "SR01" "SR20" "SUBWAY" "W" >/dev/null; then
   trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N"
+else
+  trip_bidi "SUBWAY 7↔N Flushing↔Astoria"    "S701" "SR01" "transfer" "true" "SUBWAY" "" "7;N,W"
 fi
 # Pelham Bay(6) ↔ Canarsie(L) — requires 6↔L transfer
 trip_bidi "SUBWAY 6↔L PelhamBay↔Canarsie"    "S601" "SL29" "transfer" "true" "SUBWAY" "" "6;L"
@@ -1227,7 +1384,7 @@ echo -e "  ${GREEN}PASS${NC}: $PASS"
 echo -e "  ${RED}FAIL${NC}: $FAIL"
 [[ "$WARN" -gt 0 ]] && echo -e "  ${YELLOW}WARN${NC}: $WARN"
 if [[ "$SKIP" -gt 0 ]]; then
-  skip_note="weekday-only routes, today is $DOW_NAME"
+  skip_note="weekday-only routes with no weekday service today"
   [[ -n "$DISABLED_SOURCES" ]] && skip_note="$skip_note; disabled sources: $DISABLED_SOURCES"
   echo -e "  ${YELLOW}SKIP${NC}: $SKIP ($skip_note)"
 fi

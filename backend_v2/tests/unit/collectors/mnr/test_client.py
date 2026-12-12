@@ -11,6 +11,7 @@ import httpx
 import pytest
 from google.transit import gtfs_realtime_pb2
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mnr.client import (
     MNRClient,
     MnrArrival,
@@ -27,6 +28,7 @@ class TestMnrArrival:
             station_code="GCT",
             gtfs_stop_id="1",
             trip_id="trip_123",
+            train_number="671",
             route_id="1",
             direction_id=0,
             headsign="Poughkeepsie",
@@ -39,6 +41,7 @@ class TestMnrArrival:
         assert arrival.station_code == "GCT"
         assert arrival.gtfs_stop_id == "1"
         assert arrival.trip_id == "trip_123"
+        assert arrival.train_number == "671"
         assert arrival.route_id == "1"
         assert arrival.direction_id == 0
         assert arrival.headsign == "Poughkeepsie"
@@ -51,6 +54,7 @@ class TestMnrArrival:
             station_code="GCT",
             gtfs_stop_id="1",
             trip_id="trip_123",
+            train_number="671",
             route_id="1",
             direction_id=0,
             headsign=None,
@@ -121,6 +125,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -140,6 +145,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -159,6 +165,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -183,6 +190,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -207,6 +215,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -219,6 +228,7 @@ class TestMNRClient:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="t2",
+                train_number="673",
                 route_id="1",
                 direction_id=1,
                 headsign=None,
@@ -244,6 +254,7 @@ class TestMNRClient:
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -256,6 +267,7 @@ class TestMNRClient:
                 station_code="M125",
                 gtfs_stop_id="4",
                 trip_id="trip_123",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -268,6 +280,7 @@ class TestMNRClient:
                 station_code="MYON",
                 gtfs_stop_id="18",
                 trip_id="trip_other",
+                train_number="673",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -288,25 +301,25 @@ class TestMNRClient:
         assert result[0].arrival_time < result[1].arrival_time
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_handles_http_error(self, client):
-        """Test get_all_arrivals returns cached/empty list on HTTP error."""
+    async def test_get_all_arrivals_raises_on_http_error(self, client):
+        """HTTP errors raise FeedFetchError instead of returning []."""
         mock_session = AsyncMock()
         mock_session.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
         client._session = mock_session
         client._cache = None
 
-        result = await client.get_all_arrivals()
-
-        assert result == []
+        with pytest.raises(FeedFetchError, match="MNR"):
+            await client.get_all_arrivals()
 
     @pytest.mark.asyncio
-    async def test_get_all_arrivals_returns_stale_cache_on_error(self, client):
-        """Test get_all_arrivals returns stale cache on HTTP error."""
+    async def test_get_all_arrivals_does_not_return_stale_cache_on_error(self, client):
+        """HTTP errors raise FeedFetchError rather than returning stale cached data."""
         stale_data = [
             MnrArrival(
                 station_code="GCT",
                 gtfs_stop_id="1",
                 trip_id="t1",
+                train_number="671",
                 route_id="1",
                 direction_id=0,
                 headsign=None,
@@ -323,10 +336,8 @@ class TestMNRClient:
         mock_session.get = AsyncMock(side_effect=httpx.HTTPError("Connection failed"))
         client._session = mock_session
 
-        result = await client.get_all_arrivals()
-
-        # Should return stale cache
-        assert result == stale_data
+        with pytest.raises(FeedFetchError, match="MNR"):
+            await client.get_all_arrivals()
 
     def test_map_stop_id_valid(self, client):
         """Test _map_stop_id returns correct internal code for known stop."""
@@ -379,9 +390,9 @@ class TestMNRClient:
         feed.header.timestamp = int(datetime.now(timezone.utc).timestamp())
 
         entity = feed.entity.add()
-        entity.id = "1"
+        entity.id = "671"  # MTA keys each entity by the public train number
         trip = entity.trip_update.trip
-        trip.trip_id = "test_trip_1"
+        trip.trip_id = "3161572"
         trip.route_id = "1"
         trip.direction_id = 0
 
@@ -403,7 +414,10 @@ class TestMNRClient:
 
         assert len(result) == 1
         assert result[0].station_code == "GCT"
-        assert result[0].trip_id == "test_trip_1"
+        assert result[0].trip_id == "3161572"
+        assert (
+            result[0].train_number == "671"
+        ), f"Expected train number from entity id, got '{result[0].train_number}'"
         assert (
             result[0].track == "42"
         ), f"Expected track '42' from MTA extension, got '{result[0].track}'"
@@ -444,6 +458,61 @@ class TestMNRClient:
 
         assert len(result) == 1
         assert result[0].track is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("raw_entity_id", "trip_id", "expected_train_number"),
+        [
+            ("", "3161572", "3161572"),
+            ("   ", "3161572", "3161572"),
+            (" 671 ", "3161572", "671"),
+            ("B1456", "3161573", "B1456"),
+        ],
+    )
+    async def test_get_all_arrivals_guards_blank_and_padded_entity_id(
+        self, client, raw_entity_id, trip_id, expected_train_number
+    ):
+        """Blank/whitespace entity.id falls back to trip_id so unrelated trips
+        cannot collapse onto train_id 'M'; padded ids are stripped."""
+        now_ts = int(datetime.now(timezone.utc).timestamp()) + 3600
+
+        feed = gtfs_realtime_pb2.FeedMessage()
+        feed.header.gtfs_realtime_version = "2.0"
+        feed.header.timestamp = int(datetime.now(timezone.utc).timestamp())
+
+        entity = feed.entity.add()
+        entity.id = raw_entity_id
+        trip = entity.trip_update.trip
+        trip.trip_id = trip_id
+        trip.route_id = "1"
+        trip.direction_id = 0
+
+        stu = entity.trip_update.stop_time_update.add()
+        stu.stop_id = "1"
+        stu.arrival.time = now_ts
+        stu.arrival.delay = 0
+
+        mock_response = MagicMock()
+        mock_response.content = feed.SerializeToString()
+        mock_response.raise_for_status = MagicMock()
+
+        mock_session = AsyncMock()
+        mock_session.get = AsyncMock(return_value=mock_response)
+        client._session = mock_session
+
+        with patch(
+            "trackrat.collectors.mnr.client.validate_track", return_value=None
+        ) as mock_validate:
+            result = await client.get_all_arrivals()
+
+        print(
+            f"entity_id={raw_entity_id!r} trip_id={trip_id!r} -> "
+            f"train_number={result[0].train_number!r} "
+            f"validate_track_kwargs={mock_validate.call_args.kwargs}"
+        )
+        assert len(result) == 1
+        assert result[0].train_number == expected_train_number
+        assert mock_validate.call_args.kwargs["train_id"] == f"M{expected_train_number}"
 
 
 class TestMNRClientTimeout:

@@ -78,6 +78,48 @@ def clear_implausible_track_memo():
     sanitize_module._implausible_track_warned.clear()
 
 
+@pytest.fixture(autouse=True)
+def reset_njt_upstream_cooldown():
+    """Reset the NJT client's process-global upstream-5xx cooldown around each test.
+
+    ``collectors.njt.client`` counts 5xx responses module-wide (issue #2007), so
+    any test that drives a few 5xx through ``_make_request`` would otherwise
+    leave the cooldown armed or open, and an unrelated later test calling the
+    client would be short-circuited depending on test order.
+    """
+    from trackrat.collectors.njt import client as njt_client_module
+
+    njt_client_module._njt_recent_5xx_times.clear()
+    njt_client_module._njt_cooldown_until = None
+    yield
+    njt_client_module._njt_recent_5xx_times.clear()
+    njt_client_module._njt_cooldown_until = None
+
+
+@pytest.fixture(autouse=True)
+def reset_amtrak_client_state():
+    """Reset the Amtrak client's process-global cache, cooldown, and lock around each test.
+
+    ``collectors.amtrak.client`` shares the /v3/trains cache, fetch lock, and
+    5xx cooldown module-wide (issue #2128), so any test driving the client
+    would otherwise leak cached payloads or an armed/open cooldown into later
+    tests.
+    """
+    from trackrat.collectors.amtrak import client as amtrak_client_module
+
+    def _reset() -> None:
+        amtrak_client_module._amtrak_cache = {}
+        amtrak_client_module._amtrak_cache_time = None
+        amtrak_client_module._amtrak_recent_5xx_times.clear()
+        amtrak_client_module._amtrak_cooldown_until = None
+        amtrak_client_module._amtrak_fetch_lock = None
+        amtrak_client_module._amtrak_fetch_lock_loop = None
+
+    _reset()
+    yield
+    _reset()
+
+
 # Remove custom event_loop fixture to avoid deprecation warning
 # pytest-asyncio will provide the default one
 
@@ -224,7 +266,7 @@ def sync_engine(test_settings):
     from sqlalchemy import create_engine
 
     # Convert async URL to sync URL
-    sync_url = TEST_DATABASE_URL.replace("postgresql+asyncpg://", "postgresql://")
+    sync_url = TEST_DATABASE_URL.replace("+asyncpg", "+psycopg2")
     engine = create_engine(sync_url)
 
     # Create tables

@@ -17,6 +17,8 @@ struct TripLeg: Identifiable {
     let observationType: String?
     let isCancelled: Bool
     let trainPosition: TrainPosition?
+    var carCount: Int? = nil
+    var crowding: V2Crowding? = nil
 }
 
 struct TransferInfo {
@@ -68,7 +70,9 @@ struct TripOption: Identifiable {
             isCancelled: leg.isCancelled,
             cancellationReason: nil,
             isCompleted: false,
-            dataSource: leg.dataSource
+            dataSource: leg.dataSource,
+            carCount: leg.carCount,
+            crowding: leg.crowding
         )
     }
 

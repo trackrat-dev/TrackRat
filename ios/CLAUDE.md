@@ -72,7 +72,7 @@ TrackRatTests/               # Unit tests
 | TripRecordingService | Trip recording |
 | StaticTrackDistributionService | Static track distribution data |
 | ThemeManager | Theme management |
-| LocationService | One-shot location fix to pick a system and rank nearby stations during setup (never leaves the device) |
+| LocationService | One-shot location fix to pick a system and rank nearby stations during setup (never leaves the device); also backs the Settings → Location row, since the same permission lets maps show the rider's position |
 | NotificationPermissionService | Defers the notification prompt until route alerts need it |
 
 ## API Endpoints
@@ -111,7 +111,7 @@ xcodebuild -scheme TrackRat -sdk iphonesimulator build \
   | grep -E "(error|failed|BUILD FAILED)" || echo "BUILD SUCCESSFUL"
 ```
 
-CI: `.github/workflows/ios-ci.yml` builds and runs the test suite on every push/PR touching `ios/` (dynamically selects an available simulator on the macOS runner).
+CI: `.github/workflows/ios-ci.yml` builds and runs the test suite on every push/PR touching `ios/` (selects the newest available simulator by UDID, runs `build-for-testing`, pre-boots it, then `test-without-building` with `-parallel-testing-enabled NO` so no simulator clones are booted, #2042).
 
 ## Code Conventions
 
@@ -165,6 +165,7 @@ Physical device recommended for:
 - Pro is sold as a monthly (`com.trackrat.pro.monthly`) or yearly (`com.trackrat.pro.yearly`) plan, both with a 1-week Apple introductory trial. The paywall only advertises the trial when StoreKit reports `isEligibleForIntroOffer` — eligibility is per subscription group, so lapsed subscribers of either plan don't get it again.
 - Route alerts beyond `SubscriptionService.freeRouteAlertLimit` are the only paywalled feature. Every transit system is free and unlimited, and both directions of a route are configurable for free — a round trip is 2 subscriptions, which is why the limit has to clear 2. Gate on `AlertSubscriptionService.isAtFreeLimit` before opening an editor and `wouldExceedFreeLimit(adding:)` when saving a batch — never a raw `count >= limit`, which a two-direction save overshoots.
 - `debugOverrideEnabled` in SubscriptionService controls Pro feature override (defaults to `false`)
+- Car counts and crowding (`TrainV2.crowdingLine`) are opt-in: every view that renders them gates on `AppState.showSeatEstimates` (Settings → "Show Seat Estimates", off by default). The web shows them unconditionally.
 
 ---
 

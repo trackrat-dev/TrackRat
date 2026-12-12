@@ -54,7 +54,9 @@ class TestNetworkSummaryQuery:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=120)
 
-        recent = _make_journey(train_id="100", last_updated_at=current_time - timedelta(minutes=10))
+        recent = _make_journey(
+            train_id="100", last_updated_at=current_time - timedelta(minutes=10)
+        )
         recent.stops = [
             JourneyStop(
                 station_code="TR",
@@ -66,7 +68,9 @@ class TestNetworkSummaryQuery:
             )
         ]
 
-        stale = _make_journey(train_id="200", last_updated_at=current_time - timedelta(hours=5))
+        stale = _make_journey(
+            train_id="200", last_updated_at=current_time - timedelta(hours=5)
+        )
         stale.stops = [
             JourneyStop(
                 station_code="TR",
@@ -95,7 +99,9 @@ class TestNetworkSummaryQuery:
         current_time = now_et()
         cutoff_time = current_time - timedelta(minutes=120)
 
-        journey = _make_journey(train_id="300", last_updated_at=current_time - timedelta(minutes=10))
+        journey = _make_journey(
+            train_id="300", last_updated_at=current_time - timedelta(minutes=10)
+        )
         scheduled_terminal_arrival = current_time - timedelta(minutes=5)
         journey.stops = [
             # Origin stop, no arrival data.
@@ -136,3 +142,68 @@ class TestNetworkSummaryQuery:
         assert stats.arrival_data_count == 1
         assert stats.on_time_count == 1
         assert stats.total_delay_minutes == 0.0
+
+    async def test_reads_only_partitions_holding_recent_journeys_stops(
+        self, db_session: AsyncSession
+    ):
+        """Each last-stop lookup must be pruned to its journey's partition
+        (issue #1993). The DISTINCT ON subquery it replaced could walk all of
+        train_journeys in primary-key order and probe every journey_stops
+        partition per row - routinely 40-55s on production's tables."""
+        from tests.fixtures.partition_scans import journey_stops_partitions_read
+        from trackrat.db.partitioning import partition_name
+
+        current_time = now_et()
+        cutoff_time = current_time - timedelta(minutes=120)
+
+        recent = _make_journey(
+            train_id="400", last_updated_at=current_time - timedelta(minutes=10)
+        )
+        recent.stops = [
+            JourneyStop(
+                station_code="TR",
+                station_name="Trenton",
+                stop_sequence=1,
+                scheduled_arrival=current_time - timedelta(minutes=5),
+                actual_arrival=current_time - timedelta(minutes=2),
+                arrival_source="api_observed",
+            )
+        ]
+        # Last month's journey, not updated recently: its partition holds
+        # stops but must never be read.
+        old = _make_journey(
+            train_id="500", last_updated_at=current_time - timedelta(days=32)
+        )
+        old.stops = [
+            JourneyStop(
+                station_code="TR",
+                station_name="Trenton",
+                stop_sequence=1,
+                scheduled_arrival=current_time - timedelta(days=32),
+                actual_arrival=current_time - timedelta(days=32),
+                arrival_source="api_observed",
+            )
+        ]
+        db_session.add_all([recent, old])
+        await db_session.commit()
+
+        service = SummaryService()
+        line_stats: dict = {}
+
+        async def _run() -> None:
+            line_stats.update(
+                await service._query_line_stats_sql(db_session, cutoff_time)
+            )
+
+        read, plan = await journey_stops_partitions_read(db_session, _run)
+        expected = partition_name(
+            "journey_stops", recent.journey_date.year, recent.journey_date.month
+        )
+        print(f"partitions read: {sorted(read)} (expected {expected})\n{plan}")
+
+        assert read == {expected}
+        stats = next(iter(line_stats.values()))
+        assert stats.train_count == 1
+        assert stats.arrival_data_count == 1
+        assert stats.on_time_count == 1
+        assert stats.total_delay_minutes == pytest.approx(3.0)

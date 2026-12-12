@@ -744,11 +744,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([penultimate, terminal])
         await db_session.flush()
 
-        # Mock the client so the collector takes the "train not found" path.
+        # Mock the client with a healthy Amtrak feed that no longer contains A2150.
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -834,10 +835,11 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([origin, penultimate, terminal])
         await db_session.flush()
 
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -909,11 +911,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([origin, terminal])
         await db_session.flush()
 
-        # Train briefly absent from the Amtraker feed (pre-departure churn).
+        # Train briefly absent from an otherwise healthy Amtraker feed.
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -990,11 +993,12 @@ class TestAmtrakCompletionOnExpiry:
         db_session.add_all([upcoming_1, terminal])
         await db_session.flush()
 
-        # Train has vanished from the feed entirely (genuinely lost mid-run).
+        # Train has vanished from an otherwise healthy feed (genuinely lost mid-run).
+        other_train = create_amtrak_train_data(train_id="999-1", train_num="999")
         mock_client = AsyncMock()
         mock_client.__aenter__.return_value = mock_client
         mock_client.__aexit__.return_value = None
-        mock_client.get_all_trains.return_value = {}
+        mock_client.get_all_trains.return_value = {"999": [other_train]}
         journey_collector.client = mock_client
 
         await journey_collector.collect_journey_details(db_session, journey)
@@ -1075,6 +1079,210 @@ class TestAmtrakCompletionOnExpiry:
         )
         assert journey.api_error_count == 0
         assert journey.update_count == 3
+
+
+class TestAmtrakEmptyFeedGuard:
+    """Regression tests for issue #2127.
+
+    When Amtraker returns HTTP 200 with an empty payload ({} / [] / null) or
+    only VIA Rail / Brightline trains (0 provider == "Amtrak" trains), refreshing
+    an active Amtrak journey must abort without accruing api_error_count strikes
+    or prematurely expiring/completing the journey.
+    """
+
+    @staticmethod
+    async def _create_mid_run_journey(
+        db_session: AsyncSession,
+        train_id: str = "A2150",
+        api_error_count: int = 2,
+    ) -> TrainJourney:
+        """Create a mid-run Amtrak journey one strike away from expiry/completion."""
+        scheduled_departure = now_et().replace(
+            hour=14, minute=30, second=0, microsecond=0
+        )
+        journey = TrainJourney(
+            train_id=train_id,
+            journey_date=date.today(),
+            line_code="NEC",
+            line_name="Acela",
+            destination="Washington",
+            origin_station_code="NY",
+            terminal_station_code="WS",
+            data_source="AMTRAK",
+            scheduled_departure=scheduled_departure,
+            actual_departure=scheduled_departure,
+            has_complete_journey=True,
+            is_completed=False,
+            is_expired=False,
+            api_error_count=api_error_count,
+            observation_type="OBSERVED",
+        )
+        db_session.add(journey)
+        await db_session.flush()
+
+        penultimate = JourneyStop(
+            journey_id=journey.id,
+            journey_date=journey.journey_date,
+            station_code="BWI",
+            station_name="Baltimore-Washington Intl",
+            stop_sequence=0,
+            scheduled_departure=scheduled_departure + timedelta(minutes=45),
+            has_departed_station=True,
+        )
+        terminal = JourneyStop(
+            journey_id=journey.id,
+            journey_date=journey.journey_date,
+            station_code="WS",
+            station_name="Washington Union",
+            stop_sequence=1,
+            scheduled_arrival=scheduled_departure + timedelta(hours=1),
+            has_departed_station=False,
+        )
+        db_session.add_all([penultimate, terminal])
+        await db_session.flush()
+        return journey
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_payload", [{}, [], None])
+    async def test_empty_http_200_leaves_journey_untouched(
+        self, db_session: AsyncSession, journey_collector, empty_payload
+    ):
+        """Real AmtrakClient + collector: empty HTTP 200 payload must not strike or expire."""
+        from trackrat.collectors.amtrak.client import AmtrakClient
+
+        journey = await self._create_mid_run_journey(db_session)
+
+        client = AmtrakClient()
+        mock_http_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=empty_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_http_session.get.return_value = mock_resp
+        client._session = mock_http_session
+        journey_collector.client = client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        assert journey.api_error_count == 2
+        assert journey.is_expired is False
+        assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_via_and_brightline_only_http_200_leaves_journey_untouched(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """Real AmtrakClient + collector: VIA/Brightline-only payload must not strike or expire."""
+        from tests.fixtures.amtrak_api_responses import AMTRAK_FULL_RESPONSE
+        from trackrat.collectors.amtrak.client import AmtrakClient
+
+        journey = await self._create_mid_run_journey(db_session, train_id="A2150")
+
+        via_payload = {
+            "v45": [
+                {
+                    **AMTRAK_FULL_RESPONSE["2150"][0],
+                    "trainNum": "v45",
+                    "trainID": "v45-5",
+                    "provider": "Via",
+                    "providerShort": "VIA",
+                }
+            ],
+            "2150": [
+                {
+                    **AMTRAK_FULL_RESPONSE["141"][0],
+                    "trainNum": "2150",  # Same train number, but Brightline
+                    "trainID": "2150-5",
+                    "provider": "Brightline",
+                    "providerShort": "BL",
+                }
+            ],
+        }
+
+        client = AmtrakClient()
+        mock_http_session = AsyncMock()
+        mock_resp = AsyncMock()
+        mock_resp.json = Mock(return_value=via_payload)
+        mock_resp.raise_for_status = Mock(return_value=None)
+        mock_http_session.get.return_value = mock_resp
+        client._session = mock_http_session
+        journey_collector.client = client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        assert journey.api_error_count == 2
+        assert journey.is_expired is False
+        assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_defense_in_depth_on_empty_or_non_amtrak_client_dict(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """Collector itself refuses to strike if get_all_trains returns {} or only non-Amtrak rows."""
+        journey = await self._create_mid_run_journey(db_session, train_id="A2150")
+
+        via_train = create_amtrak_train_data(
+            train_id="v45-5", train_num="v45"
+        ).model_copy(update={"provider": "Via", "providerShort": "VIA"})
+        brightline_train = create_amtrak_train_data(
+            train_id="2150-5", train_num="2150"
+        ).model_copy(update={"provider": "Brightline", "providerShort": "BL"})
+
+        for snapshot in [{}, {"v45": [via_train], "2150": [brightline_train]}]:
+            mock_client = AsyncMock()
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__.return_value = None
+            mock_client.get_all_trains.return_value = snapshot
+            journey_collector.client = mock_client
+
+            await journey_collector.collect_journey_details(db_session, journey)
+            await db_session.refresh(journey)
+
+            assert journey.api_error_count == 2
+            assert journey.is_expired is False
+            assert journey.is_completed is False
+
+    @pytest.mark.asyncio
+    async def test_non_amtrak_train_never_matches_same_train_num_in_mixed_snapshot(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """In a healthy Amtrak snapshot, a Brightline train sharing trainNum must not overwrite the Amtrak journey."""
+        journey = await self._create_mid_run_journey(
+            db_session, train_id="A701", api_error_count=0
+        )
+
+        other_amtrak = create_amtrak_train_data(train_id="999-1", train_num="999")
+        brightline_collision = create_amtrak_train_data(
+            train_id="701-1",
+            train_num="701",
+            route="Brightline",
+            train_state="Terminated",
+        ).model_copy(
+            update={
+                "provider": "Brightline",
+                "providerShort": "BL",
+                "destName": "MiamiCentral",
+            }
+        )
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.return_value = {
+            "999": [other_amtrak],
+            "701": [brightline_collision],
+        }
+        journey_collector.client = mock_client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.refresh(journey)
+
+        # Brightline 701 must be ignored: destination stays Washington, not MiamiCentral,
+        # and A701 takes the normal missing-from-healthy-feed strike (0 -> 1).
+        assert journey.destination == "Washington"
+        assert journey.is_completed is False
+        assert journey.api_error_count == 1
 
 
 class TestConvertReobservationReset:
@@ -1231,6 +1439,27 @@ class TestConvertMidRunHardening:
     passed stops.
     """
 
+    @staticmethod
+    def _mid_run_base():
+        """Origin departure ~2h ago, kept on the same service day as the
+        first surviving feed stop (PHL, base+65min).
+
+        _convert_to_journey derives journey_date from that first feed stop.
+        Between ~00:55 and 02:00 ET a plain now-2h base falls on the prior
+        day while PHL falls after midnight, so the derived date is D+1 and
+        the prior-day fallback (which needs a shared stop at the same
+        scheduled time) cannot match these rows — a new journey is created
+        and the tests fail on the clock, not on the code. Pull base back to
+        22:50 on the prior day in that window so PHL departs at 23:55.
+        """
+        base = now_et().replace(microsecond=0) - timedelta(hours=2)
+        phl_departure = base + timedelta(hours=1, minutes=5)
+        if phl_departure.date() != base.date():
+            base = phl_departure.replace(hour=0, minute=0, second=0) - timedelta(
+                hours=1, minutes=10
+            )
+        return base
+
     def _mid_run_feed(self, base):
         """Trimmed mid-run feed: origin NYP already dropped; PHL just
         departed (carries an actual departure), WAS ahead."""
@@ -1264,7 +1493,7 @@ class TestConvertMidRunHardening:
         """With the origin trimmed from the feed and journey.actual_departure
         unset, _convert must NOT record a mid-route stop's departure as the
         journey's origin departure."""
-        base = now_et().replace(microsecond=0) - timedelta(hours=2)
+        base = self._mid_run_base()
 
         journey = TrainJourney(
             train_id="A2150",
@@ -1305,7 +1534,7 @@ class TestConvertMidRunHardening:
         """An already-recorded origin departure survives a mid-run _convert
         (write-once), and sequences stay unique with stops_count matching
         the DB."""
-        base = now_et().replace(microsecond=0) - timedelta(hours=2)
+        base = self._mid_run_base()
         recorded_origin_dep = base + timedelta(minutes=4)
 
         journey = TrainJourney(
@@ -1416,8 +1645,12 @@ class TestConvertCrossDayMatching:
             ],
         )
 
-    def _day_d_journey(self, day_d, origin_sched, is_completed=False):
-        return TrainJourney(
+    def _day_d_journey(
+        self, day_d, origin_sched, is_completed=False, phl_sched_dep=None
+    ):
+        """Day-D row; ``phl_sched_dep`` adds the PHL stop it already holds
+        from earlier in the run (the stop the trimmed feed now starts at)."""
+        journey = TrainJourney(
             train_id="A2150",
             journey_date=day_d,
             line_code="NEC",
@@ -1434,6 +1667,17 @@ class TestConvertCrossDayMatching:
             update_count=1,
             observation_type="OBSERVED",
         )
+        if phl_sched_dep is not None:
+            journey.stops = [
+                JourneyStop(
+                    station_code="PH",
+                    station_name="Philadelphia",
+                    stop_sequence=3,
+                    scheduled_departure=phl_sched_dep,
+                    has_departed_station=False,
+                )
+            ]
+        return journey
 
     @pytest.mark.asyncio
     async def test_overnight_trimmed_feed_reuses_prior_day_row(
@@ -1443,13 +1687,11 @@ class TestConvertCrossDayMatching:
         the expired row is reused and rescued, not shadowed by a duplicate."""
         # First surviving feed stop departs shortly after midnight "today";
         # the run's origin departed yesterday (day D) before midnight.
-        post_midnight = now_et().replace(
-            hour=0, minute=30, second=0, microsecond=0
-        )
+        post_midnight = now_et().replace(hour=0, minute=30, second=0, microsecond=0)
         day_d = post_midnight.date() - timedelta(days=1)
         origin_sched = post_midnight - timedelta(hours=2)  # 22:30 on day D
 
-        journey = self._day_d_journey(day_d, origin_sched)
+        journey = self._day_d_journey(day_d, origin_sched, phl_sched_dep=post_midnight)
         db_session.add(journey)
         await db_session.flush()
 
@@ -1464,9 +1706,9 @@ class TestConvertCrossDayMatching:
             "the existing day-D row instead of creating a duplicate"
         )
         assert result.journey_date == day_d, "The row keeps its origin date"
-        assert result.is_expired is False, (
-            "The requeue rescue must reach the day-D row and clear its expiry"
-        )
+        assert (
+            result.is_expired is False
+        ), "The requeue rescue must reach the day-D row and clear its expiry"
         assert result.api_error_count == 0
 
         from sqlalchemy import select as sa_select
@@ -1495,9 +1737,7 @@ class TestConvertCrossDayMatching:
         """A COMPLETED prior-day run of the same daily train number is
         finalized history — the fallback must skip it and create a fresh
         row for the new service day."""
-        post_midnight = now_et().replace(
-            hour=0, minute=30, second=0, microsecond=0
-        )
+        post_midnight = now_et().replace(hour=0, minute=30, second=0, microsecond=0)
         day_d = post_midnight.date() - timedelta(days=1)
         origin_sched = post_midnight - timedelta(hours=2)
 
@@ -1517,3 +1757,198 @@ class TestConvertCrossDayMatching:
         )
         assert result.journey_date == post_midnight.date()
         assert finished.is_completed is True, "Finalized history untouched"
+
+    @pytest.mark.asyncio
+    async def test_previous_days_uncompleted_run_is_not_captured(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """Issue #1919: yesterday's run of the same daily train that dropped
+        out of the feed is expired, never completed. Today's run passes PHL at
+        the same clock time, 24h later — it is a different physical run and
+        must get its own row, or today's run is filed under yesterday's date
+        and the pattern scheduler never sees a run on today's weekday."""
+        today_phl = now_et().replace(hour=9, minute=0, second=0, microsecond=0)
+        day_d = today_phl.date() - timedelta(days=1)
+        yesterday_phl = today_phl - timedelta(days=1)
+
+        yesterday = self._day_d_journey(
+            day_d,
+            yesterday_phl - timedelta(hours=1, minutes=30),
+            phl_sched_dep=yesterday_phl,
+        )
+        db_session.add(yesterday)
+        await db_session.flush()
+
+        result = await journey_collector._convert_to_journey(
+            db_session, self._overnight_trimmed_feed(today_phl)
+        )
+        await db_session.flush()
+
+        assert result is not None
+        assert result.id != yesterday.id, (
+            f"Today's run (PHL {today_phl}) was merged into yesterday's "
+            f"expired row (PHL {yesterday_phl}, journey_date {day_d})"
+        )
+        assert result.journey_date == today_phl.date(), (
+            f"Expected today's journey_date {today_phl.date()}, "
+            f"got {result.journey_date}"
+        )
+        assert (
+            yesterday.is_expired is True
+        ), "Yesterday's row must be left alone, not rescued by today's run"
+
+    @pytest.mark.asyncio
+    async def test_scheduled_row_matched_on_later_shared_stop(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        """A pattern-generated SCHEDULED row keeps only the stations common
+        to every sampled run, so it can lack the feed's first surviving stop
+        (PHL). It still holds WAS at the same scheduled arrival — the same
+        physical run — so the fallback must promote it, not create a D+1
+        duplicate beside it."""
+        post_midnight = now_et().replace(hour=0, minute=30, second=0, microsecond=0)
+        day_d = post_midnight.date() - timedelta(days=1)
+        was_sched_arr = post_midnight + timedelta(hours=2)
+
+        scheduled = self._day_d_journey(day_d, post_midnight - timedelta(hours=2))
+        scheduled.observation_type = "SCHEDULED"
+        scheduled.is_expired = False
+        scheduled.stops = [
+            JourneyStop(
+                station_code="WS",
+                station_name="Washington Union",
+                stop_sequence=5,
+                scheduled_arrival=was_sched_arr,
+                has_departed_station=False,
+            )
+        ]
+        db_session.add(scheduled)
+        await db_session.flush()
+
+        result = await journey_collector._convert_to_journey(
+            db_session, self._overnight_trimmed_feed(post_midnight)
+        )
+        await db_session.flush()
+
+        assert result is not None
+        assert result.id == scheduled.id, (
+            f"Expected the day-D SCHEDULED row (holds WS arriving "
+            f"{was_sched_arr}) to be promoted; got a new row dated "
+            f"{result.journey_date}"
+        )
+        assert result.journey_date == day_d
+        assert result.observation_type == "OBSERVED"
+
+
+class TestCollectJourneyDetailsNewStopFields:
+    """Issue #2094: collect_journey_details must persist updated_arrival,
+    updated_departure, and track_assigned_at on newly inserted stops on the
+    first JIT refresh (e.g., when promoting/expanding a SCHEDULED journey)."""
+
+    @pytest.mark.asyncio
+    async def test_newly_inserted_stops_persist_estimates_and_track_assigned_at(
+        self, db_session: AsyncSession, journey_collector
+    ):
+        from sqlalchemy import select as sa_select
+
+        base = now_et().replace(second=0, microsecond=0) + timedelta(minutes=30)
+        phl_sched_arr = base + timedelta(hours=1, minutes=15)
+        phl_sched_dep = base + timedelta(hours=1, minutes=18)
+        was_sched_arr = base + timedelta(hours=3)
+
+        # Existing SCHEDULED journey missing downstream stops PH and WS
+        journey = TrainJourney(
+            train_id="A2150",
+            journey_date=base.date(),
+            line_code="AM",
+            line_name="Amtrak",
+            destination="Washington",
+            origin_station_code="NY",
+            terminal_station_code="NY",
+            data_source="AMTRAK",
+            scheduled_departure=base,
+            has_complete_journey=False,
+            is_completed=False,
+            is_expired=False,
+            api_error_count=0,
+            update_count=0,
+            observation_type="SCHEDULED",
+        )
+        journey.stops = [
+            JourneyStop(
+                station_code="NY",
+                station_name="New York Penn Station",
+                stop_sequence=0,
+                scheduled_departure=base,
+                has_departed_station=False,
+            )
+        ]
+        db_session.add(journey)
+        await db_session.flush()
+
+        train_data = create_amtrak_train_data(
+            train_num="2150",
+            route="Acela",
+            stations=[
+                create_amtrak_station_data(
+                    code="NYP",
+                    name="New York Penn Station",
+                    sch_dep=base.isoformat(),
+                    dep_cmnt="45 Min Late",
+                    status="Enroute",
+                    platform="9",
+                ),
+                create_amtrak_station_data(
+                    code="PHL",
+                    name="Philadelphia 30th Street",
+                    sch_arr=phl_sched_arr.isoformat(),
+                    sch_dep=phl_sched_dep.isoformat(),
+                    arr_cmnt="45 Min Late",
+                    dep_cmnt="45 Min Late",
+                    status="Enroute",
+                    platform="7",
+                ),
+                create_amtrak_station_data(
+                    code="WAS",
+                    name="Washington Union",
+                    sch_arr=was_sched_arr.isoformat(),
+                    arr_cmnt="30 Min Late",
+                    status="Enroute",
+                    platform="",
+                ),
+            ],
+        )
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client.get_all_trains.return_value = {"2150": [train_data]}
+        journey_collector.client = mock_client
+
+        await journey_collector.collect_journey_details(db_session, journey)
+        await db_session.flush()
+
+        stops = (
+            (
+                await db_session.execute(
+                    sa_select(JourneyStop).where(JourneyStop.journey_id == journey.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_code = {stop.station_code: stop for stop in stops}
+
+        # Newly inserted stop with delay estimates and track
+        phl_stop = by_code["PH"]
+        assert phl_stop.updated_arrival == phl_sched_arr + timedelta(minutes=45)
+        assert phl_stop.updated_departure == phl_sched_dep + timedelta(minutes=45)
+        assert phl_stop.track == "7"
+        assert phl_stop.track_assigned_at is not None
+
+        # Newly inserted stop with delay estimate and no track
+        was_stop = by_code["WS"]
+        assert was_stop.updated_arrival == was_sched_arr + timedelta(minutes=30)
+        assert was_stop.updated_departure is None
+        assert was_stop.track is None
+        assert was_stop.track_assigned_at is None

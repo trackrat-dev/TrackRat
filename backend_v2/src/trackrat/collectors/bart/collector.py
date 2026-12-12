@@ -14,10 +14,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.bart.client import BartArrival, BARTClient
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     origin_actual_departure,
     select_matching_trip,
@@ -114,19 +116,20 @@ class BARTCollector:
 
             # Fetch all arrivals. Wrap in wait_for so an upstream BART outage
             # (hung connects, stalled reads beyond the client's own timeout)
-            # can't consume the whole 480s scheduler budget — we bail with
-            # empty stats and pick it up next cycle (~4 min).
+            # can't consume the whole 480s scheduler budget — abort with
+            # FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
                     timeout=_FEED_FETCH_TIMEOUT_SECONDS,
                 )
-            except TimeoutError:
+            except TimeoutError as e:
                 logger.warning(
                     "bart_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("BART feed fetch timed out") from e
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -198,7 +201,7 @@ class BARTCollector:
             for journey in stale_result.scalars():
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                     logger.info(
                         f"BART journey expired: {journey.train_id} "
@@ -215,7 +218,7 @@ class BARTCollector:
         except Exception as e:
             logger.error(f"BART collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

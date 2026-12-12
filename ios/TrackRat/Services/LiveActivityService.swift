@@ -24,6 +24,30 @@ class LiveActivityService: ObservableObject {
     private init() {
         checkCurrentActivity()
     }
+
+    /// How far ahead of the user's arrival a Live Activity may be started. Apple
+    /// keeps an activity alive for up to 8h, but the backend push registration
+    /// expires 6h after it is made (`LIVE_ACTIVITY_TTL` in
+    /// backend_v2/src/trackrat/api/live_activities.py), so the whole trip has
+    /// to finish inside 6h for pushes to cover it (issue #1979).
+    nonisolated static let maxTrackingWindow: TimeInterval = 6 * 60 * 60
+
+    /// Short reason a train can't be tracked right now, or nil when it can.
+    /// Shown in place of the "Get Updates" button and enforced by `startTrackingTrain`.
+    nonisolated static func trackingUnavailableReason(
+        for train: TrainV2,
+        to destinationCode: String,
+        now: Date = Date()
+    ) -> String? {
+        if train.isCancelled { return "Cancelled" }
+        if train.isCompleted { return "Trip completed" }
+        let arrival = train.getEstimatedArrivalTime(toStationCode: destinationCode) ?? train.departureTime
+        let availableFrom = arrival.addingTimeInterval(-maxTrackingWindow)
+        if availableFrom > now {
+            return "Updates from \(DateFormatter.easternTimeShort.string(from: availableFrom))"
+        }
+        return nil
+    }
     
     // MARK: - Activity Management
     
@@ -35,6 +59,12 @@ class LiveActivityService: ObservableObject {
         origin: String,
         destination: String
     ) async throws {
+        // Checked before ending the current activity so a refused start never
+        // silently replaces the trip the user is already tracking.
+        if let reason = Self.trackingUnavailableReason(for: train, to: destinationCode) {
+            throw LiveActivityError.trainNotTrackable(reason)
+        }
+
         // End any existing activity first
         await endCurrentActivity()
 
@@ -91,7 +121,8 @@ class LiveActivityService: ObservableObject {
             departureTime: train.getDepartureTime(fromStationCode: originCode) ?? train.departureTime,
             scheduledArrivalTime: scheduledArrivalTime,
             theme: "black",
-            dataSource: train.dataSource
+            dataSource: train.dataSource,
+            journeyDate: train.journeyDate
         )
         
         // Determine if train has departed user's origin
@@ -153,8 +184,8 @@ class LiveActivityService: ObservableObject {
                 self.isActivityActive = true
             }
 
-            // Subscribe to push token updates (async)
-            startPushTokenSubscription(for: activity, train: train, from: originCode, to: destinationCode)
+            // Subscribe to push token updates for the activity's lifetime (handles rotations)
+            observePushTokenUpdates(for: activity)
 
             // Watch for the user dismissing the activity (or the system ending it) so we
             // stop polling and unregister the push token instead of running as a zombie
@@ -262,28 +293,47 @@ class LiveActivityService: ObservableObject {
         updateTimer = nil
     }
     
+    /// Fetches fresh train details for the tracked run and caches them under the run's
+    /// own `journeyDate` (falling back to `now` for legacy activities started before
+    /// `journeyDate` was stored on `TrainActivityAttributes`).
+    func fetchAndCacheTrain(
+        for attributes: TrainActivityAttributes,
+        now: Date = Date(),
+        fetcher: (String, String?, Date?, String?) async throws -> TrainV2 = { id, fromStation, date, dataSource in
+            try await APIService.shared.fetchTrainDetails(
+                id: id,
+                fromStationCode: fromStation,
+                date: date,
+                dataSource: dataSource
+            )
+        }
+    ) async throws -> TrainV2 {
+        // Fetch train details. Pass journeyDate and dataSource so the backend resolves
+        // the exact overnight run and disambiguates colliding train IDs across systems.
+        let train = try await fetcher(
+            attributes.trainId,
+            attributes.originStationCode,
+            attributes.journeyDate,
+            attributes.dataSource
+        )
+
+        // Cache the fresh train data for instant loading in TrainDetailsView
+        // Use trainId (which is actually the train number) with the run's journey date
+        cacheService.cacheTrain(
+            train,
+            trainNumber: attributes.trainId,
+            date: attributes.journeyDate ?? now,
+            dataSource: attributes.dataSource
+        )
+
+        return train
+    }
+
     func fetchAndUpdateTrain() async {
         guard let activity = currentActivity else { return }
 
         do {
-            // Fetch train details. Pass dataSource so the backend can
-            // disambiguate when train IDs collide across transit systems.
-            let train = try await APIService.shared.fetchTrainDetails(
-                id: activity.attributes.trainId,
-                fromStationCode: activity.attributes.originStationCode,
-                dataSource: activity.attributes.dataSource
-            )
-
-            // Cache the fresh train data for instant loading in TrainDetailsView
-            // Use trainId (which is actually the train number) with today's date
-            await MainActor.run {
-                cacheService.cacheTrain(
-                    train,
-                    trainNumber: activity.attributes.trainId,
-                    date: Date(),
-                    dataSource: activity.attributes.dataSource
-                )
-            }
+            let train = try await fetchAndCacheTrain(for: activity.attributes)
 
             // Check for departure event (fires exactly once when train departs origin)
             let justDeparted = !hasDepartedOrigin &&
@@ -404,71 +454,80 @@ class LiveActivityService: ObservableObject {
     }
     
     // MARK: - Push Token Management
-    
-    private func startPushTokenSubscription(for activity: Activity<TrainActivityAttributes>, train: TrainV2, from originCode: String, to destinationCode: String) {
+
+    /// Observes `activity.pushTokenUpdates` for the full lifetime of the activity so initial
+    /// delivery and any mid-trip APNs token rotations are registered with the backend.
+    private func observePushTokenUpdates(for activity: Activity<TrainActivityAttributes>) {
         // Cancel any existing subscription
         pushTokenTask?.cancel()
 
-        pushTokenTask = Task { [weak self] in
-            guard let self = self else { return }
+        let activityId = activity.id
+        let attributes = activity.attributes
 
+        pushTokenTask = Task { [weak self] in
             print("🔄 Starting push token subscription for Live Activity...")
 
             for await pushToken in activity.pushTokenUpdates {
-                // Check for cancellation
                 if Task.isCancelled {
                     print("⚠️ Push token subscription cancelled")
                     break
                 }
 
-                #if DEBUG
-                print("📡 Received Live Activity push token: \(pushToken.prefix(20))...")
-                #endif
-
-                // Store the token for later use (e.g., unregistration)
-                await MainActor.run { [weak self] in
-                    self?.currentPushToken = pushToken
+                guard let self, self.currentActivity?.id == activityId else {
+                    break
                 }
 
-                // Register with backend
-                await self.registerPushToken(pushToken, for: train, from: originCode, to: destinationCode)
-
-                // We only need the first token, so break
-                break
+                await self.handlePushTokenUpdate(
+                    pushToken,
+                    activityId: activityId,
+                    attributes: attributes
+                )
             }
 
             print("✅ Push token subscription task completed")
         }
     }
-    
-    // MARK: - Push Token Registration
-    
-    private func registerPushToken(_ token: Data, for train: TrainV2, from originCode: String, to destinationCode: String) async {
-        let tokenString = token.map { String(format: "%02x", $0) }.joined()
+
+    /// Stores and registers a newly delivered push token, skipping unchanged duplicates.
+    func handlePushTokenUpdate(
+        _ pushToken: Data,
+        activityId: String,
+        attributes: TrainActivityAttributes,
+        register: (APIService.LiveActivityRegisterRequest) async throws -> Void = {
+            try await APIService.shared.registerLiveActivityToken($0)
+        }
+    ) async {
+        guard pushToken != currentPushToken else { return }
+
+        #if DEBUG
+        print("📡 Received Live Activity push token: \(pushToken.prefix(20))...")
+        #endif
+
+        // Store the token for later use (e.g., unregistration and rotation detection)
+        currentPushToken = pushToken
+
+        let tokenString = pushToken.map { String(format: "%02x", $0) }.joined()
         #if DEBUG
         print("🔧 Converting push token to string: \(tokenString.prefix(20))...")
         #endif
 
-        // Remove nested Task - we're already in async context
-        for activity in Activity<TrainActivityAttributes>.activities {
-            if activity.id == currentActivity?.id {
-                print("📤 Making HTTP request to register Live Activity token...")
-                do {
-                    try await APIService.shared.registerLiveActivityToken(
-                        pushToken: tokenString,
-                        activityId: activity.id,
-                        trainNumber: train.trainId,
-                        originCode: originCode,
-                        destinationCode: destinationCode,
-                        dataSource: train.dataSource
-                    )
-                    print("✅ Live Activity token registration successful")
-                } catch {
-                    print("❌ Live Activity token registration failed: \(error)")
-                }
-                break // Only register for the current activity
-            }
+        print("📤 Making HTTP request to register Live Activity token...")
+        do {
+            try await register(
+                APIService.LiveActivityRegisterRequest(
+                    pushToken: tokenString,
+                    activityId: activityId,
+                    attributes: attributes
+                )
+            )
+            print("✅ Live Activity token registration successful")
+        } catch {
+            print("❌ Live Activity token registration failed: \(error)")
         }
+    }
+
+    func resetPushTokenForTesting() {
+        currentPushToken = nil
     }
     
     // MARK: - Activity State Observation
@@ -495,23 +554,6 @@ class LiveActivityService: ObservableObject {
         }
     }
 
-    /// Recover the push token for an activity we adopted after relaunch (e.g. from
-    /// `checkCurrentActivity`), where we don't have the original train data needed
-    /// to re-register with the server. ActivityKit re-delivers the already-known
-    /// token to a new subscriber, so this just needs to capture it locally.
-    private func resubscribeToPushToken(for activity: Activity<TrainActivityAttributes>) {
-        pushTokenTask?.cancel()
-        pushTokenTask = Task { [weak self] in
-            for await token in activity.pushTokenUpdates {
-                if Task.isCancelled { return }
-                await MainActor.run { [weak self] in
-                    self?.currentPushToken = token
-                }
-                return
-            }
-        }
-    }
-
     // MARK: - Utilities
 
     private func checkCurrentActivity() {
@@ -528,7 +570,7 @@ class LiveActivityService: ObservableObject {
             self?.startPeriodicUpdates()
         }
 
-        resubscribeToPushToken(for: activity)
+        observePushTokenUpdates(for: activity)
         observeActivityState(activity)
 
         print("📱 Found existing Live Activity: \(activity.id)")
@@ -676,6 +718,7 @@ class LiveActivityService: ObservableObject {
 enum LiveActivityError: LocalizedError {
     case activitiesDisabled
     case invalidData(String)
+    case trainNotTrackable(String)
 
     var errorDescription: String? {
         switch self {
@@ -683,6 +726,8 @@ enum LiveActivityError: LocalizedError {
             return "Turn on Live Activities for TrackRat in Settings to track a train"
         case .invalidData(let message):
             return "Invalid data: \(message)"
+        case .trainNotTrackable(let reason):
+            return reason
         }
     }
 }

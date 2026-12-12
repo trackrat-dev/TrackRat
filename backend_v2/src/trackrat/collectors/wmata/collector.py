@@ -130,14 +130,8 @@ class WMATACollector:
                 error=str(e),
                 status_code=status_code,
             )
-            return {
-                "data_source": "WMATA",
-                "error": str(e),
-                "arrivals_fetched": 0,
-                "new_journeys": 0,
-                "updated": 0,
-                "completed": 0,
-            }
+            await session.rollback()
+            raise
 
         # Train positions are supplementary - don't fail if unavailable
         positions: list[WMATATrainPosition] = []

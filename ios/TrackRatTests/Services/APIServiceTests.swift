@@ -161,4 +161,58 @@ class APIServiceTests: XCTestCase {
             XCTAssertNoThrow(try apiService.validate(httpResponse(statusCode: statusCode)), "Status \(statusCode) should not throw")
         }
     }
+
+    // MARK: - Live Activity registration body (issue #2046)
+
+    private func encodedRegisterBody(_ body: APIService.LiveActivityRegisterRequest) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(body)
+        print("register body: \(String(data: data, encoding: .utf8) ?? "<binary>")")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// Tonight's 00:30 run is dated tomorrow. The body must carry that ET day,
+    /// whatever the device's time zone: 00:30 ET is still the previous evening
+    /// in California, where a local-time formatter would name today's run.
+    func testRegisterBodySendsTrainsJourneyDateAsEasternDay() throws {
+        let deviceTimeZone = NSTimeZone.default
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        defer { NSTimeZone.default = deviceTimeZone }
+
+        let departure = try XCTUnwrap(Date.fromISO8601("2026-12-01T00:30:00"))
+        let train = MockDataFactory.createMockTrainV2(trainId: "3830", departureTime: departure)
+        XCTAssertEqual(train.journeyDate, departure)
+
+        let json = try encodedRegisterBody(APIService.LiveActivityRegisterRequest(
+            pushToken: "tok", activityId: "act", train: train, originCode: "NY", destinationCode: "TR"
+        ))
+
+        XCTAssertEqual(json["journey_date"] as? String, "2026-12-01")
+        XCTAssertEqual(json["train_number"] as? String, "3830")
+        XCTAssertEqual(json["data_source"] as? String, "NJT")
+        XCTAssertEqual(json["origin_code"] as? String, "NY")
+        XCTAssertEqual(json["destination_code"] as? String, "TR")
+    }
+
+    /// The backend serializes journey_date as ET midnight ("2026-11-30T00:00:00");
+    /// round-tripping it must give back the same day, not the previous one.
+    func testRegisterBodyRoundTripsBackendJourneyDate() throws {
+        let journeyDate = try XCTUnwrap(Date.fromISO8601("2026-11-30T00:00:00"))
+        let json = try encodedRegisterBody(APIService.LiveActivityRegisterRequest(
+            pushToken: "tok", activityId: "act", trainNumber: "A99", originCode: "NY",
+            destinationCode: "WS", dataSource: "AMTRAK", journeyDate: journeyDate
+        ))
+        XCTAssertEqual(json["journey_date"] as? String, "2026-11-30")
+    }
+
+    /// Without a known run date the key is omitted, so the backend keeps its
+    /// date-window lookup; an empty data source is omitted the same way.
+    func testRegisterBodyOmitsUnknownJourneyDateAndEmptyDataSource() throws {
+        let json = try encodedRegisterBody(APIService.LiveActivityRegisterRequest(
+            pushToken: "tok", activityId: "act", trainNumber: "3830", originCode: "NY",
+            destinationCode: "TR", dataSource: "", journeyDate: nil
+        ))
+        XCTAssertNil(json["journey_date"])
+        XCTAssertNil(json["data_source"])
+        XCTAssertEqual(json["push_token"] as? String, "tok")
+    }
 }

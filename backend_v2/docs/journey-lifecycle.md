@@ -20,8 +20,8 @@ least one automatic writer that can clear it (see the invariant below):
 
 | Flag | Meaning | Set by | Cleared by | Blocks |
 |---|---|---|---|---|
-| `is_expired` | Row abandoned (feed lost the train / sustained mismatch) | 3-strike not-found / sustained-mismatch backstops in collectors | NJT: discovery reactivation (`reactivated_expired_train`). Amtrak: reobservation via JIT refresh, or the batch requeue of expired rows (#1500). SEPTA: a valid nonempty feed snapshot or successful JIT refresh reobserves omission-expired journeys. | JIT (`needs_refresh`), background collection candidacy |
-| `is_completed` | Run finished | Terminal-arrival detection; completion-on-expiry backstops; Amtrak `trainState == "Terminated"` | Nothing (final state) | JIT, batch collection, Live Activity updates end |
+| `is_expired` | Row abandoned (feed lost the train / sustained mismatch) | 3-strike not-found / sustained-mismatch backstops in collectors | NJT: discovery reactivation (`reactivated_expired_train`). Amtrak: reobservation via JIT refresh, or the batch requeue of expired rows (#1500). SEPTA: a valid nonempty feed snapshot or successful JIT refresh reobserves omission-expired journeys. GTFS-RT (SUBWAY, LIRR, MNR, BART, MBTA, Metra): reobservation in `_process_trip` or JIT `collect_journey_details` via `mta_common.update_journey_metadata` for non-completed, non-cancelled journeys (#1982, #2088). | JIT (`needs_refresh`), background collection candidacy |
+| `is_completed` | Run finished | Terminal-arrival detection; completion-on-expiry backstops (GTFS-RT: `mta_common.expire_unseen_journey` when the last live estimate is within `UNSEEN_COMPLETION_GRACE`, #2001); Amtrak `trainState == "Terminated"` | Nothing (final state) | JIT, batch collection, Live Activity updates end |
 | `is_cancelled` | Run annulled | NJT: API `STOP_STATUS` (all stops or terminal cancelled). Amtrak: `trainState == "Cancelled"` | Amtrak: reobservation. **NJT: nothing — known one-way door, issue #1498** | JIT, all scheduler NJT update queries, discovery fuzzy re-match |
 | `api_error_count` | Strike counter toward expiry | Incremented on not-found / mismatch | Reset on any successful fetch/reobservation (all collectors and paths that use it) | ≥3 triggers the expiry backstops |
 
@@ -41,6 +41,11 @@ failure cannot turn a trip that was visibly present into an omission strike.
 Regional Rail trips carry no service date of their own, so presence is keyed on
 the date resolved from the GTFS static schedule; only when that resolution fails
 is the strike suppressed for the train number across every recent service day.
+The strike that expires a journey also goes through
+`mta_common.expire_unseen_journey`, so a trip SEPTA drops near its terminal is
+completed rather than only expired (#2001): SEPTA removes many trips 0.5–4 min
+before their terminal estimate, and with a future estimate no longer
+schedule-inferred, nothing else would complete them.
 
 A failed fetch (`SeptaFeedFetchError`, including the collector's own fetch
 timeout) propagates out of `collect()` after rollback rather than being folded
@@ -62,9 +67,17 @@ of NJT's `TIME` / `DEP_TIME` fields, whose meaning depends on stop position
 
 | Stop position | `TIME` → `updated_arrival` | `DEP_TIME` → `updated_departure` |
 |---|---|---|
-| **Origin** | original schedule (immutable) | **live departure estimate — moves with delays** |
+| **Origin** | an earlier fixed time — **not** reliably the schedule (#2041) | **live departure estimate — moves with delays** |
 | **Intermediate** | **live arrival estimate — moves with delays** | original schedule (immutable) |
 | **Terminal** | **live arrival estimate** | usually absent; when present it can be a **later turnaround departure** (#1492) |
+
+`getTrainStopList` often omits `SCHED_DEP_DATE` at the origin. The origin's
+`TIME` is then not its scheduled departure — it runs a fixed 11–26 minutes
+ahead of the timetable for a given train (5719 NP 09:41 vs 10:02, 3855 NY 15:04
+vs 15:30). Storing it made every later collection fail `_is_same_journey`
+against the true `DEP_TIME` and locked ~160 trains a week out of collection
+(#2041). `JourneyCollector._origin_scheduled_departure` resolves the origin from
+`SCHED_DEP_DATE`, then the NJT GTFS static schedule, and only then `TIME`.
 
 `SCHED_DEP_DATE` / `SCHED_ARR_DATE` are the immutable schedule everywhere —
 always prefer them for schedule-to-schedule comparisons (#1496: comparing
@@ -151,16 +164,44 @@ position-dependent inversion above (DEP_TIME at the origin, TIME elsewhere).
 `journey_date` is the **service date of the train's origin departure**, not
 the date any code happened to run:
 
-- NJT discovery derives it from `SCHED_DEP_DATE` at the discovered station.
-- NJT schedule generation derives each train's date from its **earliest**
-  departure across all stations in the 27-hour window (#1499 — stamping the
-  run date created a zombie duplicate for every after-midnight departure;
-  per-item dates would split cross-midnight trains into two rows).
+- NJT discovery and the station-board refresh (`DepartureService`) both resolve
+  a board sighting against candidate rows in `{sighting_date - 1, sighting_date}`
+  (or `{today - 1, today, today + 1}` for the board refresh) via
+  `njt_row_for_board_item` (#2066): a candidate with a scheduled stop at the
+  polled station (matching equivalent codes such as `SC`/`SE`/`TS`) must match
+  the item's `SCHED_DEP_DATE` within `BOARD_STOP_MATCH_TOLERANCE_SECONDS`
+  (2 min), comparing `scheduled_departure` (or `scheduled_arrival`) only and
+  never falling back to the 6h origin-offset heuristic
+  (`njt_run_offset_seconds`) even when `has_complete_journey=False`. Without a
+  scheduled stop at the polled station, complete journeys
+  (`has_complete_journey=True`) are rejected with no fallback, while incomplete
+  rows (`has_complete_journey=False` — freshly discovered rows before
+  collection, or 1-stop `schedule.py` placeholders whose single stop is at
+  another station) fall back to the 6h offset. When no candidate matches,
+  discovery files a new row under `SCHED_DEP_DATE`'s date — or skips if that
+  date already holds a different run.
+- NJT schedule generation clusters each train's departures across the 27-hour
+  window into runs (>6h gap starts a new run) and dates each run by its
+  **earliest** departure (#1499 — stamping the run date created a zombie
+  duplicate for every after-midnight departure; per-item dates would split
+  cross-midnight trains into two rows). Any cluster starting within
+  `STALE_PRIOR_RUN_THRESHOLD_SECONDS` (6h) after midnight is skipped when it
+  matches the previous service day's row via `njt_row_for_board_item` (sharing
+  one rule with discovery and `DepartureService`) or collides with a later
+  cluster starting on the same date (#2157 — prevents last night's in-progress
+  tail from creating a phantom row or overwriting tonight's `scheduled_departure`).
 - Amtrak derives it from the first *surviving* feed stop's `schDep` —
   imperfect mid-run because the feed trims passed stations (see §4).
 - Queries over active NJT trains must use a yesterday-inclusive window
   (`journey_date >= today - 1`), never `== today`: after-midnight legs of a
   cross-midnight run carry the prior service date.
+- A train number alone does not name a run. Late in the evening an
+  overnight run is already dated tomorrow while today's row for the same
+  number is this morning's run, often completed. A consumer that knows which
+  run it means must carry its `journey_date` and match it exactly: Live
+  Activity tokens store the client's `journey_date`, and
+  `live_activity_journey_query` uses the date window only for tokens from
+  clients that predate it (#2046).
 
 ## 4. Amtrak feed semantics
 

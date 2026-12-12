@@ -381,7 +381,8 @@ class TestCongestionAnalyzer:
         """
         sql = _stop_pairs_cte("")
         assert "last_updated_at >= :cutoff_time" in sql
-        assert "journey_date >= CURRENT_DATE" in sql
+        assert "journey_date >= :min_journey_date" in sql
+        assert "journey_date <= :max_journey_date" in sql
         assert "LEAD(js.station_code) OVER w" in sql
 
     def test_stop_pairs_cte_admits_stale_cancellations(self):

@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { TripDetailsPage } from './TripDetailsPage';
-import { TrainDetails } from '../types';
+import { ServiceAlert, TrainDetails } from '../types';
 
 // The page reconstructs the whole trip from per-leg getTrainDetails responses,
 // so those are the only network calls we need to control.
@@ -14,6 +14,19 @@ const { getTrainDetails, getServiceAlerts } = vi.hoisted(() => ({
 vi.mock('../services/api', () => ({
   apiService: { getTrainDetails, getServiceAlerts },
 }));
+
+function makeAlert(overrides: Partial<ServiceAlert> = {}): ServiceAlert {
+  return {
+    alert_id: 'alert-1',
+    data_source: 'NJT',
+    alert_type: 'alert',
+    affected_route_ids: [],
+    header_text: 'Service disruption',
+    description_text: 'Details.',
+    active_periods: [],
+    ...overrides,
+  };
+}
 
 function makeTrain(overrides: Partial<TrainDetails>): TrainDetails {
   return {
@@ -104,5 +117,82 @@ describe('TripDetailsPage compact URL', () => {
     renderAt('/trip');
     expect(screen.getByText(/Trip details not available/)).toBeInTheDocument();
     expect(getTrainDetails).not.toHaveBeenCalled();
+  });
+
+  it('shows LIRR alerts with numeric GTFS affected_route_ids while keeping SEPTA_RR alerts line-scoped', async () => {
+    const lirrLeg = makeTrain({
+      train_id: '412',
+      line: { code: 'LIRR-PW', name: 'Port Washington Branch', color: '#C60C30' },
+      route: { origin: 'Port Washington', destination: 'New York Penn Station', origin_code: 'PW', destination_code: 'NY' },
+      data_source: 'LIRR',
+      stops: [
+        { station: { code: 'PW', name: 'Port Washington' }, stop_sequence: 1, scheduled_departure: '2026-04-01T08:00:00-04:00', has_departed_station: false },
+        { station: { code: 'NY', name: 'New York Penn Station' }, stop_sequence: 2, scheduled_arrival: '2026-04-01T08:40:00-04:00', has_departed_station: false },
+      ],
+    });
+    const septaLeg = makeTrain({
+      train_id: '719',
+      line: { code: 'SEPTA-TRE', name: 'Trenton Line', color: '#4F758B' },
+      route: { origin: 'Trenton', destination: 'Suburban Station', origin_code: 'SEPR90701', destination_code: 'SEPR90005' },
+      data_source: 'SEPTA_RR',
+      stops: [
+        { station: { code: 'SEPR90701', name: 'Trenton' }, stop_sequence: 1, scheduled_departure: '2026-04-01T09:00:00-04:00', has_departed_station: false },
+        { station: { code: 'SEPR90005', name: 'Suburban Station' }, stop_sequence: 2, scheduled_arrival: '2026-04-01T09:45:00-04:00', has_departed_station: false },
+      ],
+    });
+
+    getTrainDetails.mockImplementation((trainId: string) =>
+      Promise.resolve({ train: trainId === '412' ? lirrLeg : septaLeg })
+    );
+    getServiceAlerts.mockImplementation((source: string) => {
+      if (source === 'LIRR') {
+        return Promise.resolve({
+          alerts: [
+            makeAlert({
+              alert_id: 'lirr-9',
+              data_source: 'LIRR',
+              affected_route_ids: ['9'],
+              header_text: 'Port Washington Branch delays',
+            }),
+          ],
+          count: 1,
+        });
+      }
+      if (source === 'SEPTA_RR') {
+        return Promise.resolve({
+          alerts: [
+            makeAlert({
+              alert_id: 'septa-tre',
+              data_source: 'SEPTA_RR',
+              affected_route_ids: ['SEPTA-TRE'],
+              header_text: 'Trenton Line signal issue',
+            }),
+            makeAlert({
+              alert_id: 'septa-pao',
+              data_source: 'SEPTA_RR',
+              affected_route_ids: ['SEPTA-PAO'],
+              header_text: 'Paoli/Thorndale unrelated delay',
+            }),
+          ],
+          count: 2,
+        });
+      }
+      return Promise.resolve({ alerts: [], count: 0 });
+    });
+
+    renderAt('/trip?date=2026-04-01&legs=LIRR:412:PW:NY,SEPTA_RR:719:SEPR90701:SEPR90005&walk=0');
+
+    const lirrToggle = await screen.findByRole('button', {
+      name: /show service alerts \(1\): port washington branch delays/i,
+    });
+    fireEvent.click(lirrToggle);
+    expect(await screen.findByText('Port Washington Branch delays')).toBeInTheDocument();
+
+    const septaToggle = await screen.findByRole('button', {
+      name: /show service alerts \(1\): trenton line signal issue/i,
+    });
+    fireEvent.click(septaToggle);
+    expect(await screen.findByText('Trenton Line signal issue')).toBeInTheDocument();
+    expect(screen.queryByText('Paoli/Thorndale unrelated delay')).not.toBeInTheDocument();
   });
 });

@@ -93,30 +93,6 @@ struct AdvancedConfigurationView: View {
                     )
             )
 
-            // Show Departure Odds toggle
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Show Departure Odds (beta)")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                }
-
-                Spacer()
-
-                Toggle("", isOn: $appState.showDepartureOdds)
-                    .labelsHidden()
-                    .tint(.orange)
-            }
-            .padding()
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(.white.opacity(0.05))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(.white.opacity(0.1), lineWidth: 1)
-                    )
-            )
-
             // Segment Tap toggle
             HStack {
                 VStack(alignment: .leading, spacing: 4) {

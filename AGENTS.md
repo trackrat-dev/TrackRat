@@ -88,6 +88,11 @@ bash scripts/validate-staging.sh --coverage               # Include line-coverag
 bash scripts/validate-staging.sh https://apiv2.trackrat.net
 ```
 
+Every requested step runs even after an earlier one fails (#2002): a failing E2E step is
+exactly when logs and ground truth are most useful. The script ends with a per-step summary
+and exits non-zero if any step failed. The only early exit is an unreachable deployment
+(step 1 fails and `/health/live` does not answer).
+
 The individual steps can still be run separately if needed:
 
 ```bash
@@ -113,10 +118,13 @@ agency's own headline — rather than FAIL — when **every** line serving that 
 closed for planned work; weekend GO work otherwise makes hardcoded terminal-to-terminal
 pairs fail while the backend is entirely correct (#1771). Requiring *all* the pair's
 lines is deliberate: many lines carry some planned work at any hour, so excusing a pair
-because one of its lines is touched would suppress real outages. The `lines` field is
-left empty for LIRR/MNR (MTA publishes numeric route ids in alerts that don't match
-`route_topology`), for many-line trunks, and for sources that never emit `planned_work`
-alerts — an empty field means the route keeps its original strictness. Codes are
+because one of its lines is touched would suppress real outages. LIRR/MNR rows list MTA's
+numeric GTFS route ids (the alert namespace, e.g. `9` = Port Washington), pinned by
+`test_e2e_route_list.py` to every route serving the pair via `LIRR_ROUTES`/`MNR_ROUTES`;
+NJT, LIRR and MNR rows count only when the headline is closure-shaped, since NJT types every
+advisory as planned work and MTA's railroads tag system-wide notices against every route
+id (#1994). The `lines` field is left empty for many-line trunks and for sources that never
+emit `planned_work` alerts — an empty field means the route keeps its original strictness. Codes are
 restricted to what the alert parser actually emits: `route_topology.line_codes` carries
 pre-2026-03 Title-case database aliases (`Ra`, `Mo`, …) that never appear in an alert,
 and since every listed line must match, including them would silently make a pair
@@ -127,10 +135,26 @@ going genuinely dark. Subway *transfer* trip-search pairs use a different rule (
 its leg groups (`"L;4,5"` = the L, then the 4 or 5), and an empty result is a WARN only when some
 leg has **every** line that can serve it under a *suspension* — a `No [X] between …` or
 `[X] is suspended` headline for that line, classified against the full alert text. Skip-stops,
-local running, reduced frequency and single-station closures never excuse a transfer pair. Amtrak is likewise exempt from the "0 SCHEDULED trains" assertion
+local running and reduced frequency never excuse a transfer pair. A single-station closure
+(`No [X] at <stop>`) counts only when it closes the pair's own origin or destination, matched
+by the alert's `affected_stop_ids`, never by station name (#2008): the 7 closed at Flushing
+empties Flushing↔Astoria, while the N closed at Coney Island still leaves the D, F and Q. Amtrak is likewise exempt from the "0 SCHEDULED trains" assertion
 after 20:00 ET when at least one train is OBSERVED: the 00:45 job generates SCHEDULED
 rows for today *and* tomorrow, but the departures query window ends at 02:00 ET
-tomorrow, so an all-OBSERVED evening board is expected.
+tomorrow, so an all-OBSERVED evening board is expected. NJT gets the same exemption only
+on pairs whose GTFS board for tomorrow has no departure before 02:00 ET; pairs with
+post-midnight service stay strict (#2003). After 20:00 ET an empty board ("0 trains") is a
+WARN rather than a FAIL when `/trains/recent-departures` shows the pair ran in the last 4
+hours, since the route's service day is then over rather than dark. Earlier in the day, and
+always for SUBWAY, an empty board stays a FAIL: the GTFS merge keeps a working board
+non-empty, and `recent-departures` is a separate query that would mask a departures regression.
+
+Weekday-only (`w`) routes, and trip searches over their pairs, are skipped on weekends by
+the ET clock and on weekdays whose backend GTFS timetable has no trips on the pair
+(`/trains/departures?date=<today>&schedule_only=true`, `weekday_service_gap`). That is how
+weekday holidays are detected without a holiday list (#2017); a failed lookup counts as
+service. The same probe decides whether the W counts toward the Astoria transfer leg.
+PATH holidays are not detected: its expired calendar is matched by day of week only (#1419).
 
 **Ground Truth Validation:**
 
@@ -340,6 +364,13 @@ python3 scripts/generate_subway_data.py
 # (writes config/stations/septa_rr.py and septa_metro.py; --only rr|metro for one)
 python3 scripts/generate_septa_data.py
 
+# Capture RidePATH vs TrackRat PATH departures side by side, polled across a window (#2005;
+# defaults to the weekday 08:10-08:35 ET ground-truth failure window, JSON lines out)
+cd backend_v2 && poetry run python3 ../scripts/path-capture.py [base_url] [--start 08:10] [--end 08:35] [--interval 30] [--output FILE]
+
+# Replay HistoricalTrackPredictor over stored history as of T-lead_minutes (#2077)
+cd backend_v2 && poetry run python3 ../scripts/backtest-track-predictions.py --station GCT --source MNR --start 2026-12-01 --end 2026-12-28 [--lead-minutes 30] [--csv out.csv]
+
 # Generate route shape coordinates from GTFS for iOS map rendering
 cd backend_v2 && poetry run python3 ../scripts/generate_route_shapes.py
 
@@ -412,7 +443,7 @@ bash scripts/create-and-restore-db-then-train-model.sh
 - No real-time API available; times are scheduled only
 
 **Backend Data Collection (SEPTA Regional Rail - Unified GTFS-RT, delay-based):**
-- Single collector runs every 4 minutes over SEPTA's public `septarail-pa-us` GTFS-RT feed (no auth)
+- Single collector runs every 2 minutes over SEPTA's public `septarail-pa-us` GTFS-RT feed (no auth); faster than the other GTFS-RT systems because a delay-only feed drifts a full cycle on a train losing time (#2001)
 - Feed is **delay-based**: each stop_time_update carries a `delay` (seconds) keyed by `stop_sequence`, with no stop_id/absolute times — the collector joins the GTFS static schedule by exact `(trip_id, stop_sequence)` and applies the propagated delay to reconstruct absolute times, then reuses `mta_common` (`collectors/septa_rr/`)
 - Real-time, on-time-first; stable rider-facing train numbers (`trip_short_name`)
 
@@ -564,7 +595,7 @@ terraform apply -var="environment=production"
 
 **Deployment Triggers**: Push to `main` → staging, push to `production` → production.
 
-**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests, terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, or `webpage_v2/` changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime).
+**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests, terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, or `webpage_v2/` changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime by UDID, then `build-for-testing`, pre-boots the simulator, and runs `test-without-building` with parallel testing off so no clones are booted, #2042).
 
 ## GCP Log Viewing (Cloud Environment)
 
@@ -646,6 +677,7 @@ PYTHONPATH=/tmp/pylibs:$PYTHONPATH python3 .claude/scripts/gcp-logs.py --raw
 ### Tips
 
 - **Use the helper script first** — it handles hostname discovery and formats structured logs cleanly.
+- Discovery picks the newest instance whose hostname logged in the last 30 days and warns when it has not logged for over an hour (likely stopped — the logs shown are its last). "No instance has logged in the last 30 days" means the instance is missing, not that the query failed (#1994).
 - **Use file-analyzer sub-agent** for large result sets — save with `--output` then pass to file-analyzer.
 - `gcloud` CLI cannot be installed (blocked). grpc transport fails (SSL cert issues). Always use REST API.
 - Staging and production logs share the same GCP project — always filter by instance.

@@ -27,8 +27,8 @@ target_metadata = Base.metadata
 # then fall back to settings for normal operation
 database_url = os.getenv("DATABASE_URL")
 if database_url:
-    # Ensure it's a sync URL (remove asyncpg if present)
-    database_url = database_url.replace("+asyncpg", "")
+    # Ensure it's a sync URL (swap asyncpg for psycopg2 if present)
+    database_url = database_url.replace("+asyncpg", "+psycopg2")
 else:
     # Get from settings as usual
     settings = get_settings()

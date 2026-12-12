@@ -96,6 +96,24 @@ class TrainPosition(BaseModel):
     between_stations: bool = False
 
 
+class Crowding(BaseModel):
+    """How full a train is, as a rider-facing cue (see services/crowding.py)."""
+
+    level: Literal["EMPTY", "MANY_SEATS", "FEW_SEATS", "STANDING", "FULL"]
+    quieter_section: Literal["front", "middle", "rear"] | None = Field(
+        default=None, description="Clearly quietest third of the train, if any"
+    )
+    source: Literal["live", "forecast"]
+    observed_at: datetime | None = Field(
+        default=None, description="When a live reading was taken"
+    )
+    summary: str = Field(..., description="Plain-English cue to show riders")
+
+    @field_serializer("observed_at")
+    def serialize_dt(self, dt: datetime | None) -> str | None:
+        return serialize_eastern_datetime(dt)
+
+
 class TrainDeparture(BaseModel):
     """Train departure information for list view."""
 
@@ -124,6 +142,8 @@ class TrainDeparture(BaseModel):
     # Progress and prediction fields
     progress: JourneyProgress | None = None
     predicted_arrival: datetime | None = None
+    car_count: int | None = Field(default=None, description="Cars in the train")
+    crowding: Crowding | None = None
 
     @field_serializer("journey_date")
     def serialize_journey_date(self, journey_date: date) -> str:
@@ -240,6 +260,8 @@ class TrainDetails(BaseModel):
     # Progress and prediction fields
     progress: JourneyProgress | None = None
     predicted_arrival: datetime | None = None
+    car_count: int | None = Field(default=None, description="Cars in the train")
+    crowding: Crowding | None = None
 
     @field_serializer("journey_date")
     def serialize_journey_date(self, journey_date: date) -> str:
@@ -374,6 +396,15 @@ class NJTransitTrainData(BaseModel):
     DESTINATION: str
     TRANSFERAT: str = ""
     STOPS: list[NJTransitStopData]
+    # Passenger counts for trains with counters (collectors/njt/capacity.py).
+    CAPACITY: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("CAPACITY", mode="before")
+    @classmethod
+    def coerce_capacity(cls, v: Any) -> list[dict[str, Any]]:
+        if not isinstance(v, list):
+            return []
+        return [item for item in v if isinstance(item, dict)]
 
 
 # Amtrak API Models
@@ -867,6 +898,8 @@ class TripLeg(BaseModel):
     observation_type: str = "OBSERVED"
     is_cancelled: bool = False
     train_position: TrainPosition | None = None
+    car_count: int | None = None
+    crowding: Crowding | None = None  # at the boarding stop
 
     @field_serializer("journey_date")
     def serialize_journey_date(self, journey_date: date) -> str:

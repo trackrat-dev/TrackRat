@@ -4,7 +4,7 @@ Journey collection service for TrackRat V2.
 Collects complete journey details using the getTrainStopList API.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Any, cast
 
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import (
     NJTransitAPIError,
     NJTransitClient,
@@ -24,9 +25,10 @@ from trackrat.collectors.njt.refresh_outcome import (
     mark_refresh_attempted,
     mark_refresh_failed,
 )
-from trackrat.config.stations import get_station_name
+from trackrat.config.stations import expand_station_codes, get_station_name
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
 from trackrat.utils.locks import acquire_njt_journey_lock
 from trackrat.utils.sanitize import sanitize_track
@@ -49,6 +51,12 @@ from trackrat.utils.train import (
 
 logger = get_logger(__name__)
 
+# Furthest a GTFS origin departure may sit from the origin's TIME and still be
+# trusted as this run's schedule (issue #2041). TIME runs up to ~26 min ahead of
+# the timetable and moves later with a delay; a trip from the wrong service day
+# is ~24h off.
+ORIGIN_GTFS_MAX_OFFSET = timedelta(hours=3)
+
 
 class JourneyMatchResult(Enum):
     """Outcome of validating an NJT API response against a stored journey row.
@@ -61,6 +69,7 @@ class JourneyMatchResult(Enum):
     MATCH = "match"
     DEPARTURE_TIME_MISMATCH = "departure_time_mismatch"
     STALE_PRIOR_RUN = "stale_prior_run"
+    PRIOR_RUN_DATA = "prior_run_data"
 
 
 # A first-stop departure-time mismatch larger than this cannot be a real-world
@@ -71,6 +80,179 @@ class JourneyMatchResult(Enum):
 # daily displacement, so it cleanly separates "delayed today" from "yesterday's
 # reused train_id". See JourneyMatchResult.STALE_PRIOR_RUN and issue #1238.
 STALE_PRIOR_RUN_THRESHOLD_SECONDS = 6 * 3600
+
+
+def is_prior_run_response(
+    stored_departure: datetime | None, api_train_data: NJTransitTrainData
+) -> bool:
+    """True when a getTrainStopList response is an earlier service day's run.
+
+    The mirror image of STALE_PRIOR_RUN: getTrainStopList is keyed by train
+    number alone, and shortly after midnight NJT still returns *yesterday's*
+    completed run for it. Applied to today's row, that run's schedule, actuals
+    and DEPARTED flags mark a train that has not left yet as completed
+    (issue #1996). The API's first-stop schedule can never be legitimately
+    more than STALE_PRIOR_RUN_THRESHOLD_SECONDS *earlier* than the row's own
+    scheduled departure: a delay only moves times later, and a row discovered
+    at an intermediate station is at most one trip's running time past the
+    origin. Compared against ``scheduled_departure`` rather than
+    ``journey_date``, because a 23:50 origin discovered after midnight is
+    legitimately dated the next day.
+    """
+    if stored_departure is None or not api_train_data.STOPS:
+        return False
+    first_stop = api_train_data.STOPS[0]
+    dep_time = first_stop.SCHED_DEP_DATE or first_stop.DEP_TIME
+    if not dep_time:
+        return False
+    if stored_departure.tzinfo is None:
+        stored_departure = ET.localize(stored_departure)
+    api_departure = parse_njt_time(dep_time)
+    return (
+        stored_departure - api_departure
+    ).total_seconds() > STALE_PRIOR_RUN_THRESHOLD_SECONDS
+
+
+# Maximum gap between a candidate's stored scheduled stop time at the polled
+# station and a board item's SCHED_DEP_DATE for stop-level matching (#2066).
+# NJT's station-board SCHED_DEP_DATE uses 30-second increments while GTFS /
+# getTrainStopList can round to the minute, and terminal stops fall back from
+# scheduled_departure to scheduled_arrival (up to ~1 min dwell). 2 minutes
+# absorbs that rounding and dwell gap while staying far below the multi-hour
+# separation between distinct runs of any train number.
+BOARD_STOP_MATCH_TOLERANCE_SECONDS = 2 * 60
+
+
+def njt_run_offset_seconds(
+    stored_departure: datetime,
+    board_departure: datetime,
+) -> float | None:
+    """How far a board sighting is from a stop-less row's run, or None if another run's.
+
+    Fallback for candidate rows that have no scheduled stops yet (e.g. a row
+    discovery just created before collection). Rows with scheduled stops are
+    matched at the stop level instead (see ``njt_row_for_board_item``).
+
+    NJT reuses a train number across days, and rows are dated by origin
+    departure (#1499). A sighting belongs to a stop-less row when its departure
+    lies within ``STALE_PRIOR_RUN_THRESHOLD_SECONDS`` of the row's
+    ``scheduled_departure`` (either side, since a row discovered downstream
+    carries a later departure than the origin's).
+    """
+    if stored_departure.tzinfo is None:
+        stored_departure = ET.localize(stored_departure)
+    if board_departure.tzinfo is None:
+        board_departure = ET.localize(board_departure)
+    offset = abs((board_departure - stored_departure).total_seconds())
+    return offset if offset <= STALE_PRIOR_RUN_THRESHOLD_SECONDS else None
+
+
+def _njt_stop_match_offset_seconds(
+    stops: list[JourneyStop],
+    station_code: str,
+    board_departure: datetime,
+) -> float | None:
+    """Match a board sighting against a candidate's scheduled stop at station_code.
+
+    Matches across equivalent station codes (e.g. SC/SE/TS at Secaucus).
+    Compares against ``scheduled_departure`` (falling back to
+    ``scheduled_arrival``) only — never ``updated_departure`` or
+    ``updated_arrival``, whose NJT semantics depend on stop position
+    (docs/journey-lifecycle.md §2).
+    """
+    if board_departure.tzinfo is None:
+        board_departure = ET.localize(board_departure)
+    station_codes = set(expand_station_codes(station_code))
+    best: float | None = None
+    for stop in stops:
+        if stop.station_code not in station_codes:
+            continue
+        stop_sched = stop.scheduled_departure or stop.scheduled_arrival
+        if stop_sched is None:
+            continue
+        if stop_sched.tzinfo is None:
+            stop_sched = ET.localize(stop_sched)
+        offset = abs((board_departure - stop_sched).total_seconds())
+        if offset <= BOARD_STOP_MATCH_TOLERANCE_SECONDS and (
+            best is None or offset < best
+        ):
+            best = offset
+    return best
+
+
+def njt_row_for_board_item(
+    candidates: list[TrainJourney],
+    board_item: dict[str, Any],
+    today: date,
+    station_code: str,
+) -> TrainJourney | None:
+    """Pick the candidate row for the physical run a station-board item lists.
+
+    Shared by both NJT station-board writers (discovery and DepartureService)
+    so they agree on which run a sighting belongs to (issue #2066).
+
+    - When a candidate has a scheduled stop at ``station_code`` (including
+      equivalent codes such as SC/SE/TS), require that stop's scheduled time
+      to match the item's ``SCHED_DEP_DATE`` within
+      ``BOARD_STOP_MATCH_TOLERANCE_SECONDS`` (tier 0). If it disagrees, reject
+      the candidate with no fallback, even when ``has_complete_journey`` is
+      False.
+    - When a candidate has no scheduled stop at ``station_code``:
+      - If ``has_complete_journey`` is True, reject with no fallback (preserves
+        strictness against an evening run on day D absorbing a next-day
+        early-morning run on D+1 before D+1's row exists).
+      - If ``has_complete_journey`` is False (freshly discovered rows before
+        collection, or 1-stop ``schedule.py`` placeholders whose single stop
+        is at another station), fall back to ``njt_run_offset_seconds``
+        (tier 1).
+
+    An item without ``SCHED_DEP_DATE`` cannot be placed by time and keeps the
+    legacy rule (today's row). A malformed ``SCHED_DEP_DATE`` returns ``None``.
+    """
+    sched_dep = board_item.get("SCHED_DEP_DATE")
+    if not sched_dep:
+        return next((j for j in candidates if j.journey_date == today), None)
+    try:
+        board_departure = parse_njt_time(sched_dep)
+    except (ValueError, TypeError, OverflowError):
+        logger.warning(
+            "invalid_board_sched_dep_date",
+            train_id=board_item.get("TRAIN_ID"),
+            station_code=station_code,
+            sched_dep=sched_dep,
+        )
+        return None
+
+    station_codes = set(expand_station_codes(station_code))
+    best: TrainJourney | None = None
+    best_key: tuple[int, float] | None = None
+    for candidate in candidates:
+        stops = candidate.stops
+        has_scheduled_stop_at_station = any(
+            s.station_code in station_codes
+            and (s.scheduled_departure is not None or s.scheduled_arrival is not None)
+            for s in stops
+        )
+        if has_scheduled_stop_at_station:
+            offset = _njt_stop_match_offset_seconds(
+                stops, station_code, board_departure
+            )
+            tier = 0
+        elif candidate.has_complete_journey:
+            continue
+        else:
+            if candidate.scheduled_departure is None:
+                continue
+            offset = njt_run_offset_seconds(
+                candidate.scheduled_departure, board_departure
+            )
+            tier = 1
+        if offset is None:
+            continue
+        key = (tier, offset)
+        if best_key is None or key < best_key:
+            best, best_key = candidate, key
+    return best
 
 
 # Safety cap on the unobserved-train reconciliation sweep. If a single run would
@@ -112,7 +294,10 @@ def normalize_njt_stop_times(
     NJT API field semantics differ between origin and intermediate stops:
 
     At ORIGIN station:
-    - TIME = Original scheduled departure time (immutable)
+    - TIME = an earlier fixed time, NOT reliably the scheduled departure: when
+      SCHED_DEP_DATE is absent it runs 11-26 min ahead of the timetable for
+      some trains (issue #2041). Resolve the origin's schedule with
+      ``JourneyCollector._origin_scheduled_departure``, not from this value.
     - DEP_TIME = Actual/updated departure time (changes with delays)
 
     At INTERMEDIATE stops:
@@ -168,6 +353,63 @@ class JourneyCollector:
             njt_client: NJ Transit API client
         """
         self.njt_client = njt_client
+        self._gtfs_service = GTFSService()
+
+    async def _origin_scheduled_departure(
+        self,
+        session: AsyncSession,
+        journey: TrainJourney,
+        origin_stop: NJTransitStopData,
+    ) -> datetime | None:
+        """Scheduled departure at the train's origin (issue #2041).
+
+        SCHED_DEP_DATE is authoritative when present. getTrainStopList often
+        omits it at the origin, and the origin's TIME is then not the
+        schedule: it runs a fixed 11-26 minutes early for a given train
+        (5719 NP 09:41 vs 10:02, 3855 NY 15:04 vs 15:30). Storing it made every
+        later collection fail ``_is_same_journey`` against the true DEP_TIME.
+        The NJT GTFS static schedule is used instead, and TIME only when GTFS
+        has no trip for this train number stopping at the origin, or when the
+        GTFS time is more than ORIGIN_GTFS_MAX_OFFSET from TIME. That bound
+        rejects a trip from the wrong service day (an after-midnight departure
+        filed as 24:xx under the previous day resolves a day off), which would
+        lock the train out exactly as the early TIME does.
+        """
+        if origin_stop.SCHED_DEP_DATE:
+            return parse_njt_time(origin_stop.SCHED_DEP_DATE)
+        live_time = parse_njt_time(origin_stop.TIME) if origin_stop.TIME else None
+        if origin_stop.STATION_2CHAR and journey.train_id and journey.journey_date:
+            gtfs_departure = (
+                await self._gtfs_service.get_scheduled_departure_at_station(
+                    session,
+                    "NJT",
+                    journey.train_id,
+                    journey.journey_date,
+                    origin_stop.STATION_2CHAR,
+                )
+            )
+            if gtfs_departure and (
+                live_time is None
+                or abs(gtfs_departure - live_time) <= ORIGIN_GTFS_MAX_OFFSET
+            ):
+                return gtfs_departure
+            if gtfs_departure:
+                logger.warning(
+                    "origin_schedule_gtfs_implausible",
+                    train_id=journey.train_id,
+                    journey_date=str(journey.journey_date),
+                    origin=origin_stop.STATION_2CHAR,
+                    gtfs_departure=gtfs_departure.isoformat(),
+                    origin_time=live_time.isoformat() if live_time else None,
+                )
+                return live_time
+        logger.debug(
+            "origin_schedule_not_in_gtfs",
+            train_id=journey.train_id,
+            journey_date=str(journey.journey_date),
+            origin=origin_stop.STATION_2CHAR,
+        )
+        return live_time
 
     async def _expire_old_journeys(self, session: AsyncSession) -> None:
         """Expire stale incomplete NJT journeys to clean up the database.
@@ -283,7 +525,9 @@ class JourneyCollector:
         train_id for a later service day (STALE_PRIOR_RUN); a smaller skew may
         be a journey swap or a heavily delayed train (DEPARTURE_TIME_MISMATCH).
         An incomplete journey is accepted as MATCH unchecked: discovery may
-        have recorded the wrong origin or departure time.
+        have recorded the wrong origin or departure time. The one exception,
+        checked first for every row, is an earlier service day's run
+        (PRIOR_RUN_DATA, see ``is_prior_run_response``).
 
         Neither destination nor line code is an identity signal. NJT spells
         the same terminal differently across its APIs ("Newark Penn" vs
@@ -295,6 +539,31 @@ class JourneyCollector:
         catching a different run (issue #1878); update_journey_metadata adopts
         the API's destination instead.
         """
+
+        # Checked before anything is adopted from the response, and for
+        # incomplete rows too: the has_complete_journey gate below is exactly
+        # what let yesterday's run through onto today's row (issue #1996).
+        if is_prior_run_response(stored_journey.scheduled_departure, api_train_data):
+            first_stop = api_train_data.STOPS[0]
+            logger.info(
+                "journey_prior_run_data_detected",
+                journey_id=stored_journey.id,
+                train_id=stored_journey.train_id,
+                stored_departure=(
+                    stored_journey.scheduled_departure.isoformat()
+                    if stored_journey.scheduled_departure
+                    else None
+                ),
+                raw_api_sched_dep_date=first_stop.SCHED_DEP_DATE,
+                raw_api_dep_time=first_stop.DEP_TIME,
+                journey_date=(
+                    stored_journey.journey_date.isoformat()
+                    if stored_journey.journey_date
+                    else None
+                ),
+                has_complete_journey=stored_journey.has_complete_journey,
+            )
+            return JourneyMatchResult.PRIOR_RUN_DATA
 
         # Update line code if API provides a different one (likely more
         # accurate), canonicalized so NJT's own codes ("ML", "BC", ...) don't
@@ -662,9 +931,8 @@ class JourneyCollector:
                 # journeys never leaving the head of the oldest-first batch and
                 # from the JIT path re-asking on every station-board view;
                 # advancing the clock ends both. Bounding total daily volume is
-                # a different problem — the quota guard / circuit breaker the
-                # issue raises separately — and expiring live trains is not a
-                # substitute for it.
+                # a different problem — the upstream-5xx cooldown in client.py
+                # (#2007) — and expiring live trains is not a substitute for it.
                 mark_refresh_attempted(journey)
                 logger.warning(
                     "train_upstream_error_skipped",
@@ -734,6 +1002,15 @@ class JourneyCollector:
             await session.flush()
             return
 
+        if match_result is JourneyMatchResult.PRIOR_RUN_DATA:
+            # NJT is still serving an earlier service day's run for this
+            # train_id. Our row is fine and its own run is still ahead, so
+            # apply nothing and take no strike — the next poll gets today's
+            # run once NJT rolls over. Stamp so the oldest-first batch moves on.
+            mark_refresh_attempted(journey)
+            await session.flush()
+            return
+
         if match_result is JourneyMatchResult.DEPARTURE_TIME_MISMATCH:
             # The API's first-stop time is outside the 10-minute tolerance.
             # Usually a real-world delay rather than a journey swap, so we skip applying this snapshot but leave the
@@ -800,6 +1077,7 @@ class JourneyCollector:
 
         # Update stops
         await self.update_journey_stops(session, journey, train_data.STOPS)
+        await apply_njt_capacity(session, journey, train_data.CAPACITY or [])
 
         # Analyze any newly completed segments (for real-time predictions)
         # This runs immediately without waiting for journey completion
@@ -877,15 +1155,11 @@ class JourneyCollector:
                 # Reset complete journey flag so future validations are more lenient
                 journey.has_complete_journey = False
 
-            # Update scheduled departure from immutable schedule fields.
-            # At origin: TIME = original schedule, DEP_TIME = actual departure.
-            # SCHED_DEP_DATE is the most reliable source; TIME is the fallback.
-            # DEP_TIME is the actual departure and should NOT be used here.
-            sched_dep_candidate = None
-            if first_stop.SCHED_DEP_DATE:
-                sched_dep_candidate = parse_njt_time(first_stop.SCHED_DEP_DATE)
-            elif first_stop.TIME:
-                sched_dep_candidate = parse_njt_time(first_stop.TIME)
+            # Update scheduled departure from the immutable schedule. DEP_TIME
+            # is the live departure at the origin and must NOT be used here.
+            sched_dep_candidate = await self._origin_scheduled_departure(
+                session, journey, first_stop
+            )
 
             if sched_dep_candidate:
                 old_departure = journey.scheduled_departure
@@ -1095,7 +1369,16 @@ class JourneyCollector:
             # normalized values are live estimates at intermediate stops,
             # which drift as NJT revises predictions.
             best_scheduled_arrival = sched_arr or normalized["scheduled_arrival"]
-            best_scheduled_departure = sched_dep or normalized["scheduled_departure"]
+            if is_origin:
+                # The origin's normalized value is TIME, which is not the
+                # schedule there when SCHED_DEP_DATE is absent (issue #2041).
+                best_scheduled_departure = await self._origin_scheduled_departure(
+                    session, journey, stop_data
+                )
+            else:
+                best_scheduled_departure = (
+                    sched_dep or normalized["scheduled_departure"]
+                )
 
             # Find existing stop or create new
             stmt = select(JourneyStop).where(
@@ -1151,13 +1434,13 @@ class JourneyCollector:
                         station=stop_data.STATION_2CHAR,
                         is_origin=is_origin,
                         scheduled_arrival=(
-                            normalized["scheduled_arrival"].isoformat()
-                            if normalized["scheduled_arrival"]
+                            best_scheduled_arrival.isoformat()
+                            if best_scheduled_arrival
                             else None
                         ),
                         scheduled_departure=(
-                            normalized["scheduled_departure"].isoformat()
-                            if normalized["scheduled_departure"]
+                            best_scheduled_departure.isoformat()
+                            if best_scheduled_departure
                             else None
                         ),
                     )

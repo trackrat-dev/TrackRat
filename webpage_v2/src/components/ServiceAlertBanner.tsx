@@ -1,7 +1,7 @@
 import { useState, useMemo, useCallback } from 'react';
 import { apiService } from '../services/api';
 import { ServiceAlert, TransitSystem } from '../types';
-import { ALERT_CAPABLE_SYSTEMS } from '../data/stations';
+import { ALERT_CAPABLE_SYSTEMS, LINE_SCOPED_ALERT_SYSTEMS } from '../data/stations';
 import { usePolling } from '../utils/usePolling';
 import { AlertIcon, ElevatorIcon, WarningIcon, ChevronIcon } from './icons';
 
@@ -14,7 +14,7 @@ function AlertTypeIcon({ alertType, className }: { alertType: string; className?
 
 interface ServiceAlertBannerProps {
   dataSource: string;
-  /** Optional route/line IDs to filter alerts by relevance */
+  /** Optional route/line codes to filter alerts (applied only for LINE_SCOPED_ALERT_SYSTEMS) */
   routeIds?: string[];
 }
 
@@ -49,23 +49,32 @@ export function ServiceAlertBanner({ dataSource, routeIds }: ServiceAlertBannerP
   const [sectionExpanded, setSectionExpanded] = useState(false);
   const [failed, setFailed] = useState(false);
 
+  // Systems with backend service-alert collection (MTA, NJT, SEPTA).
+  const isAlertCapable = ALERT_CAPABLE_SYSTEMS.includes(dataSource as TransitSystem);
+  // Only filter by routeIds where TrackRat line codes share a vocabulary with
+  // the alert feed's affected_route_ids (issues #1625, #2097).
+  const effectiveRouteIds = LINE_SCOPED_ALERT_SYSTEMS.includes(dataSource as TransitSystem)
+    ? routeIds
+    : undefined;
+
   // Stabilize routeIds reference for the polling dependency. Copy before
   // sorting: callers pass shared arrays (the module-level `lineCodes` on a
   // `RouteDefinition`), and sorting in place would permanently reorder the
   // caller's data — which also feeds the `lines=` query string.
-  const routeIdsKey = useMemo(() => (routeIds ? [...routeIds].sort().join(',') : ''), [routeIds]);
-  // Systems with backend service-alert collection (MTA + NJT).
-  const isAlertCapable = ALERT_CAPABLE_SYSTEMS.includes(dataSource as TransitSystem);
+  const routeIdsKey = useMemo(
+    () => (effectiveRouteIds ? [...effectiveRouteIds].sort().join(',') : ''),
+    [effectiveRouteIds],
+  );
 
   const fetchAlerts = useCallback(async (signal?: AbortSignal) => {
     try {
       const res = await apiService.getServiceAlerts(dataSource, undefined, signal);
       let filtered = res.alerts;
-      // If routeIds provided, only show relevant alerts
-      if (routeIds && routeIds.length > 0) {
+      // If effectiveRouteIds provided, only show relevant alerts
+      if (effectiveRouteIds && effectiveRouteIds.length > 0) {
         filtered = filtered.filter(alert =>
           alert.affected_route_ids.length === 0 ||
-          alert.affected_route_ids.some(id => routeIds.includes(id))
+          alert.affected_route_ids.some(id => effectiveRouteIds.includes(id))
         );
       }
       setAlerts(filtered);
@@ -74,7 +83,7 @@ export function ServiceAlertBanner({ dataSource, routeIds }: ServiceAlertBannerP
       if (err instanceof DOMException && err.name === 'AbortError') return;
       setFailed(true);
     }
-    // routeIdsKey stands in for routeIds' contents (see useMemo above)
+    // routeIdsKey stands in for effectiveRouteIds' contents (see useMemo above)
   }, [dataSource, routeIdsKey]);
 
   usePolling(fetchAlerts, [dataSource, routeIdsKey], { intervalMs: ALERTS_POLL_MS, enabled: isAlertCapable });

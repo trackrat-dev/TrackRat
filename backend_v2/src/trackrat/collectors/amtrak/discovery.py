@@ -8,7 +8,7 @@ from typing import Any
 
 from structlog import get_logger
 
-from trackrat.collectors.amtrak.client import AmtrakClient
+from trackrat.collectors.amtrak.client import AmtrakClient, AmtrakCooldownError
 from trackrat.collectors.base import BaseDiscoveryCollector
 from trackrat.config.stations import AMTRAK_TO_INTERNAL_STATION_MAP
 from trackrat.models.api import AmtrakTrainData
@@ -71,6 +71,8 @@ class AmtrakDiscoveryCollector(BaseDiscoveryCollector):
             # Check each train to see if it stops at any discovery hub
             for train_list in all_trains.values():
                 for train in train_list:
+                    if train.provider != "Amtrak":
+                        continue
                     if self._stops_at_any_hub(train):
                         discovered_train_ids.append(train.trainID)
                         discovered_trains.append(train)
@@ -91,11 +93,20 @@ class AmtrakDiscoveryCollector(BaseDiscoveryCollector):
 
             return discovered_train_ids
 
+        except AmtrakCooldownError as e:
+            logger.warning("amtrak_discovery_skipped_cooldown", error=str(e))
+            # Re-raise so run_with_freshness_check records a failed run
+            # instead of bumping last_successful_run (issue #1507 / #2129).
+            raise
         except Exception as e:
             logger.error(
-                "amtrak_discovery_failed", error=str(e), error_type=type(e).__name__
+                "amtrak_discovery_failed",
+                error=str(e) or repr(e),
+                error_type=type(e).__name__,
             )
-            return []
+            # Re-raise so run_with_freshness_check records a failed run
+            # instead of bumping last_successful_run (issue #1507 / #2129).
+            raise
 
     async def run(self) -> dict[str, Any]:
         """Run the discovery collector with a database session.

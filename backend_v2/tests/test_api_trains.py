@@ -659,6 +659,8 @@ async def test_jit_timeout_preserves_stale_journey(client):
     mock_journey.last_updated_at = now - timedelta(minutes=2)
     mock_journey.has_complete_journey = True
     mock_journey.stops_count = 2
+    mock_journey.car_count = None
+    mock_journey.crowding = None
     mock_journey.is_cancelled = False
     mock_journey.cancellation_reason = None
     mock_journey.is_completed = False

@@ -5,6 +5,7 @@ Follows the simplified single-journey design documented in backend_v2/CLAUDE.md.
 """
 
 import itertools
+from datetime import date
 from typing import Any
 
 from sqlalchemy import (
@@ -27,7 +28,14 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.engine import Connection
-from sqlalchemy.orm import Mapped, Mapper, declarative_base, relationship, validates
+from sqlalchemy.orm import (
+    Mapped,
+    Mapper,
+    declarative_base,
+    relationship,
+    selectinload,
+    validates,
+)
 
 from trackrat.db.partitioning import (
     ensure_future_partitions_sync_for_table,
@@ -35,6 +43,10 @@ from trackrat.db.partitioning import (
 )
 
 Base = declarative_base()
+
+# Width of client-supplied train id columns. GTFS-scheduled subway ids are the
+# trip id untruncated and reach 34 chars (issue #1928).
+TRAIN_ID_MAX_LENGTH = 64
 
 
 class TrainJourney(Base):
@@ -83,6 +95,11 @@ class TrainJourney(Base):
     # Discovery track information (temporary storage)
     discovery_track = Column(String(5))
     discovery_station_code = Column(String(10))
+
+    # Crowding (services/crowding.py): cars in the train, and the latest live
+    # reading {"observed_at", "level", "quieter_section"}
+    car_count = Column(Integer)
+    crowding = Column(JSON)
 
     # Relationships — use lazy="raise_on_sql" to prevent accidental lazy loads
     # in async context, which cause greenlet_spawn errors (sqlalche.me/e/20/xd2s).
@@ -245,6 +262,11 @@ class JourneyStop(Base):
     pickup_only = Column(Boolean, default=False, nullable=False)
     dropoff_only = Column(Boolean, default=False, nullable=False)
 
+    # Crowding levels (services/crowding.py): the agency's forecast at this
+    # stop, and the train's level just after it left this stop
+    crowding_forecast = Column(String(15))
+    crowding_observed = Column(String(15))
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -361,6 +383,31 @@ def _create_journey_stops_partitions(
     )
 
 
+def load_journey_stops(start_date: date, end_date: date | None = None) -> Any:
+    """Return ``selectinload(TrainJourney.stops)`` bounded to a ``journey_date`` window.
+
+    ``journey_stops`` is RANGE-partitioned by ``journey_date`` (issue #1343).
+    A plain ``selectinload(TrainJourney.stops)`` emits ``WHERE journey_id IN (...)``
+    with no partition-key predicate and probes every partition; adding
+    ``TrainJourney.journey_date == JourneyStop.journey_date`` to the relationship's
+    ``primaryjoin`` instead forces SQLAlchemy to re-join ``train_journeys`` (since
+    ``journey_date`` is not part of its PK), which Postgres can plan as a Hash Join
+    scanning every partition. Bounding the loader via ``PropComparator.and_()``
+    emits a direct ``journey_stops`` query that prunes partitions at plan time and
+    stays SQLite-compatible (issue #2089).
+    """
+    if end_date is None or end_date == start_date:
+        return selectinload(
+            TrainJourney.stops.and_(JourneyStop.journey_date == start_date)
+        )
+    return selectinload(
+        TrainJourney.stops.and_(
+            JourneyStop.journey_date >= start_date,
+            JourneyStop.journey_date <= end_date,
+        )
+    )
+
+
 class DiscoveryRun(Base):
     """Train discovery tracking for monitoring and optimization."""
 
@@ -384,13 +431,19 @@ class LiveActivityToken(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     push_token = Column(String, unique=True, nullable=False)  # APNS token
     activity_id = Column(String, nullable=False)  # iOS Activity ID
-    train_number = Column(String(30), nullable=False)  # PATH IDs are ~21 chars
+    # Subway GTFS ids ("S6X-L0S2-6-1091-S01_055500_6..S02R") reach 34 chars.
+    train_number = Column(String(TRAIN_ID_MAX_LENGTH), nullable=False)
     origin_code = Column(String(10), nullable=False)  # e.g., "NY"
     destination_code = Column(String(10), nullable=False)  # e.g., "WAS"
     # Disambiguates journeys when train_number collides across systems.
     # Nullable so older clients that never sent it still receive updates
     # (with the legacy "first-match wins" behavior).
     data_source = Column(String(20), nullable=True)
+    # The run being followed (``train_journeys.journey_date``). Overnight runs
+    # are dated by their own departure, so one train number can have a
+    # completed run today and tonight's run tomorrow (issue #2046). Nullable:
+    # older clients don't send it and keep the 2-day window lookup.
+    journey_date = Column(Date, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     expires_at = Column(DateTime(timezone=True))  # Auto-expire after journey
     is_active = Column(Boolean, default=True, nullable=False)
@@ -447,7 +500,7 @@ class RouteAlertSubscription(Base):
     line_id = Column(String(30), nullable=True)
     from_station_code = Column(String(10), nullable=True)
     to_station_code = Column(String(10), nullable=True)
-    train_id = Column(String(30), nullable=True)
+    train_id = Column(String(TRAIN_ID_MAX_LENGTH), nullable=True)
     direction = Column(String(10), nullable=True)
     active_days = Column(
         Integer, default=127, nullable=False, server_default="127"
@@ -514,6 +567,9 @@ class ServiceAlert(Base):
     data_source = Column(String(20), nullable=False)  # SUBWAY, LIRR, MNR
     alert_type = Column(String(20), nullable=False)  # planned_work, alert, elevator
     affected_route_ids = Column(JSON, nullable=False)  # ["G", "4"] - GTFS route_ids
+    affected_stop_ids = Column(
+        JSON, nullable=False, server_default="[]"
+    )  # ["701"] - raw feed stop_ids
     header_text = Column(Text, nullable=False)  # English plain text header
     description_text = Column(Text, nullable=True)  # English plain text description
     active_periods = Column(
@@ -529,6 +585,22 @@ class ServiceAlert(Base):
         UniqueConstraint("alert_id", "data_source", name="uq_service_alert_id"),
         Index("idx_service_alert_active", "is_active", "data_source"),
     )
+
+    @staticmethod
+    def periods_active_at(
+        active_periods: list[dict[str, Any]] | None, epoch: float
+    ) -> bool:
+        """Whether any active period covers ``epoch`` (an open end never closes)."""
+        return any(
+            period.get("start") is not None
+            and period["start"] <= epoch
+            and (period.get("end") is None or epoch < period["end"])
+            for period in active_periods or []
+        )
+
+    def is_active_at(self, epoch: float) -> bool:
+        """Whether any active period covers ``epoch`` (an open end never closes)."""
+        return self.periods_active_at(self.active_periods, epoch)
 
 
 class SegmentTransitTime(Base):

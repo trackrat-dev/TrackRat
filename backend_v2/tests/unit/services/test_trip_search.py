@@ -24,6 +24,7 @@ from trackrat.config.transfer_points import (
     get_transfer_points,
 )
 from trackrat.models.api import (
+    Crowding,
     DataFreshness,
     LineInfo,
     SimpleStationInfo,
@@ -153,6 +154,24 @@ class TestDepartureToLeg:
         dep = _make_departure()
         leg = _departure_to_leg(dep)
         assert leg.train_position is not None
+
+    def test_carries_car_count_and_crowding(self):
+        dep = _make_departure()
+        dep.car_count = 10
+        dep.crowding = Crowding(
+            level="FEW_SEATS",
+            quieter_section="rear",
+            source="live",
+            observed_at=datetime.now(ET),
+            summary="Few seats left · more room in the back",
+        )
+        leg = _departure_to_leg(dep)
+        assert leg.car_count == 10
+        assert leg.crowding == dep.crowding
+
+    def test_unknown_crowding_stays_empty(self):
+        leg = _departure_to_leg(_make_departure())
+        assert leg.car_count is None and leg.crowding is None
 
 
 class TestMakeDirectTrip:
@@ -2594,3 +2613,296 @@ class TestInlineJitOptOut:
 
         assert stub.calls, "Expected the complex substitution to issue queries"
         self._assert_all_opted_out(stub.calls)
+
+
+class TestDelayedLeg2Ordering:
+    """Issue #2092: leg-2 matching must order candidates by effective departure
+    time rather than assuming DepartureService's scheduled_time order.
+
+    DepartureService._merge_departures sorts by ``scheduled_time``. When an
+    earlier-scheduled leg-2 train is delayed past ``latest_leg2``, breaking on
+    it previously discarded every subsequent on-time leg-2 connection; when it
+    was delayed within the window, breaking on the first match picked the
+    delayed train over an earlier-departing on-time train behind it.
+    """
+
+    class _StubResponse:
+        def __init__(self, deps: list[TrainDeparture]):
+            self.departures = deps
+
+    class _StubSession:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _StubDepartureService:
+        def __init__(
+            self,
+            leg1_deps: list[TrainDeparture],
+            leg2_deps: list[TrainDeparture],
+        ) -> None:
+            self._leg1 = leg1_deps
+            self._leg2 = leg2_deps
+
+        async def get_departures(self, **kwargs):  # noqa: ANN003 - test stub
+            frm = kwargs.get("from_station")
+            to = kwargs.get("to_station")
+            if frm == "TR" and to == "NP":
+                return TestDelayedLeg2Ordering._StubResponse(self._leg1)
+            if frm == "PNK" and to == "PGR":
+                return TestDelayedLeg2Ordering._StubResponse(self._leg2)
+            return TestDelayedLeg2Ordering._StubResponse([])
+
+    def _patch(self, monkeypatch, leg1_deps, leg2_deps):
+        from trackrat.services import trip_search as ts_mod
+
+        stub = self._StubDepartureService(leg1_deps, leg2_deps)
+        monkeypatch.setattr(ts_mod, "DepartureService", lambda: stub)
+        monkeypatch.setattr(ts_mod, "get_session", lambda: self._StubSession())
+
+    @staticmethod
+    def _dep(
+        train_id: str,
+        *,
+        from_code: str,
+        to_code: str,
+        data_source: str,
+        sched_dep: datetime,
+        sched_arr: datetime,
+        upd_dep: datetime | None = None,
+        upd_arr: datetime | None = None,
+    ) -> TrainDeparture:
+        dep = _make_departure(
+            train_id=train_id,
+            from_code=from_code,
+            from_name=from_code,
+            to_code=to_code,
+            to_name=to_code,
+            dep_time=sched_dep,
+            arr_time=sched_arr,
+            data_source=data_source,
+            line_code="NE" if data_source == "NJT" else "NWK-WTC",
+        )
+        dep.departure.updated_time = upd_dep
+        if dep.arrival:
+            dep.arrival.updated_time = upd_arr
+        return dep
+
+    @pytest.mark.asyncio
+    async def test_heavily_delayed_leg2_does_not_drop_on_time_connection(
+        self, monkeypatch
+    ):
+        """A leg-2 train delayed past latest_leg2 must not break the loop and
+        discard on-time connections scheduled later."""
+        base = datetime(2026, 5, 1, 17, 0, tzinfo=ET)
+        leg1 = [
+            self._dep(
+                "NJT_1",
+                from_code="TR",
+                to_code="NP",
+                data_source="NJT",
+                sched_dep=base - timedelta(minutes=50),
+                sched_arr=base,
+            )
+        ]
+        # Scheduled-time order (matches DepartureService._merge_departures):
+        # 17:05 delayed 65 min to 18:10 (> latest_leg2 of 18:00), then 17:15 on time.
+        leg2 = [
+            self._dep(
+                "PATH_DELAYED",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=5),
+                upd_dep=base + timedelta(minutes=70),
+                sched_arr=base + timedelta(minutes=25),
+                upd_arr=base + timedelta(minutes=90),
+            ),
+            self._dep(
+                "PATH_ON_TIME",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=15),
+                upd_dep=base + timedelta(minutes=15),
+                sched_arr=base + timedelta(minutes=35),
+                upd_arr=base + timedelta(minutes=35),
+            ),
+        ]
+        self._patch(monkeypatch, leg1, leg2)
+
+        result = await search_trips(
+            db=None,  # type: ignore[arg-type]
+            from_station="TR",
+            to_station="PGR",
+            data_sources=["NJT", "PATH"],
+        )
+
+        assert result.metadata["search_type"] == "transfer", result.metadata
+        assert len(result.trips) == 1, f"Expected 1 trip, got {len(result.trips)}"
+        assert result.trips[0].legs[1].train_id == "PATH_ON_TIME"
+
+    @pytest.mark.asyncio
+    async def test_on_time_leg2_chosen_over_delayed_earlier_scheduled_leg2(
+        self, monkeypatch
+    ):
+        """When an earlier-scheduled leg-2 train is delayed within the window,
+        a later-scheduled on-time train that departs earlier must be chosen."""
+        base = datetime(2026, 5, 1, 17, 0, tzinfo=ET)
+        leg1 = [
+            self._dep(
+                "NJT_1",
+                from_code="TR",
+                to_code="NP",
+                data_source="NJT",
+                sched_dep=base - timedelta(minutes=50),
+                sched_arr=base,
+            )
+        ]
+        # 17:05 delayed to 17:45 (still inside 18:00 window), followed by 17:15 on time.
+        leg2 = [
+            self._dep(
+                "PATH_DELAYED_45",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=5),
+                upd_dep=base + timedelta(minutes=45),
+                sched_arr=base + timedelta(minutes=25),
+                upd_arr=base + timedelta(minutes=65),
+            ),
+            self._dep(
+                "PATH_ON_TIME_15",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=15),
+                upd_dep=base + timedelta(minutes=15),
+                sched_arr=base + timedelta(minutes=35),
+                upd_arr=base + timedelta(minutes=35),
+            ),
+        ]
+        self._patch(monkeypatch, leg1, leg2)
+
+        result = await search_trips(
+            db=None,  # type: ignore[arg-type]
+            from_station="TR",
+            to_station="PGR",
+            data_sources=["NJT", "PATH"],
+        )
+
+        assert len(result.trips) == 1
+        assert result.trips[0].legs[1].train_id == "PATH_ON_TIME_15"
+        assert result.trips[0].arrival_time == base + timedelta(minutes=35)
+
+    @pytest.mark.asyncio
+    async def test_delayed_leg2_still_matched_when_earlier_on_time_train_missed(
+        self, monkeypatch
+    ):
+        """A delayed earlier-scheduled leg-2 train remains catchable when the
+        on-time train behind it has already departed before leg-1 arrives."""
+        base = datetime(2026, 5, 1, 17, 0, tzinfo=ET)
+        leg1 = [
+            self._dep(
+                "NJT_1",
+                from_code="TR",
+                to_code="NP",
+                data_source="NJT",
+                sched_dep=base - timedelta(minutes=30),
+                sched_arr=base + timedelta(minutes=20),
+            )
+        ]
+        leg2 = [
+            self._dep(
+                "PATH_DELAYED_CATCHABLE",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=5),
+                upd_dep=base + timedelta(minutes=40),
+                sched_arr=base + timedelta(minutes=25),
+                upd_arr=base + timedelta(minutes=60),
+            ),
+            self._dep(
+                "PATH_ON_TIME_MISSED",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=15),
+                upd_dep=base + timedelta(minutes=15),
+                sched_arr=base + timedelta(minutes=35),
+                upd_arr=base + timedelta(minutes=35),
+            ),
+            self._dep(
+                "PATH_ON_TIME_LATER",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=55),
+                upd_dep=base + timedelta(minutes=55),
+                sched_arr=base + timedelta(minutes=75),
+                upd_arr=base + timedelta(minutes=75),
+            ),
+        ]
+        self._patch(monkeypatch, leg1, leg2)
+
+        result = await search_trips(
+            db=None,  # type: ignore[arg-type]
+            from_station="TR",
+            to_station="PGR",
+            data_sources=["NJT", "PATH"],
+        )
+
+        assert len(result.trips) == 1
+        assert result.trips[0].legs[1].train_id == "PATH_DELAYED_CATCHABLE"
+
+    @pytest.mark.asyncio
+    async def test_same_effective_departure_prefers_earlier_arrival(self, monkeypatch):
+        """When two leg-2 candidates share the same effective departure time,
+        prefer the one that reaches the destination sooner."""
+        base = datetime(2026, 5, 1, 17, 0, tzinfo=ET)
+        leg1 = [
+            self._dep(
+                "NJT_1",
+                from_code="TR",
+                to_code="NP",
+                data_source="NJT",
+                sched_dep=base - timedelta(minutes=50),
+                sched_arr=base,
+            )
+        ]
+        leg2 = [
+            self._dep(
+                "PATH_LOCAL",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=15),
+                upd_dep=base + timedelta(minutes=15),
+                sched_arr=base + timedelta(minutes=55),
+                upd_arr=base + timedelta(minutes=55),
+            ),
+            self._dep(
+                "PATH_EXPRESS",
+                from_code="PNK",
+                to_code="PGR",
+                data_source="PATH",
+                sched_dep=base + timedelta(minutes=15),
+                upd_dep=base + timedelta(minutes=15),
+                sched_arr=base + timedelta(minutes=35),
+                upd_arr=base + timedelta(minutes=35),
+            ),
+        ]
+        self._patch(monkeypatch, leg1, leg2)
+
+        result = await search_trips(
+            db=None,  # type: ignore[arg-type]
+            from_station="TR",
+            to_station="PGR",
+            data_sources=["NJT", "PATH"],
+        )
+
+        assert len(result.trips) == 1
+        assert result.trips[0].legs[1].train_id == "PATH_EXPRESS"

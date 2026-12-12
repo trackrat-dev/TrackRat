@@ -30,6 +30,9 @@ from trackrat.config.route_topology import (
     models_directions_separately,
 )
 from trackrat.config.stations import STATION_NAMES
+from trackrat.config.stations.lirr import LIRR_ROUTES
+from trackrat.config.stations.mnr import MNR_ROUTES
+from trackrat.config.stations.subway import SUBWAY_GTFS_STOP_TO_INTERNAL_MAP
 
 E2E_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "e2e-api-test.sh"
 
@@ -41,11 +44,11 @@ FIELD_NAMES = ("label", "from", "to", "data_source", "ml_station", "flags", "lin
 # so a typo here would quietly stop skipping a route it meant to skip.
 VALID_FLAGS = set("ws")
 
-# e2e-api-test.sh:359-365: sources that can never produce a `planned_work`
-# service-alert row. A `lines` value on one of these can never match the
-# planned-work index, so it is dead weight that reads as though the row were
-# excusable. Only these two sources may carry `lines`.
-SOURCES_THAT_CAN_EMIT_PLANNED_WORK = {"NJT", "SUBWAY"}
+# The ROUTES `lines` notes in e2e-api-test.sh: sources that can produce a
+# `planned_work` service-alert row. A `lines` value on any other source can never
+# match the planned-work index, so it is dead weight that reads as though the
+# row were excusable. Only these sources may carry `lines`.
+SOURCES_THAT_CAN_EMIT_PLANNED_WORK = {"NJT", "SUBWAY", "LIRR", "MNR"}
 
 
 def _parse_routes() -> list[tuple[int, str]]:
@@ -337,8 +340,8 @@ def _shell_function(name: str) -> str:
     return match.group(0)
 
 
-def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], str]:
-    """Run the indexer on `alerts`; return {(route_id, headline): suspended}."""
+def _index_rows(tmp_path: Path, alerts: list[dict]) -> list[list[str]]:
+    """Run the indexer on `alerts`; return its TSV rows, split into columns."""
     alerts_file, tsv = tmp_path / "alerts.json", tmp_path / "planned_work.tsv"
     alerts_file.write_text(json.dumps({"alerts": alerts}))
     script = tmp_path / "indexer.py"
@@ -348,18 +351,31 @@ def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], st
     )
     rows = [line.split("\t") for line in tsv.read_text().splitlines()]
     print("indexed rows:", *rows, sep="\n  ")
-    assert all(len(r) == 4 for r in rows), f"expected 4 TSV columns: {rows}"
-    return {(route, headline): suspended for _, route, headline, suspended in rows}
+    assert all(len(r) == 5 for r in rows), f"expected 5 TSV columns: {rows}"
+    return rows
 
 
-def _subway_alert(header_text: str, *routes: str) -> dict:
-    # No active_periods: the indexer treats the alert as in force now.
+def _run_indexer(tmp_path: Path, alerts: list[dict]) -> dict[tuple[str, str], str]:
+    """Run the indexer on `alerts`; return {(route_id, headline): suspended}."""
     return {
+        (route, headline): suspended
+        for _, route, headline, suspended, _ in _index_rows(tmp_path, alerts)
+    }
+
+
+def _subway_alert(
+    header_text: str, *routes: str, stop_ids: list[str] | None = None
+) -> dict:
+    # No active_periods: the indexer treats the alert as in force now.
+    alert = {
         "alert_type": "planned_work",
         "data_source": "SUBWAY",
         "header_text": header_text,
         "affected_route_ids": list(routes),
     }
+    if stop_ids is not None:
+        alert["affected_stop_ids"] = stop_ids
+    return alert
 
 
 # Two clauses, each suspending a different line; the [6] one starts past the
@@ -424,7 +440,81 @@ def test_indexer_classifies_each_line_of_a_multi_clause_alert(tmp_path: Path) ->
     )
 
 
-def _legs_note(tmp_path: Path, rows: list[tuple[str, str, str, str]], *args: str):
+@pytest.mark.parametrize(
+    "alert,expected",
+    [
+        # The #1978 alert, as MTA publishes it: the stop entity is the parent id.
+        (
+            _subway_alert(
+                "In Queens, no [7] at Flushing-Main St", "7", stop_ids=["701"]
+            ),
+            {"7": "S701"},
+        ),
+        # Only the row whose own line is closed at the stop gets the stops.
+        (
+            _subway_alert(
+                "In Manhattan, no [4] at 86 St. [5] runs local",
+                "4",
+                "5",
+                stop_ids=["626"],
+            ),
+            {"4": "S626", "5": ""},
+        ),
+        # Two lines closed at different stations in one alert: the stop list
+        # does not say whose stop is whose, so neither row claims one.
+        (
+            _subway_alert(
+                "In Manhattan, no [4] at 86 St and no [6] at 125 St",
+                "4",
+                "6",
+                stop_ids=["626", "621"],
+            ),
+            {"4": "", "6": ""},
+        ),
+        # A segment suspension lists every stop it covers; those are not
+        # station closures, and suspension is already marked in its own column.
+        (
+            _subway_alert(
+                "No [L] between Lorimer St and 8 Av", "L", stop_ids=["L10", "L01"]
+            ),
+            {"L": ""},
+        ),
+        # An API that predates affected_stop_ids leaves the column empty.
+        (_subway_alert("In Queens, no [7] at Flushing-Main St", "7"), {"7": ""}),
+        # Outside the subway the "S" + stop id station-code rule does not hold.
+        (
+            {
+                **_subway_alert("No [9] at Port Washington", "9", stop_ids=["141"]),
+                "data_source": "LIRR",
+            },
+            {"9": ""},
+        ),
+    ],
+)
+def test_indexer_lists_stations_closed_to_the_rows_own_line(
+    tmp_path: Path, alert: dict, expected: dict[str, str]
+) -> None:
+    rows = _index_rows(tmp_path, [alert])
+    closed = {route: closed_stops for _, route, _, _, closed_stops in rows}
+    assert closed == expected, f"{alert['header_text']!r}: closed_stops {closed}"
+
+
+def test_subway_station_codes_are_s_plus_gtfs_parent_stop_id() -> None:
+    """The indexer turns an alert's stop ids into station codes by prefixing "S".
+
+    That only matches trip-search pair codes while every subway station code is
+    exactly "S" + its GTFS parent stop id.
+    """
+    mismatched = {
+        stop_id: code
+        for stop_id, code in SUBWAY_GTFS_STOP_TO_INTERNAL_MAP.items()
+        if code != f"S{stop_id}"
+    }
+    print(f"{len(SUBWAY_GTFS_STOP_TO_INTERNAL_MAP)} subway stops checked")
+    assert not mismatched, f"station codes not 'S' + stop id: {mismatched}"
+
+
+def _legs_note(tmp_path: Path, rows: list[tuple[str, ...]], *args: str):
     """Call a note function from the script with a fixture planned_work.tsv.
 
     `args` is the function name followed by its arguments. Returns (exit code,
@@ -433,12 +523,16 @@ def _legs_note(tmp_path: Path, rows: list[tuple[str, str, str, str]], *args: str
     (tmp_path / "planned_work.tsv").write_text(
         "".join("\t".join(r) + "\n" for r in rows)
     )
-    njt_re = re.search(r"^NJT_CLOSURE_RE=.*$", E2E_SCRIPT.read_text(), re.MULTILINE)
-    assert njt_re, "NJT_CLOSURE_RE assignment not found"
+    text = E2E_SCRIPT.read_text()
+    gate = [
+        re.search(rf"^{name}=.*$", text, re.MULTILINE)
+        for name in ("CLOSURE_GATED_SOURCES", "CLOSURE_HEADLINE_RE")
+    ]
+    assert all(gate), "closure-gate assignments not found"
     program = "\n".join(
         [
             f"TMPDIR='{tmp_path}'",
-            njt_re.group(0),
+            *(m.group(0) for m in gate),
             _shell_function("planned_work_note"),
             _shell_function("required_legs_note"),
             '"$@"',
@@ -493,6 +587,80 @@ def test_required_legs_match_only_the_given_source(tmp_path: Path) -> None:
 def test_required_legs_empty_never_excuses(tmp_path: Path) -> None:
     rc, _ = _legs_note(tmp_path, [L_SUSPENDED], "required_legs_note", "SUBWAY", "")
     assert rc == 1
+
+
+# "no [X] at <stop>" rows, as the indexer writes them (issue #2008).
+SEVEN_AT_FLUSHING = (
+    "SUBWAY",
+    "7",
+    "In Queens, no [7] at Flushing-Main St",
+    "0",
+    "S701",
+)
+SEVEN_AT_WILLETS = (
+    "SUBWAY",
+    "7",
+    "In Queens, no [7] at Mets-Willets Point",
+    "0",
+    "S702",
+)
+N_AT_CONEY_ISLAND = (
+    "SUBWAY",
+    "N",
+    "In Brooklyn, no [N] at Coney Island-Stillwell Av",
+    "0",
+    "SD43",
+)
+
+
+@pytest.mark.parametrize("endpoints", ["S701 SR01", "SR01 S701"])
+def test_required_legs_excused_when_the_pairs_own_endpoint_is_closed(
+    tmp_path: Path, endpoints: str
+) -> None:
+    """#1978: only the 7 reaches Flushing, so closing it there empties the pair.
+
+    Both search directions pass the same leg groups, so the endpoint may be
+    either the origin or the destination.
+    """
+    rc, out = _legs_note(
+        tmp_path,
+        [SEVEN_AT_FLUSHING],
+        "required_legs_note",
+        "SUBWAY",
+        "7;N,W",
+        endpoints,
+    )
+    assert (rc, out) == (0, SEVEN_AT_FLUSHING[2])
+
+
+def test_required_legs_not_excused_when_another_station_is_closed(
+    tmp_path: Path,
+) -> None:
+    """Willets Point closed leaves Flushing↔Astoria a ridable trip."""
+    rc, out = _legs_note(
+        tmp_path,
+        [SEVEN_AT_WILLETS],
+        "required_legs_note",
+        "SUBWAY",
+        "7;N,W",
+        "S701 SR01",
+    )
+    assert (rc, out) == (1, "")
+
+
+def test_required_legs_not_excused_while_other_lines_serve_the_closed_endpoint(
+    tmp_path: Path,
+) -> None:
+    """The N closed at Coney Island leaves the D, F and Q to reach it."""
+    rc, out = _legs_note(
+        tmp_path,
+        [N_AT_CONEY_ISLAND],
+        "required_legs_note",
+        "SUBWAY",
+        "A;D,F,N,Q",
+        "SA02 SD43",
+    )
+    assert (rc, out) == (1, "")
 
 
 def test_lines_rule_still_accepts_any_planned_work(tmp_path: Path) -> None:
@@ -563,3 +731,557 @@ def test_leg_groups_are_well_formed_subway_line_codes(
         f"{sorted(unknown)}, which are not SUBWAY line codes in route_topology; "
         f"no alert row can ever match them, so that leg can never be excused"
     )
+
+
+# ── Weekday-only pairs in trip search (#1970) ───────────────────────
+# The ROUTES `w` flag skipped PATH HOB-WTC departures on weekends, but the
+# trip-search call over the same pair restated nothing, so every Saturday
+# reported "0 trips" plus an ASYMMETRY FAIL for a line that doesn't run.
+
+TRIP_BIDI_STUBS = """
+BOLD=""; NC=""; DOW_NAME="Saturday"; API="http://api"; TODAY="2026-11-26"
+API_CODE=200; TIMETABLE='[{}]'
+api() {
+  echo "$1" >> "$TMPDIR/api_calls.txt"
+  printf '{"departures": %s}' "$TIMETABLE" > "$TMPDIR/resp.json"
+  echo "$API_CODE"
+}
+station_system() { :; }
+is_source_disabled() { return 1; }
+skip() { echo "SKIP $*"; }
+fail() { echo "FAIL $*"; }
+trip_test() { echo "TRIP $2->$3"; return 0; }
+"""
+
+
+def _api_calls(tmp_path: Path) -> list[str]:
+    """URLs the stubbed `api` was asked for, in order."""
+    calls = tmp_path / "api_calls.txt"
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+def _run_bash(tmp_path: Path, routes: list[str], body: str) -> tuple[int, str]:
+    """Run `body` with ROUTES set to `routes` and the real helper functions."""
+    array = " ".join(f'"{r}"' for r in routes)
+    script = tmp_path / "harness.sh"
+    script.write_text(
+        f'TMPDIR="{tmp_path}"\nROUTES=({array})\n{TRIP_BIDI_STUBS}\n'
+        f"{_shell_function('has_timetable_today')}\n"
+        f"{_shell_function('weekday_service_gap')}\n"
+        f"{_shell_function('is_weekday_only_pair')}\n"
+        f"{_shell_function('trip_bidi')}\n{body}\n"
+    )
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+    print(f"rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+    assert not proc.stderr, f"bash wrote to stderr: {proc.stderr}"
+    return proc.returncode, proc.stdout
+
+
+FIXTURE_ROUTES = ["Weekday|AA|BB|PATH||w", "Daily|AA|CC|PATH||", "Sched|DD|EE|PATCO||s"]
+
+
+@pytest.mark.parametrize(
+    "from_code,to_code,expected",
+    [
+        ("AA", "BB", 0),  # listed direction
+        ("BB", "AA", 0),  # reverse direction of a weekday-only pair
+        ("AA", "CC", 1),  # listed, but not weekday-only
+        ("DD", "EE", 1),  # other flag only
+        ("AA", "EE", 1),  # endpoints from two different rows
+        ("ZZ", "YY", 1),  # not listed at all
+    ],
+)
+def test_is_weekday_only_pair(
+    tmp_path: Path, from_code: str, to_code: str, expected: int
+) -> None:
+    rc, out = _run_bash(
+        tmp_path, FIXTURE_ROUTES, f"is_weekday_only_pair {from_code} {to_code}"
+    )
+    assert rc == expected, f"{from_code}->{to_code}: rc={rc}, want {expected}"
+    # A match prints the row's source: trip_bidi probes that source's timetable.
+    assert out.strip() == ("PATH" if expected == 0 else ""), out
+
+
+@pytest.mark.parametrize("is_weekend,searched", [("true", False), ("false", True)])
+def test_trip_bidi_skips_weekday_only_pair_only_on_weekends(
+    tmp_path: Path, is_weekend: str, searched: bool
+) -> None:
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        f'IS_WEEKEND={is_weekend}\ntrip_bidi "Pair" "BB" "AA" "direct"',
+    )
+    assert ("TRIP BB->AA" in out) == searched, out
+    assert ("TRIP AA->BB" in out) == searched, out
+    assert ("SKIP Pair (weekday-only, today is Saturday)" in out) != searched, out
+    assert "FAIL" not in out, out
+
+
+def test_trip_bidi_skips_weekday_only_pair_on_a_weekday_holiday(
+    tmp_path: Path,
+) -> None:
+    """Thanksgiving (#2017): a Thursday, but the timetable runs no trips."""
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        'IS_WEEKEND=false\nTIMETABLE=\'[]\'\ntrip_bidi "Pair" "BB" "AA" "direct"',
+    )
+    assert "TRIP" not in out, out
+    assert "SKIP Pair (weekday-only, no timetabled trips today)" in out, out
+    calls = _api_calls(tmp_path)
+    assert len(calls) == 1, calls
+    assert "from=BB&to=AA&" in calls[0] and "data_sources=PATH&" in calls[0], (
+        "The probe must ask about the searched pair, on the w row's source; "
+        f"got {calls[0]}"
+    )
+
+
+def test_trip_bidi_never_probes_the_timetable_for_daily_pairs(
+    tmp_path: Path,
+) -> None:
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        'IS_WEEKEND=false\ntrip_bidi "Pair" "AA" "CC" "direct"',
+    )
+    assert "TRIP AA->CC" in out and "TRIP CC->AA" in out, out
+    assert _api_calls(tmp_path) == [], "A daily pair has no reason to be probed"
+
+
+def test_trip_bidi_still_searches_daily_pairs_on_weekends(tmp_path: Path) -> None:
+    _, out = _run_bash(
+        tmp_path,
+        FIXTURE_ROUTES,
+        'IS_WEEKEND=true\ntrip_bidi "Pair" "AA" "CC" "direct"',
+    )
+    assert "TRIP AA->CC" in out and "TRIP CC->AA" in out, out
+    assert "SKIP" not in out, out
+
+
+def test_path_hoboken_wtc_trip_search_is_weekday_only_in_the_real_script(
+    tmp_path: Path,
+) -> None:
+    """The #1970 pair, against the real ROUTES array and trip_bidi call."""
+    calls = [
+        args for _, args in _trip_bidi_calls() if {args[1], args[2]} == {"PHO", "PWC"}
+    ]
+    assert calls, "No PATH Hoboken↔WTC trip_bidi call found"
+    real_routes = [entry for _, entry in ROUTES]
+    for args in calls:
+        rc, _ = _run_bash(
+            tmp_path, real_routes, f'is_weekday_only_pair "{args[1]}" "{args[2]}"'
+        )
+        assert rc == 0, f"{args[0]} would still be searched on weekends"
+
+
+# ── Weekday holidays come from the backend's timetable (issue #2017) ────────
+#
+# Thanksgiving 2026 is a Thursday, so the clock said "weekday" and NJT HB->DV /
+# NP->HG FAILed with 0 trains while NJT ran its holiday schedule. The script now
+# asks the backend's GTFS timetable whether the pair runs today
+# (`/trains/departures?schedule_only=true`) instead of keeping a holiday list.
+
+
+@pytest.mark.parametrize(
+    "api_code,timetable,expected_rc",
+    [
+        ("200", "[{}]", 0),  # timetable runs trips on the pair today
+        ("200", "[]", 1),  # no trips today: holiday (or weekend) schedule
+        ("500", "[]", 0),  # failed lookup counts as service: test it as usual
+        ("000", "[]", 0),  # unreachable: same
+    ],
+)
+def test_has_timetable_today(
+    tmp_path: Path, api_code: str, timetable: str, expected_rc: int
+) -> None:
+    rc, _ = _run_bash(
+        tmp_path,
+        [],
+        f"API_CODE={api_code}\nTIMETABLE='{timetable}'\n"
+        "has_timetable_today HB DV NJT",
+    )
+    assert rc == expected_rc, f"HTTP {api_code} with {timetable}: rc={rc}"
+
+
+def test_has_timetable_today_asks_for_todays_full_timetable(tmp_path: Path) -> None:
+    """schedule_only + today's date is what makes departed trains count.
+
+    Without schedule_only the backend serves the live board, which after the
+    last train of the day is empty on any weekday and would skip the route.
+    """
+    _run_bash(tmp_path, [], "has_timetable_today SR01 SR20 SUBWAY W")
+    assert _api_calls(tmp_path) == [
+        "http://api/trains/departures?from=SR01&to=SR20&date=2026-11-26"
+        "&schedule_only=true&limit=1&data_sources=SUBWAY&lines=W"
+    ]
+
+
+@pytest.mark.parametrize(
+    "is_weekend,timetable,expected_rc,expected_out,probed",
+    [
+        ("true", "[{}]", 0, "today is Saturday", False),
+        ("false", "[]", 0, "no timetabled trips today", True),
+        ("false", "[{}]", 1, "", True),
+    ],
+)
+def test_weekday_service_gap(
+    tmp_path: Path,
+    is_weekend: str,
+    timetable: str,
+    expected_rc: int,
+    expected_out: str,
+    probed: bool,
+) -> None:
+    rc, out = _run_bash(
+        tmp_path,
+        [],
+        f"IS_WEEKEND={is_weekend}\nTIMETABLE='{timetable}'\n"
+        "weekday_service_gap HB DV NJT",
+    )
+    assert rc == expected_rc, f"rc={rc}, want {expected_rc}"
+    assert out.strip() == expected_out, out
+    # Weekends need no request: the clock already answers.
+    assert bool(_api_calls(tmp_path)) == probed, _api_calls(tmp_path)
+
+
+def test_route_loop_skips_weekday_only_routes_via_weekday_service_gap() -> None:
+    """The departures loop is where #2017 FAILed; it must use the shared check."""
+    assert re.search(
+        r'\[\[ "\$flags" == \*w\* \]\] && '
+        r'gap=\$\(weekday_service_gap "\$from" "\$to" "\$source"\)',
+        E2E_SCRIPT.read_text(),
+    ), "The route loop no longer skips w routes through weekday_service_gap"
+
+
+def test_w_train_probe_pair_is_served_by_the_w() -> None:
+    """The Astoria leg lists the W only when its timetable runs W trains today.
+
+    The probe pair must lie on a SUBWAY route carrying the W, or the probe
+    would read 0 every day and drop the W from the leg group permanently.
+    """
+    call = re.search(
+        r'weekday_service_gap "(\w+)" "(\w+)" "SUBWAY" "W"', E2E_SCRIPT.read_text()
+    )
+    assert call, "No W-train weekday_service_gap probe found"
+    frm, to = call.groups()
+    serving = [
+        r.name
+        for r in get_routes_for_data_source("SUBWAY")
+        if "W" in r.line_codes and r.contains_segment(frm, to)
+    ]
+    print(f"W probe {frm}->{to} lies on: {serving}")
+    assert serving, f"No SUBWAY route with line code W serves {frm}->{to}"
+
+
+# ── Day of week is Eastern, not the container clock (issue #1998) ───────────
+#
+# CI runs in UTC, where the date rolls over at 19:00/20:00 ET: Sunday evening
+# read as Monday and tested weekday-only routes that have no service. The
+# real date block is run under clocks far east and far west of ET; a
+# container-clock implementation disagrees with ET under at least one of
+# them at every hour (Kiritimati is ET+19h, Pago Pago is ET-6h).
+
+
+def _date_block() -> str:
+    """The script's `et_date` helper through its `DOW_NAME=` line, verbatim."""
+    match = re.search(
+        r"^et_date\(\) \{.*?^DOW_NAME=[^\n]*$",
+        E2E_SCRIPT.read_text(),
+        re.DOTALL | re.MULTILINE,
+    )
+    assert match, f"No et_date() ... DOW_NAME= block in {E2E_SCRIPT.name}"
+    return match.group(0)
+
+
+def _eastern_day() -> tuple[str, str, str]:
+    from trackrat.utils.time import now_et
+
+    now = now_et()
+    return now.strftime("%Y-%m-%d"), str(now.isoweekday()), now.strftime("%A")
+
+
+@pytest.mark.parametrize(
+    "container_tz", ["UTC", "Pacific/Kiritimati", "Pacific/Pago_Pago"]
+)
+def test_today_and_day_of_week_follow_eastern_time(container_tz: str) -> None:
+    program = f'{_date_block()}\necho "$TODAY|$DOW|$DOW_NAME|$IS_WEEKEND"'
+    before = _eastern_day()
+    proc = subprocess.run(
+        ["bash", "-c", program],
+        capture_output=True,
+        text=True,
+        env={"TZ": container_tz, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    after = _eastern_day()
+    print(f"TZ={container_tz} stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    print(f"Eastern before={before} after={after}")
+
+    assert proc.returncode == 0 and not proc.stderr, proc.stderr
+    today, dow, dow_name, is_weekend = proc.stdout.strip().split("|")
+    # Accept either sample so a run straddling ET midnight can't flake.
+    assert (today, dow, dow_name) in {before, after}, (
+        f"Under container TZ={container_tz} the script computed "
+        f"{(today, dow, dow_name)}, but the Eastern day is {before}"
+    )
+    assert is_weekend == ("true" if int(dow) >= 6 else "false")
+
+
+# --- NJT 0-SCHEDULED evening check (issue #2003) ---------------------------
+#
+# After 20:00 ET an NJT pair with only OBSERVED trains left passes when
+# tomorrow's GTFS board has no departure before 02:00 ET. That decision
+# rests on count_departures_before_et_hour, run here on departures-response
+# JSON shaped like the API's (ET-localized ISO times with offset).
+
+
+def _count_before(tmp_path: Path, times: list[str | None], day: str, hour: int):
+    board = tmp_path / "board.json"
+    board.write_text(
+        json.dumps(
+            {"departures": [{"departure": {"scheduled_time": t}} for t in times]}
+        )
+    )
+    program = "\n".join([_shell_function("count_departures_before_et_hour"), '"$@"'])
+    result = subprocess.run(
+        ["bash", "-c", program, "bash", "count_departures_before_et_hour"]
+        + [str(board), day, str(hour)],
+        capture_output=True,
+        text=True,
+    )
+    print(f"times={times} day={day} hour={hour} -> {result.stdout!r}")
+    assert not result.stderr, f"shell error: {result.stderr}"
+    return int(result.stdout.strip())
+
+
+@pytest.mark.parametrize(
+    "times,expected",
+    [
+        # A pair whose service starts at 05:xx: no post-midnight trains.
+        (["2026-11-24T05:12:00-05:00", "2026-11-24T06:40:00-05:00"], 0),
+        # Post-midnight service: 00:24 and 01:59 count, 02:00 does not.
+        (
+            [
+                "2026-11-24T00:24:00-05:00",
+                "2026-11-24T01:59:00-05:00",
+                "2026-11-24T02:00:00-05:00",
+            ],
+            2,
+        ),
+        # A UTC timestamp is converted: 06:30Z is 01:30 ET (EST).
+        (["2026-11-24T06:30:00+00:00"], 1),
+        # Tomorrow's 24:xx GTFS trips land on the day after; not counted.
+        (["2026-11-25T00:15:00-05:00"], 0),
+        # Rows without a scheduled time are ignored, not a crash.
+        ([None, "2026-11-24T00:05:00-05:00"], 1),
+        # An empty board (no NJT service tomorrow) counts zero.
+        ([], 0),
+    ],
+)
+def test_count_departures_before_et_hour(
+    tmp_path: Path, times: list[str | None], expected: int
+) -> None:
+    assert _count_before(tmp_path, times, "2026-11-24", 2) == expected
+
+
+def test_count_departures_before_et_hour_across_dst(tmp_path: Path) -> None:
+    """In EDT the UTC offset is -4: 05:30Z is 01:30 ET, 06:30Z is 02:30 ET."""
+    times = ["2026-07-15T05:30:00+00:00", "2026-07-15T06:30:00+00:00"]
+    assert _count_before(tmp_path, times, "2026-07-15", 2) == 1
+
+
+def test_count_departures_before_et_hour_matches_the_check_call_site() -> None:
+    """The NJT branch must call the helper on tomorrow's board with hour 2.
+
+    The 02:00 cut mirrors the departures query window (today's midnight + 26
+    h); a different hour here would excuse or fail the wrong trains.
+    """
+    text = E2E_SCRIPT.read_text()
+    call = re.search(
+        r'count_departures_before_et_hour "\$TMPDIR/resp\.json" "\$tomorrow" (\d+)',
+        text,
+    )
+    assert call, "NJT 0-SCHEDULED branch no longer calls the helper"
+    assert call.group(1) == "2", f"hour argument is {call.group(1)}, expected 2"
+
+
+# ── LIRR / MNR `lines` use MTA's numeric alert route ids (issue #1994) ──────
+
+MTA_RAILROAD_ROUTES = {"LIRR": LIRR_ROUTES, "MNR": MNR_ROUTES}
+# e2e-api-test.sh MAX_ALERT_LINES: a pair served by more routes is a trunk.
+MAX_ALERT_LINES = 3
+
+
+def _alert_route_ids_serving(source: str, origin: str, dest: str) -> list[str]:
+    """GTFS route ids of every topology route stopping at both stations."""
+    by_line_code = {
+        code: rid for rid, (code, _, _) in MTA_RAILROAD_ROUTES[source].items()
+    }
+    ids = set()
+    for route in get_routes_for_data_source(source):
+        if origin in route.stations and dest in route.stations:
+            for code in route.line_codes:
+                assert code in by_line_code, (
+                    f"{route.id} line code {code} has no GTFS route id in "
+                    f"{source}_ROUTES, so its alerts cannot be keyed"
+                )
+                ids.add(by_line_code[code])
+    return sorted(ids, key=int)
+
+
+MTA_RAILROAD_ROUTE_ROWS = [
+    (no, e) for no, e in ROUTES if _fields(e)["data_source"] in MTA_RAILROAD_ROUTES
+]
+
+
+@pytest.mark.parametrize(
+    "line_no,entry", MTA_RAILROAD_ROUTE_ROWS, ids=_ids(MTA_RAILROAD_ROUTE_ROWS)
+)
+def test_mta_railroad_lines_list_every_serving_route_id(
+    line_no: int, entry: str
+) -> None:
+    """`lines` must be exactly the alert ids of every route serving the pair.
+
+    planned_work_note excuses an empty board only when EVERY listed line has
+    planned work, so a missing route id would excuse the pair while another
+    branch still serves it, and a stray one would make it inexcusable. Trunks
+    served by more than MAX_ALERT_LINES routes stay empty.
+    """
+    fields = _fields(entry)
+    expected = _alert_route_ids_serving(
+        fields["data_source"], fields["from"], fields["to"]
+    )
+    if len(expected) > MAX_ALERT_LINES:
+        expected = []
+    actual = fields["lines"].split(",") if fields["lines"] else []
+    print(f"{fields['label']}: lines={actual} serving route ids={expected}")
+    assert actual == expected, (
+        f"e2e-api-test.sh:{line_no}: {fields['label']} lists lines={actual}; the "
+        f"routes serving {fields['from']}->{fields['to']} have alert ids {expected}"
+    )
+
+
+def test_every_mta_railroad_row_is_checked() -> None:
+    assert len(MTA_RAILROAD_ROUTE_ROWS) >= 10, MTA_RAILROAD_ROUTE_ROWS
+
+
+# Headlines from production /api/v2/alerts/service (2026-11-22).
+LIRR_SYSTEM_NOTICE = "Alcohol is not allowed on LIRR trains or at stations"
+LIRR_BUS_SUBSTITUTION = "Buses replace trains between Great Neck and Port Washington"
+
+
+def test_lirr_bus_substitution_excuses_its_branch(tmp_path: Path) -> None:
+    """The #1960/#1961 case: Port Washington under a bus substitution."""
+    rc, out = _legs_note(
+        tmp_path,
+        [("LIRR", "9", LIRR_BUS_SUBSTITUTION, "0")],
+        "planned_work_note",
+        "LIRR",
+        "9",
+    )
+    assert (rc, out) == (0, LIRR_BUS_SUBSTITUTION)
+
+
+def test_lirr_system_wide_notice_never_excuses(tmp_path: Path) -> None:
+    """MTA lists every route id on system notices; none is a closure."""
+    rows = [("LIRR", rid, LIRR_SYSTEM_NOTICE, "0") for rid in LIRR_ROUTES]
+    for lines in ("9", "1,5", "4,13"):
+        rc, _ = _legs_note(tmp_path, rows, "planned_work_note", "LIRR", lines)
+        assert rc == 1, f"system notice excused LIRR lines {lines}"
+
+
+def test_mnr_bus_substitution_on_one_route_does_not_excuse_another(
+    tmp_path: Path,
+) -> None:
+    rows = [("MNR", "6", "Buses replace trains between Bridgeport and Waterbury", "0")]
+    assert _legs_note(tmp_path, rows, "planned_work_note", "MNR", "6")[0] == 0
+    assert _legs_note(tmp_path, rows, "planned_work_note", "MNR", "3")[0] == 1
+
+
+def test_subway_planned_work_is_not_closure_gated(tmp_path: Path) -> None:
+    """The gate is source-scoped; subway keeps the any-planned-work rule."""
+    rows = [("SUBWAY", "4", "[4] runs local between 125 St and Grand Central", "0")]
+    assert _legs_note(tmp_path, rows, "planned_work_note", "SUBWAY", "4")[0] == 0
+
+
+# --- Empty-board "ran recently" WARN is evening-only (issue #2003) ----------
+#
+# The script's real `0 trains` branch is run in bash with the hour, source and
+# recent-departures response controlled. Before SCHEDULE_QUIET_FROM_HOUR the
+# GTFS merge keeps a working board non-empty, so an empty one must FAIL even
+# when trains ran recently: recent-departures is a separate query and would
+# otherwise mask a departures regression that empties every board.
+
+
+def _empty_board_branch() -> str:
+    """The `if pw_note=$(planned_work_note ...` ... `fi` block, verbatim."""
+    match = re.search(
+        r"^    if pw_note=\$\(planned_work_note .*?^    fi$",
+        E2E_SCRIPT.read_text(),
+        re.DOTALL | re.MULTILINE,
+    )
+    assert match, f"No empty-board branch in {E2E_SCRIPT.name}"
+    return match.group(0)
+
+
+def _run_empty_board_branch(
+    tmp_path: Path, source: str, hour: int, recent: list[dict]
+) -> tuple[str, list[str]]:
+    (tmp_path / "recent.json").write_text(json.dumps({"departures": recent}))
+    program = "\n".join(
+        [
+            'TMPDIR="$1"; API=http://api; source="$2"; from=A; to=B; lines=""',
+            "label=test; FAILED_ROUTES=(); RAN_RECENTLY_WINDOW_MINUTES=240",
+            _shell_assignment("SCHEDULE_QUIET_FROM_HOUR"),
+            "planned_work_note() { return 1; }",
+            f"current_et_hour() {{ echo {hour}; }}",
+            'api() { echo "$1" >> "$TMPDIR/calls.txt";'
+            ' cp "$TMPDIR/recent.json" "$TMPDIR/resp.json"; echo 200; }',
+            'warn() { echo "WARN $1"; }',
+            'fail() { echo "FAIL $1"; }',
+            _empty_board_branch(),
+        ]
+    )
+    result = subprocess.run(
+        ["bash", "-c", program, "bash", str(tmp_path), source],
+        capture_output=True,
+        text=True,
+    )
+    calls_file = tmp_path / "calls.txt"
+    calls = calls_file.read_text().split() if calls_file.exists() else []
+    print(f"source={source} hour={hour} recent={recent}")
+    print(f"stdout={result.stdout!r} stderr={result.stderr!r} api_calls={calls}")
+    assert not result.stderr, f"shell error: {result.stderr}"
+    return result.stdout.strip(), calls
+
+
+def _shell_assignment(name: str) -> str:
+    match = re.search(rf"^{name}=\S+$", E2E_SCRIPT.read_text(), re.MULTILINE)
+    assert match, f"No top-level {name}= in {E2E_SCRIPT.name}"
+    return match.group(0)
+
+
+@pytest.mark.parametrize(
+    "source,hour,recent,expected",
+    [
+        # Evening, a train ran recently: the service day is over.
+        ("AMTRAK", 20, [{"is_cancelled": False}], "WARN"),
+        ("NJT", 23, [{"is_cancelled": False}], "WARN"),
+        # Mid-day and early morning stay strict even though trains ran.
+        ("AMTRAK", 14, [{"is_cancelled": False}], "FAIL"),
+        ("NJT", 1, [{"is_cancelled": False}], "FAIL"),
+        # The subway runs all night: an empty board is never end of service.
+        ("SUBWAY", 22, [{"is_cancelled": False}], "FAIL"),
+        # Only cancelled trains, or none at all, did not run.
+        ("NJT", 21, [{"is_cancelled": True}], "FAIL"),
+        ("NJT", 21, [], "FAIL"),
+    ],
+)
+def test_empty_board_ran_recently_warn_is_evening_only(
+    tmp_path: Path, source: str, hour: int, recent: list[dict], expected: str
+) -> None:
+    out, calls = _run_empty_board_branch(tmp_path, source, hour, recent)
+    assert out.startswith(expected), f"expected {expected}, got {out!r}"
+    if hour < 20 or source == "SUBWAY":
+        assert not calls, f"recent-departures queried outside the gate: {calls}"
+    else:
+        assert any("/trains/recent-departures?" in c for c in calls), calls

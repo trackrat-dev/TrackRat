@@ -153,6 +153,8 @@ def _departure_to_leg(
         observation_type=dep.observation_type,
         is_cancelled=dep.is_cancelled,
         train_position=dep.train_position,
+        car_count=dep.car_count,
+        crowding=dep.crowding,
     )
 
 
@@ -915,8 +917,33 @@ async def search_trips(
         # Match connections: leg1 arrival + transfer time <= leg2 departure
         transfer_minutes = tp.walk_minutes + CONNECTION_BUFFER_MINUTES
 
+        # DepartureService sorts by scheduled_time, not effective departure time
+        # (_get_best_time). Pre-sort usable leg2 candidates by effective
+        # departure time so a heavily delayed earlier-scheduled train cannot
+        # trigger the latest_leg2 early break and drop on-time trains behind it,
+        # and an earlier-departing on-time train wins over a delayed
+        # earlier-scheduled one (#2092).
+        leg2_candidates: list[tuple[datetime, datetime, TrainDeparture]] = []
+        for dep2 in leg2_response.departures:
+            if dep2.is_cancelled:
+                continue
+            leg2_departure = _get_best_time(dep2.departure)
+            if not leg2_departure:
+                continue
+            leg2_arrival = _resolve_arrival_time(dep2)
+            if not leg2_arrival:
+                continue
+            leg2_candidates.append((leg2_departure, leg2_arrival, dep2))
+        leg2_candidates.sort(key=lambda c: (c[0], c[1]))
+
+        if not leg2_candidates:
+            continue
+
         for dep1 in leg1_response.departures:
             if dep1.is_cancelled:
+                continue
+            leg1_departure = _get_best_time(dep1.departure)
+            if not leg1_departure:
                 continue
             leg1_arrival = _resolve_arrival_time(dep1)
             if not leg1_arrival:
@@ -925,24 +952,11 @@ async def search_trips(
             earliest_leg2 = leg1_arrival + timedelta(minutes=transfer_minutes)
             latest_leg2 = leg1_arrival + timedelta(minutes=MAX_CONNECTION_WAIT_MINUTES)
 
-            for dep2 in leg2_response.departures:
-                if dep2.is_cancelled:
-                    continue
-                leg2_departure = _get_best_time(dep2.departure)
-                if not leg2_departure:
-                    continue
+            for leg2_departure, leg2_arrival, dep2 in leg2_candidates:
                 if leg2_departure < earliest_leg2:
                     continue
                 if leg2_departure > latest_leg2:
-                    break  # Departures are sorted by time, no more valid matches
-
-                leg2_arrival = _resolve_arrival_time(dep2)
-                if not leg2_arrival:
-                    continue
-
-                leg1_departure = _get_best_time(dep1.departure)
-                if not leg1_departure:
-                    continue
+                    break  # Candidates are sorted by effective departure time
 
                 total_duration = max(
                     0, int((leg2_arrival - leg1_departure).total_seconds() / 60)
@@ -991,7 +1005,7 @@ async def search_trips(
                     is_direct=False,
                 )
                 transfer_trips.append(trip)
-                break  # Only take the first matching leg2 for this leg1
+                break  # Only take the earliest valid leg2 for this leg1
 
     transfer_trips = _filter_unreasonable_durations(transfer_trips)
 

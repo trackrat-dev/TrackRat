@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from trackrat.services.apns import ApnsSendResult
 from trackrat.services.scheduler import SchedulerService
 from trackrat.settings import Settings
+from trackrat.utils.time import now_et
 
 
 class TestSchedulerService:
@@ -99,8 +100,9 @@ class TestSchedulerService:
                 ("wmata_collection", IntervalTrigger, {"minutes": 3}),
                 ("bart_collection", IntervalTrigger, {"minutes": 4}),
                 ("mbta_collection", IntervalTrigger, {"minutes": 4}),
-                ("septa_rr_collection", IntervalTrigger, {"minutes": 4}),
+                ("septa_rr_collection", IntervalTrigger, {"minutes": 2}),
                 ("septa_metro_collection", IntervalTrigger, {"minutes": 4}),
+                ("traintime_collection", IntervalTrigger, {"minutes": 2}),
                 ("journey_update_check", IntervalTrigger, {"minutes": 5}),
                 ("njt_journey_maintenance", IntervalTrigger, {"minutes": 15}),
                 ("live_activity_updates", IntervalTrigger, {"minutes": 1}),
@@ -132,6 +134,30 @@ class TestSchedulerService:
                 assert call_obj.kwargs["replace_existing"] is True
                 assert call_obj.kwargs["max_instances"] == 1
 
+    @pytest.mark.parametrize(
+        ("disabled", "runs"),
+        [("TRAINTIME", False), ("MNR,LIRR", False), ("MNR", True), ("", True)],
+    )
+    async def test_traintime_collection_runs_while_mnr_or_lirr_is_enabled(
+        self, mock_apns_service, disabled: str, runs: bool
+    ):
+        """TrainTime skips when TRAINTIME is disabled or both railroads are disabled."""
+        settings = Settings(njt_api_token="test_token", disabled_data_sources=disabled)
+        with patch("trackrat.services.scheduler.NJTransitClient"):
+            service = SchedulerService(
+                settings=settings, apns_service=mock_apns_service
+            )
+        with (
+            patch("trackrat.services.scheduler.get_session"),
+            patch(
+                "trackrat.services.scheduler.run_with_freshness_check",
+                new=AsyncMock(return_value=True),
+            ) as freshness_check,
+        ):
+            await service.run_traintime_collection()
+        print(f"disabled={disabled!r} awaited={freshness_check.await_count}")
+        assert freshness_check.await_count == (1 if runs else 0)
+
     @pytest.mark.asyncio
     async def test_stagger_and_jitter_configuration(self, scheduler_service):
         """Verify that interval jobs are staggered to prevent thundering herd.
@@ -153,7 +179,7 @@ class TestSchedulerService:
 
         # --- 4-minute collector stagger group ---
         # PATH has no start_date offset (fires at T+0)
-        # LIRR, MNR, Subway, MBTA, SEPTA_RR, SEPTA_METRO are staggered from PATH
+        # LIRR, MNR, Subway, MBTA, SEPTA_METRO are staggered from PATH
         four_min_jobs = [
             "path_collection",
             "lirr_collection",
@@ -162,7 +188,6 @@ class TestSchedulerService:
             "metra_collection",
             "bart_collection",
             "mbta_collection",
-            "septa_rr_collection",
             "septa_metro_collection",
         ]
         for job_id in four_min_jobs:
@@ -173,6 +198,21 @@ class TestSchedulerService:
             assert (
                 trigger.jitter == 30
             ), f"{job_id}: expected jitter=30, got {trigger.jitter}"
+
+        # SEPTA RR runs every 2 min: its delay-only feed drifts a full cycle on a
+        # train losing time (issue #2001).
+        septa_rr = jobs["septa_rr_collection"].trigger
+        assert septa_rr.interval == timedelta(
+            minutes=2
+        ), f"septa_rr_collection: expected 2-min interval, got {septa_rr.interval}"
+        assert septa_rr.jitter == 30
+
+        # TrainTime crowding polls every 2 min and starts after the LIRR/MNR
+        # collectors, whose journeys it matches.
+        traintime = jobs["traintime_collection"].trigger
+        assert traintime.interval == timedelta(minutes=2)
+        assert traintime.jitter == 30
+        assert traintime.start_date > jobs["mnr_collection"].trigger.start_date
 
         # Verify stagger offsets between explicitly staggered collectors.
         # PATH has no explicit start_date (APScheduler auto-assigns), so we
@@ -660,6 +700,9 @@ class TestSchedulerService:
                     origin_code="PNK",
                     destination_code="PWC",
                     data_source="PATH",
+                    # Registered without a run date (pre-#2046 client), so the
+                    # lookup uses the 2-day window this test pins.
+                    journey_date=None,
                     expires_at=datetime.now(UTC) + timedelta(hours=4),
                     is_active=True,
                     track_notified_at=None,
@@ -752,6 +795,21 @@ class TestSchedulerService:
                 assert "journey_date desc" in compiled
                 assert "last_updated_at desc" in compiled
                 assert "limit 1" in compiled
+
+                # Issue #1918: a PATH trip departing just after midnight is
+                # dated tomorrow while already tracked tonight, so PATH alone
+                # may reach tomorrow. The bound must be PATH-gated — for NJT,
+                # tomorrow's SCHEDULED row would outrank today's OBSERVED one
+                # under ORDER BY journey_date DESC.
+                tomorrow = (now_et().date() + timedelta(days=1)).isoformat()
+                assert f"journey_date <= '{tomorrow}'" in compiled, (
+                    "Expected a tomorrow upper bound for PATH. "
+                    f"Compiled SQL: {compiled}"
+                )
+                assert "data_source = 'path'" in compiled, (
+                    "The tomorrow bound must be gated to PATH. "
+                    f"Compiled SQL: {compiled}"
+                )
 
     @pytest.mark.asyncio
     async def test_update_live_activities_ends_on_is_completed(
@@ -1913,3 +1971,89 @@ class TestCheckResourceUsage:
             assert call_kwargs.args[1] == {
                 "table_names": list(SchedulerService.VACUUM_MONITORED_TABLES)
             }
+
+
+class TestRouteHistoryPrecomputeTaskTimeout:
+    """The route-history precompute run is capped as a whole (issue #1993).
+
+    #2031 capped each compute_route_history call at 45s, but a run iterates up
+    to 50 param sets, so a run could last ~37 min while holding its
+    scheduler_task_runs row lock. The run must be bounded by the same 2x-interval
+    task timeout the collectors use.
+    """
+
+    @pytest.mark.asyncio
+    async def test_hung_run_is_cancelled_at_task_timeout(
+        self, test_settings, db_session
+    ):
+        from contextlib import asynccontextmanager
+
+        from sqlalchemy import select
+        from structlog.testing import capture_logs
+
+        from trackrat.models.database import SchedulerTaskRun
+        from trackrat.utils.scheduler_utils import calculate_task_timeout
+
+        with patch("trackrat.services.scheduler.NJTransitClient"):
+            scheduler_service = SchedulerService(
+                settings=test_settings, apns_service=AsyncMock()
+            )
+
+        @asynccontextmanager
+        async def _real_session():
+            yield db_session
+
+        precompute_cancelled = asyncio.Event()
+
+        async def _hang(self, db):
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                precompute_cancelled.set()
+                raise
+
+        requested_intervals: list[int] = []
+
+        def _short_timeout(scheduled_minutes: int) -> float:
+            requested_intervals.append(scheduled_minutes)
+            return 0.2
+
+        with (
+            patch("trackrat.services.scheduler.get_session", _real_session),
+            patch(
+                "trackrat.services.api_cache.ApiCacheService"
+                ".precompute_route_history_responses",
+                _hang,
+            ),
+            patch(
+                "trackrat.services.scheduler.calculate_task_timeout",
+                side_effect=_short_timeout,
+            ),
+            capture_logs() as logs,
+        ):
+            await asyncio.wait_for(
+                scheduler_service.precompute_route_history_cache(), timeout=10
+            )
+
+        timed_out = [e for e in logs if e["event"] == "task_execution_timed_out"]
+        task_run = (
+            await db_session.execute(
+                select(SchedulerTaskRun).where(
+                    SchedulerTaskRun.task_name == "route_history_cache_precompute"
+                )
+            )
+        ).scalar_one_or_none()
+        print(f"requested task-timeout intervals: {requested_intervals}")
+        print(f"timeout logs: {timed_out}")
+        print(f"precompute cancelled: {precompute_cancelled.is_set()}")
+        print(f"task run after timeout: run_count={task_run and task_run.run_count}")
+
+        # The run uses the 5-minute schedule's task timeout (600s in prod).
+        assert requested_intervals == [5]
+        assert calculate_task_timeout(5) == 600
+        assert precompute_cancelled.is_set(), "hung precompute was not cancelled"
+        assert len(timed_out) == 1
+        assert timed_out[0]["task"] == "route_history_cache_precompute"
+        assert timed_out[0]["timeout_seconds"] == 0.2
+        # A timed-out run is not recorded as a success.
+        assert task_run is None or not task_run.run_count

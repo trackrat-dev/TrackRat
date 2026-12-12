@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Any
 
 import httpx
-from sqlalchemy import and_, delete, exists, select
+from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -26,7 +26,9 @@ from structlog import get_logger
 from trackrat.collectors.path.segment_times import (
     clear_cache as clear_path_segment_times,
 )
+from trackrat.config.route_topology import NJT_BERGEN_COUNTY, NJT_MAIN_LINE
 from trackrat.config.stations import (
+    data_sources_for_station,
     expand_station_codes,
     get_bart_route_info,
     get_lirr_route_info,
@@ -81,8 +83,8 @@ GTFS_FEED_URLS = {
     "AMTRAK": "https://content.amtrak.com/content/gtfs/GTFS.zip",
     "PATH": "http://data.trilliumtransit.com/gtfs/path-nj-us/path-nj-us.zip",
     "PATCO": "https://rapid.nationalrtap.org/GTFSFileManagement/UserUploadFiles/13562/PATCO_GTFS.zip",
-    "LIRR": "http://web.mta.info/developers/data/lirr/google_transit.zip",
-    "MNR": "http://web.mta.info/developers/data/mnr/google_transit.zip",
+    "LIRR": "https://rrgtfsfeeds.s3.amazonaws.com/gtfslirr.zip",
+    "MNR": "https://rrgtfsfeeds.s3.amazonaws.com/gtfsmnr.zip",
     "SUBWAY": "https://rrgtfsfeeds.s3.amazonaws.com/gtfs_supplemented.zip",
     "METRA": "https://schedules.metrarail.com/gtfs/schedule.zip",
     "WMATA": "https://api.wmata.com/gtfs/rail-gtfs-static.zip",
@@ -211,6 +213,16 @@ NJT_LINE_CODE_MAPPING = {
     "PRIN": "PR",
 }
 
+# Stations served exclusively by the NJT Bergen County Line (not Main Line).
+# NJT's static GTFS bundle publishes both Main Line and Bergen County Line
+# under a single route (MNBN -> "MA", and Port Jervis MNBNP -> "MA"), with no
+# separate "BE" route. Checking whether a trip stops at any Bergen-only station
+# disambiguates Bergen County trips ("BE") from Main Line trips ("MA") for
+# line-scoped queries and departure/detail labeling (issue #2093).
+NJT_BERGEN_ONLY_STATIONS: frozenset[str] = frozenset(
+    NJT_BERGEN_COUNTY.stations
+) - frozenset(NJT_MAIN_LINE.stations)
+
 _ROUTE_INFO_RESOLVERS = {
     "PATH": get_path_route_info,
     "PATCO": get_patco_route_info,
@@ -294,36 +306,6 @@ def _lirr_train_id_from_gtfs(train_id_or_trip_id: str) -> str:
     return f"L{train_id_or_trip_id}"
 
 
-def _mnr_train_id_from_gtfs(train_id_or_trip_id: str) -> str:
-    """Convert MNR GTFS train number or trip_id to the M-prefixed real-time format.
-
-    MNR real-time collector generates train IDs as "M{digits}" where digits are
-    the last 6 characters of the trip_id filtered to digits only (e.g., "M631700").
-    GTFS stores the bare number in trip_short_name (e.g., "631700").
-
-    Args:
-        train_id_or_trip_id: Either a bare number ("631700") or GTFS trip_id.
-
-    Returns:
-        M-prefixed train ID (e.g., "M631700").
-    """
-    if train_id_or_trip_id.startswith("M") and train_id_or_trip_id[1:].isdigit():
-        return train_id_or_trip_id
-    if train_id_or_trip_id.isdigit():
-        return f"M{train_id_or_trip_id}"
-    # Mirror MNR collector logic: last 6 chars, digits only
-    suffix = (
-        train_id_or_trip_id[-6:]
-        if len(train_id_or_trip_id) > 6
-        else train_id_or_trip_id
-    )
-    digits = "".join(c for c in suffix if c.isdigit())
-    if digits:
-        return f"M{digits}"
-    # Fallback: prefix as-is
-    return f"M{train_id_or_trip_id[:6]}"
-
-
 def _strip_source_prefix(train_id: str, source: str) -> str:
     """Strip transit-system display prefix from train_id for GTFS lookup.
 
@@ -333,14 +315,15 @@ def _strip_source_prefix(train_id: str, source: str) -> str:
     Examples:
         ("A112", "AMTRAK") -> "112"
         ("L181", "LIRR") -> "181"
-        ("M631700", "MNR") -> "631700"
+        ("M671", "MNR") -> "671"
         ("S1-AFA25GEN-...", "SUBWAY") -> "AFA25GEN-..."
     """
     if source == "AMTRAK" and train_id.startswith("A") and train_id[1:].isdigit():
         return train_id[1:]
     if source == "LIRR" and train_id.startswith("L") and train_id[1:].isdigit():
         return train_id[1:]
-    if source == "MNR" and train_id.startswith("M") and train_id[1:].isdigit():
+    # MNR train numbers can carry letters ("MB1456" -> "B1456")
+    if source == "MNR" and train_id.startswith("M"):
         return train_id[1:]
     if source == "METRA" and train_id.startswith("MT") and train_id[2:].isdigit():
         return train_id[2:]
@@ -714,6 +697,24 @@ class GTFSService:
                 response = await client.get(url, headers=headers, follow_redirects=True)
                 response.raise_for_status()
                 zip_data = response.content
+
+            # A retired feed URL tends to redirect to an HTML page served 200,
+            # which `raise_for_status` accepts. Reject it as a download failure
+            # naming what actually arrived, instead of an opaque BadZipFile
+            # from the parse (issue #1986: MTA moved the LIRR/MNR bundles and
+            # the old URLs began serving the mta.info homepage).
+            if not zipfile.is_zipfile(io.BytesIO(zip_data)):
+                return await self._record_refresh_failure(
+                    db,
+                    data_source,
+                    "download",
+                    ValueError(
+                        f"GTFS download is not a zip archive: "
+                        f"final_url={response.url} "
+                        f"content_type={response.headers.get('content-type')} "
+                        f"bytes={len(zip_data)}"
+                    ),
+                )
 
             # Update download timestamp
             feed_info.last_downloaded_at = now_et()
@@ -1433,11 +1434,12 @@ class GTFSService:
                 headsign = row.get("trip_headsign", "")
 
                 # Extract train_id from trip_short_name, a train-number
-                # block_id, or the headsign
+                # block_id, or the headsign. NJT zero-pads 2-3 digit blocks
+                # ("0409") while real time reports the bare number (#1921).
                 short_name = row.get("trip_short_name", "")
                 block_id = row.get("block_id", "")
                 block_train_number = (
-                    block_id
+                    block_id.lstrip("0") or "0"
                     if route_id in block_train_number_routes and block_id.isdigit()
                     else None
                 )
@@ -2194,6 +2196,7 @@ class GTFSService:
         time_from: datetime | None = None,
         line_codes: list[str] | None = None,
         label_matched_stop: bool = False,
+        time_to: datetime | None = None,
     ) -> DeparturesResponse:
         """Get scheduled departures from GTFS data for a future date.
 
@@ -2208,6 +2211,10 @@ class GTFSService:
                 Applied after sort, before limit — critical for high-frequency
                 providers (e.g. SUBWAY) whose first `limit` trains would
                 otherwise all fall inside the overnight window.
+            time_to: If provided, only return departures before this time,
+                filtered in SQL so a caller wanting a narrow slice (the
+                departures merge's next-service-day overlap, issue #2070)
+                does not build the day's first 250 rows to discard them.
             line_codes: If provided, only return these canonical line codes.
                 Applied in SQL before the per-source result cap.
             label_matched_stop: Label boarding and alighting with the concrete
@@ -2235,12 +2242,18 @@ class GTFSService:
             "SEPTA_METRO",
         ]
 
-        # Filter to requested sources if specified
+        # Filter to requested sources if specified, then prune to sources that
+        # serve from_station (and to_station when provided) so unscoped boards
+        # don't fan out across non-serving systems (issue #2084).
         sources_to_query = (
             [s for s in all_source_names if s in data_sources]
             if data_sources
             else all_source_names
         )
+        serving_sources = data_sources_for_station(from_station)
+        if to_station:
+            serving_sources = serving_sources & data_sources_for_station(to_station)
+        sources_to_query = [s for s in sources_to_query if s in serving_sources]
 
         # Get active service IDs only for requested sources
         all_services: dict[str, set[str]] = {}
@@ -2260,6 +2273,7 @@ class GTFSService:
                 time_from=time_from,
                 line_codes=line_codes,
                 label_matched_stop=label_matched_stop,
+                time_to=time_to,
             )
             departures.extend(source_departures)
 
@@ -2309,6 +2323,7 @@ class GTFSService:
         time_from: datetime | None = None,
         line_codes: list[str] | None = None,
         label_matched_stop: bool = False,
+        time_to: datetime | None = None,
     ) -> list[TrainDeparture]:
         """Query GTFS tables for departures from a specific data source."""
         departures: list[TrainDeparture] = []
@@ -2322,24 +2337,38 @@ class GTFSService:
             else None
         )
         later_stop = aliased(GTFSStopTime)
+        to_codes = expand_station_codes(to_station) if to_station else None
+        later_stop_conditions = [
+            later_stop.trip_id == GTFSStopTime.trip_id,
+            later_stop.stop_sequence > GTFSStopTime.stop_sequence,
+        ]
+        if to_codes is not None:
+            later_stop_conditions.append(later_stop.station_code.in_(to_codes))
         where_clauses = [
             GTFSTrip.data_source == data_source,
             GTFSTrip.service_id.in_(service_ids),
             GTFSStopTime.station_code.in_(expand_station_codes(from_station)),
-            # A trip's last stop is where it arrives and terminates, not a
-            # departure (issue #1882). Filtered in SQL so terminating trips
-            # can't consume the row cap below at terminals (GCT, Hoboken,
-            # SEPTA's Center City handover stations).
-            exists().where(
-                later_stop.trip_id == GTFSStopTime.trip_id,
-                later_stop.stop_sequence > GTFSStopTime.stop_sequence,
-            ),
+            # Without to_station: a trip's last stop is where it terminates, not
+            # a departure (issue #1882). With to_station: requiring a later stop
+            # at to_codes both excludes terminating trips and keeps non-matching
+            # branches at hubs (NY, GCT, JAM, S127) from consuming the 250-row
+            # cap before Python filters to_station (issue #2084).
+            exists().where(*later_stop_conditions),
         ]
         if time_from_cutoff is not None:
             where_clauses.append(GTFSStopTime.departure_time >= time_from_cutoff)
+        if time_to is not None:
+            time_to_cutoff = self._gtfs_time_cutoff(time_to, target_date, data_source)
+            if time_to_cutoff is None:
+                # time_to is at or before the service day's start: no row on
+                # target_date can depart before it.
+                return []
+            where_clauses.append(GTFSStopTime.departure_time < time_to_cutoff)
 
         if line_codes:
             requested_line_codes = set(line_codes)
+            wants_njt_bergen = data_source == "NJT" and "BE" in requested_line_codes
+            wants_njt_main = data_source == "NJT" and "MA" in requested_line_codes
             routes_result = await db.execute(
                 select(
                     GTFSRoute.id,
@@ -2349,21 +2378,47 @@ class GTFSService:
                     GTFSRoute.route_color,
                 ).where(GTFSRoute.data_source == data_source)
             )
-            matching_route_ids = [
-                route.id
-                for route in routes_result
-                if self._route_info_for_gtfs_route(
+            matching_route_ids: list[int] = []
+            njt_combined_route_ids: list[int] = []
+            for route in routes_result:
+                route_line_code = self._route_info_for_gtfs_route(
                     data_source=data_source,
                     gtfs_route_id=route.route_id,
                     route_short=route.route_short_name,
                     route_long=route.route_long_name,
                     route_color=route.route_color,
                 )[0]
-                in requested_line_codes
-            ]
+                is_njt_combined = data_source == "NJT" and route_line_code == "MA"
+                if route_line_code in requested_line_codes or (
+                    is_njt_combined and wants_njt_bergen
+                ):
+                    matching_route_ids.append(route.id)
+                    if is_njt_combined:
+                        njt_combined_route_ids.append(route.id)
             if not matching_route_ids:
                 return []
             where_clauses.append(GTFSTrip.route_id.in_(matching_route_ids))
+
+            # NJT combines Main and Bergen County onto a single GTFS route
+            # (MNBN/MNBNP -> "MA"). Push the Bergen-stop branch check into SQL
+            # before the 250-row cap when only one of MA/BE is requested so the
+            # sibling line neither leaks into the response nor consumes the cap.
+            if njt_combined_route_ids and wants_njt_bergen != wants_njt_main:
+                bergen_stop = aliased(GTFSStopTime)
+                is_bergen_trip = exists().where(
+                    bergen_stop.trip_id == GTFSTrip.id,
+                    bergen_stop.station_code.in_(NJT_BERGEN_ONLY_STATIONS),
+                )
+                branch_filter = is_bergen_trip if wants_njt_bergen else ~is_bergen_trip
+                if len(njt_combined_route_ids) == len(matching_route_ids):
+                    where_clauses.append(branch_filter)
+                else:
+                    where_clauses.append(
+                        or_(
+                            GTFSTrip.route_id.notin_(njt_combined_route_ids),
+                            branch_filter,
+                        )
+                    )
 
         # Find trips that have the from_station
         # We need to join trips -> stop_times to find matching trips
@@ -2396,7 +2451,7 @@ class GTFSService:
 
         # Pre-fetch destination station data in one query to avoid N+1 problem
         to_station_data: dict[int, list[tuple[str | None, str | None, int, str]]] = {}
-        if to_station and trips_data:
+        if to_codes is not None and trips_data:
             trip_ids = [row[0] for row in trips_data]
             dest_result = await db.execute(
                 select(
@@ -2408,7 +2463,7 @@ class GTFSService:
                 ).where(
                     and_(
                         GTFSStopTime.trip_id.in_(trip_ids),
-                        GTFSStopTime.station_code.in_(expand_station_codes(to_station)),
+                        GTFSStopTime.station_code.in_(to_codes),
                     )
                 )
             )
@@ -2416,6 +2471,37 @@ class GTFSService:
                 to_station_data.setdefault(dest_row[0], []).append(
                     (dest_row[1], dest_row[2], dest_row[3], dest_row[4])
                 )
+
+        # Identify NJT Main/Bergen trips that run via the Bergen County branch
+        # (only queried when NJT returned combined-route trips).
+        njt_bergen_trip_ids: set[int] = set()
+        if data_source == "NJT" and trips_data:
+            combined_trip_ids = {
+                row[0]
+                for row in trips_data
+                if self._route_info_for_gtfs_route(
+                    data_source=data_source,
+                    gtfs_route_id=row[5],
+                    route_short=row[6],
+                    route_long=row[7],
+                    route_color=row[8],
+                )[0]
+                == "MA"
+            }
+            if combined_trip_ids:
+                bergen_result = await db.execute(
+                    select(GTFSStopTime.trip_id)
+                    .where(
+                        GTFSStopTime.trip_id.in_(combined_trip_ids),
+                        GTFSStopTime.station_code.in_(NJT_BERGEN_ONLY_STATIONS),
+                    )
+                    .distinct()
+                )
+                njt_bergen_trip_ids = {
+                    trip_id
+                    for trip_id in bergen_result.scalars().all()
+                    if trip_id is not None
+                }
 
         for row in trips_data:
             (
@@ -2471,6 +2557,7 @@ class GTFSService:
                 route_short=route_short,
                 route_long=route_long,
                 route_color=route_color,
+                is_njt_bergen=db_trip_id in njt_bergen_trip_ids,
             )
 
             # Determine effective train_id:
@@ -2494,9 +2581,9 @@ class GTFSService:
             if data_source == "LIRR" and effective_train_id:
                 effective_train_id = _lirr_train_id_from_gtfs(effective_train_id)
 
-            # Add "M" prefix for MNR to match real-time format (e.g., "631700" -> "M631700")
+            # Add "M" prefix for MNR to match real-time format (e.g., "671" -> "M671")
             if data_source == "MNR" and effective_train_id:
-                effective_train_id = _mnr_train_id_from_gtfs(effective_train_id)
+                effective_train_id = f"M{effective_train_id}"
 
             # Add "S{route}-" prefix for SUBWAY to distinguish from other systems.
             # Use full GTFS trip_id (not truncated) so detail endpoint can
@@ -2576,6 +2663,7 @@ class GTFSService:
         route_short: str | None,
         route_long: str | None,
         route_color: str | None,
+        is_njt_bergen: bool = False,
     ) -> tuple[str, str, str]:
         """Resolve a stored GTFS route to canonical code, name, and color."""
         resolver = _ROUTE_INFO_RESOLVERS.get(data_source)
@@ -2603,6 +2691,10 @@ class GTFSService:
                     else _FALLBACK_LINE_NAMES.get(data_source, data_source)
                 )
             )
+            if data_source == "NJT" and line_code == "MA" and is_njt_bergen:
+                line_code = "BE"
+                if route_short != "MNBNP":
+                    line_name = NJT_BERGEN_COUNTY.name
             line_color = route_color or DEFAULT_LINE_COLORS.get(data_source, "#666666")
 
         if not line_color.startswith("#"):
@@ -2779,22 +2871,9 @@ class GTFSService:
             _strip_source_prefix(train_id, data_source) if data_source else train_id
         )
 
-        all_sources = [
-            "NJT",
-            "AMTRAK",
-            "PATH",
-            "PATCO",
-            "LIRR",
-            "MNR",
-            "SUBWAY",
-            "METRA",
-            "WMATA",
-            "BART",
-            "MBTA",
-            "SEPTA_RR",
-            "SEPTA_METRO",
-        ]
-        sources_to_search = [data_source] if data_source else all_sources
+        from trackrat.services.departure import active_data_sources
+
+        sources_to_search = active_data_sources([data_source] if data_source else None)
 
         # Cache service_ids per source to avoid repeated queries
         source_service_ids: dict[str, set[str]] = {}
@@ -2948,9 +3027,9 @@ class GTFSService:
         if matched_source == "LIRR" and effective_train_id:
             effective_train_id = _lirr_train_id_from_gtfs(effective_train_id)
 
-        # Add "M" prefix for MNR to match real-time format (e.g., "631700" -> "M631700")
+        # Add "M" prefix for MNR to match real-time format (e.g., "671" -> "M671")
         if matched_source == "MNR" and effective_train_id:
-            effective_train_id = _mnr_train_id_from_gtfs(effective_train_id)
+            effective_train_id = f"M{effective_train_id}"
 
         # Add "S{route}-" prefix for SUBWAY (full trip_id, not truncated)
         if (
@@ -2960,12 +3039,16 @@ class GTFSService:
         ):
             effective_train_id = f"S{route_short or 'X'}-{effective_train_id}"
 
+        is_njt_bergen = matched_source == "NJT" and any(
+            stop.station.code in NJT_BERGEN_ONLY_STATIONS for stop in stops
+        )
         line_code, line_name, line_color = self._route_info_for_gtfs_route(
             data_source=matched_source,
             gtfs_route_id=gtfs_route_id,
             route_short=route_short,
             route_long=route_long,
             route_color=route_color,
+            is_njt_bergen=is_njt_bergen,
         )
 
         # Get origin and destination from stops
@@ -3157,7 +3240,9 @@ class GTFSService:
         Args:
             db: Database session
             data_source: "LIRR", "MNR", or "SUBWAY"
-            gtfs_trip_id: The GTFS trip_id string from the RT feed
+            gtfs_trip_id: The GTFS trip_id string from the RT feed; for MNR,
+                the train number (trip_short_name), since MNR's RT trip_ids
+                never appear in GTFS static
             target_date: Service date for time parsing and service_id lookup
 
         Returns:
@@ -3178,6 +3263,7 @@ class GTFSService:
             return None
 
         db_trip_id: int | None = None
+        trip_train_id: str | None = None
         realtime_trip_id = (
             _subway_realtime_trip_id(gtfs_trip_id) if data_source == "SUBWAY" else None
         )
@@ -3199,7 +3285,11 @@ class GTFSService:
                 return None
         else:
             trip_row = await self._find_trip_in_source(
-                db, gtfs_trip_id, data_source, service_ids, "trip_id"
+                db,
+                gtfs_trip_id,
+                data_source,
+                service_ids,
+                "train_id" if data_source == "MNR" else "trip_id",
             )
             if not trip_row:
                 # LIRR GTFS-RT uses date-suffix trip_ids (e.g.,
@@ -3220,6 +3310,8 @@ class GTFSService:
                     )
                     return None
             db_trip_id = trip_row.id
+            if isinstance(trip_row.train_id, str) and trip_row.train_id:
+                trip_train_id = trip_row.train_id
 
         stops_result = await db.execute(
             select(
@@ -3246,16 +3338,66 @@ class GTFSService:
             )
             if not arrival_dt:
                 continue
-            stops.append(
-                {
-                    "station_code": row.station_code,
-                    "stop_sequence": row.stop_sequence,
-                    "arrival_time": arrival_dt,
-                    "departure_time": departure_dt or arrival_dt,
-                }
-            )
+            stop_dict: dict[str, Any] = {
+                "station_code": row.station_code,
+                "stop_sequence": row.stop_sequence,
+                "arrival_time": arrival_dt,
+                "departure_time": departure_dt or arrival_dt,
+            }
+            if trip_train_id is not None:
+                stop_dict["train_id"] = trip_train_id
+            stops.append(stop_dict)
 
         return stops if stops else None
+
+    async def get_scheduled_departure_at_station(
+        self,
+        db: AsyncSession,
+        data_source: str,
+        train_id: str,
+        target_date: date,
+        station_code: str,
+    ) -> datetime | None:
+        """Static-schedule departure of a train (by train number) at one station.
+
+        Used by the NJT collector to resolve an origin's scheduled departure
+        when getTrainStopList omits SCHED_DEP_DATE (issue #2041).
+
+        Returns:
+            The scheduled departure, or None when no active trip for that train
+            number on ``target_date`` stops at ``station_code``, or when active
+            trips disagree on the time there. ``GTFSTrip.train_id`` is not
+            unique, so the station filter runs in the same query as the trip
+            match rather than after picking an arbitrary trip.
+        """
+        service_ids = await self.get_active_service_ids(db, data_source, target_date)
+        if not service_ids:
+            return None
+        result = await db.execute(
+            select(GTFSStopTime.departure_time)
+            .join(GTFSTrip, GTFSStopTime.trip_id == GTFSTrip.id)
+            .where(
+                GTFSTrip.data_source == data_source,
+                GTFSTrip.service_id.in_(service_ids),
+                GTFSTrip.train_id == train_id,
+                GTFSStopTime.station_code == station_code,
+                GTFSStopTime.departure_time.is_not(None),
+            )
+            .distinct()
+        )
+        departure_times = [t for t in result.scalars().all() if t is not None]
+        if len(departure_times) != 1:
+            if departure_times:
+                logger.warning(
+                    "gtfs_station_departure_ambiguous",
+                    data_source=data_source,
+                    train_id=train_id,
+                    target_date=str(target_date),
+                    station_code=station_code,
+                    departure_times=sorted(departure_times),
+                )
+            return None
+        return self._parse_gtfs_time(departure_times[0], target_date, data_source)
 
     async def _resolve_subway_static_trip_id(
         self,

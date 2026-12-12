@@ -163,7 +163,7 @@ The `production` Worker's custom domains serve `trackrat.net` and `www.trackrat.
 | `region` | us-east4 | GCP region |
 | `zone` | us-east4-a | GCP zone |
 | `machine_type` | t2d-standard-1 | VM machine type, shared by staging and production |
-| `disk_size_gb` | 50 | Persistent data disk size (grown from 40 in issue #1828). Never lower it: a decrease replaces the Postgres data disk. The 20 GB boot disk is fixed in `compute.tf` (issue #1879) |
+| `disk_size_gb` | 50 | Persistent data disk size (grown from 40 in issue #1828). Never lower it: a decrease would replace the Postgres data disk, which `prevent_destroy` (issue #1917) now turns into a failed apply. The 20 GB boot disk is fixed in `compute.tf` (issue #1879) |
 | `snapshot_retention_days` | 7 | Snapshot retention period |
 | `environment` | *(required)* | Workspace environment; validated to `staging` or `production` |
 | `domain` | `""` | Overrides the derived public API hostname when set |
@@ -251,7 +251,9 @@ never matches production.
 **Terraform sequencing:** perform the manual migration to the *exact* target
 (size + type + same name) **before** merging the matching `variables.tf` /
 `storage.tf` change. Otherwise the next `cloudbuild-terraform` apply sees a `size`
-decrease / `type` change and destroys+recreates the live database volume. After the
+decrease / `type` change, which would destroy+recreate the live database volume;
+`google_compute_disk.data` has `prevent_destroy = true` (#1917), so that apply now
+fails instead, blocking the deploy pipeline until the config matches. After the
 manual migration, the merged config matches reality and `terraform plan` is a no-op
 for the disk.
 
@@ -321,11 +323,12 @@ gcloud compute instance-groups managed rolling-action replace \
 
 ### cloudbuild-staging.yaml
 1. Waits for any Terraform builds to complete
-2. Stops staging MIG (scale to 0)
-3. Clones production disk to staging (if production exists)
-4. Builds and pushes Docker image
-5. Uploads docker-compose.yml and docker-compose.tunnel.yml to GCS
-6. Starts staging MIG (scale to 1)
+2. Builds and pushes Docker image
+3. Uploads docker-compose.yml and docker-compose.tunnel.yml to GCS
+4. Stops staging MIG (scale to 0) and clones production disk to staging (if production exists)
+5. Starts staging MIG (scale to 1)
+
+Steps 2–3 run while the current instance keeps serving (it only pulls images at boot), so a build/push/upload failure no longer leaves staging dark (#1992). The disk step traps its own failure and restores the MIG to size 1 while the staging disk exists; if the disk is gone it stays at 0 and prints the manual fix.
 
 ### cloudbuild.yaml (Production)
 1. Waits for any Terraform builds to complete
@@ -344,8 +347,9 @@ gcloud compute instance-groups managed rolling-action replace \
 
 Cloud Build does the deploying; `.github/workflows/ci-cd-v2.yml` is what gates the
 change first. It runs on pushes to `main`/`production` and PRs to `main`, filtered to
-`backend_v2/**`, `infra_v2/**`, `webpage_v2/**`, `.github/workflows/ci-cd-v2.yml`, and
-`ios/TrackRat/Shared/RouteTopology.swift`. Jobs: **Backend Tests**, **Terraform
+`backend_v2/**`, `infra_v2/**`, `webpage_v2/**`, `scripts/**`,
+`.github/workflows/ci-cd-v2.yml`, and `ios/TrackRat/Shared/RouteTopology.swift`. Jobs:
+**Backend Tests**, **Terraform
 Validation**, **Webpage Test & Build**, **Docker Build Test**, **CI Summary**.
 
 Terraform Validation runs `terraform fmt -check -recursive` before `terraform init` and

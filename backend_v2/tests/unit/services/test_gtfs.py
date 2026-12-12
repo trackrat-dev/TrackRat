@@ -19,6 +19,7 @@ from trackrat.services.gtfs import (
     GTFS_ERROR_MESSAGE_MAX_CHARS,
     GTFS_EXPIRY_EXEMPT_SOURCES,
     GTFS_STALE_FEED_HOURS,
+    NJT_BERGEN_ONLY_STATIONS,
     NJT_LINE_CODE_MAPPING,
     GTFSFeedStatus,
     GTFSRefreshOutcome,
@@ -26,7 +27,6 @@ from trackrat.services.gtfs import (
     _extract_lirr_train_number,
     _gtfs_csv_rows,
     _lirr_train_id_from_gtfs,
-    _mnr_train_id_from_gtfs,
     _service_window_verdict,
     _strip_source_prefix,
     _subway_realtime_trip_id,
@@ -198,7 +198,7 @@ class TestRateLimiting:
         ):
             mock_client = AsyncMock()
             mock_response = MagicMock()
-            mock_response.content = b"mock zip content"
+            mock_response.content = build_gtfs_zip()
             mock_response.raise_for_status = MagicMock()
             mock_client.get = AsyncMock(return_value=mock_response)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -234,7 +234,7 @@ class TestRateLimiting:
         ):
             mock_client = AsyncMock()
             mock_response = MagicMock()
-            mock_response.content = b"mock zip content"
+            mock_response.content = build_gtfs_zip()
             mock_response.raise_for_status = MagicMock()
             mock_client.get = AsyncMock(return_value=mock_response)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -269,7 +269,7 @@ class TestRateLimiting:
         ):
             mock_client = AsyncMock()
             mock_response = MagicMock()
-            mock_response.content = b"mock zip content"
+            mock_response.content = build_gtfs_zip()
             mock_response.raise_for_status = MagicMock()
             mock_client.get = AsyncMock(return_value=mock_response)
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -1010,6 +1010,56 @@ class TestGtfsRouteInfoResolution:
 
         assert line_code == "METRA-UP-NW"
 
+    def test_njt_bergen_only_stations_matches_route_topology(self):
+        expected = {"RF", "WM", "GD", "PL", "BF", "FZ", "GK"}
+        print(f"NJT_BERGEN_ONLY_STATIONS: {sorted(NJT_BERGEN_ONLY_STATIONS)}")
+        assert NJT_BERGEN_ONLY_STATIONS == expected
+
+    def test_njt_mnbn_resolves_to_bergen_when_flagged(self):
+        main_info = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="5",
+            route_short="MNBN",
+            route_long="Main/Bergen County Line",
+            route_color="FFD411",
+            is_njt_bergen=False,
+        )
+        bergen_info = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="5",
+            route_short="MNBN",
+            route_long="Main/Bergen County Line",
+            route_color="FFD411",
+            is_njt_bergen=True,
+        )
+        print(f"MNBN main={main_info}, bergen={bergen_info}")
+        assert main_info == ("MA", "Main/Bergen County Line", "#FFD411")
+        assert bergen_info == ("BE", "Bergen County Line", "#FFD411")
+
+    def test_njt_mnbnp_preserves_port_jervis_name_when_bergen_flagged(self):
+        bergen_pj = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="6",
+            route_short="MNBNP",
+            route_long="Port Jervis Line",
+            route_color="F7F7F7",
+            is_njt_bergen=True,
+        )
+        print(f"MNBNP bergen={bergen_pj}")
+        assert bergen_pj == ("BE", "Port Jervis Line", "#F7F7F7")
+
+    def test_njt_non_combined_route_ignores_is_njt_bergen(self):
+        pasc = GTFSService._route_info_for_gtfs_route(
+            data_source="NJT",
+            gtfs_route_id="13",
+            route_short="PASC",
+            route_long="Pascack Valley Line",
+            route_color="90278E",
+            is_njt_bergen=True,
+        )
+        print(f"PASC with is_njt_bergen=True: {pasc}")
+        assert pasc == ("PV", "Pascack Valley Line", "#90278E")
+
 
 class TestEffectiveTrainId:
     """Tests for effective_train_id logic in GTFS departures.
@@ -1179,12 +1229,12 @@ class TestStripSourcePrefix:
     # --- MNR ---
 
     def test_mnr_strips_m_prefix(self):
-        """MNR train M631700 -> 631700 for GTFS lookup."""
-        assert _strip_source_prefix("M631700", "MNR") == "631700"
+        """MNR train M671 -> 671 for GTFS trip_short_name lookup."""
+        assert _strip_source_prefix("M671", "MNR") == "671"
 
-    def test_mnr_preserves_non_digit_suffix(self):
-        """Only strip M prefix when rest is all digits."""
-        assert _strip_source_prefix("MXYZ", "MNR") == "MXYZ"
+    def test_mnr_strips_m_prefix_from_lettered_number(self):
+        """MNR lettered train numbers keep their letters: MB1456 -> B1456."""
+        assert _strip_source_prefix("MB1456", "MNR") == "B1456"
 
     # --- SUBWAY ---
 
@@ -1372,6 +1422,78 @@ class TestGetStaticStopTimes:
             target_date,
             {"SUNDAY"},
         )
+
+    @pytest.mark.asyncio
+    async def test_mnr_looks_up_static_trip_by_train_number(self):
+        """MNR's GTFS-RT trip_ids (e.g. '3161572') never appear in GTFS static
+        (e.g. '246137524613751+2516051+0'), so the collector passes the train
+        number and the lookup must match trip_short_name, not trip_id."""
+        mock_db = AsyncMock()
+        target_date = date(2026, 12, 1)
+        mock_stop = MagicMock()
+        mock_stop.station_code = "GCT"
+        mock_stop.stop_sequence = 1
+        mock_stop.arrival_time = "18:58:00"
+        mock_stop.departure_time = "18:58:00"
+        mock_result = MagicMock()
+        mock_result.all.return_value = [mock_stop]
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        trip_row = MagicMock()
+        trip_row.id = 7
+
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", return_value={"WEEKDAY"}
+            ),
+            patch.object(
+                self.service, "_find_trip_in_source", return_value=trip_row
+            ) as find_trip,
+        ):
+            result = await self.service.get_static_stop_times(
+                mock_db, "MNR", "671", target_date
+            )
+
+        print(f"lookup calls={find_trip.await_args_list} result={result}")
+        find_trip.assert_awaited_once_with(
+            mock_db, "671", "MNR", {"WEEKDAY"}, "train_id"
+        )
+        assert result is not None
+        assert result[0]["station_code"] == "GCT"
+
+    @pytest.mark.asyncio
+    async def test_includes_gtfs_trip_train_id_when_present(self):
+        """Static stops carry GTFSTrip.train_id so SEPTA RR can preserve
+        suffixed trip_short_name values like '5309P' (#2087)."""
+        mock_db = AsyncMock()
+        target_date = date(2026, 11, 29)
+        mock_stop = MagicMock()
+        mock_stop.station_code = "SEPR90005"
+        mock_stop.stop_sequence = 1
+        mock_stop.arrival_time = "08:43:00"
+        mock_stop.departure_time = "08:43:00"
+        mock_result = MagicMock()
+        mock_result.all.return_value = [mock_stop]
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        trip_row = MagicMock()
+        trip_row.id = 99
+        trip_row.train_id = "5309P"
+
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", return_value={"SID1"}
+            ),
+            patch.object(
+                self.service, "_find_trip_in_source", return_value=trip_row
+            ),
+        ):
+            result = await self.service.get_static_stop_times(
+                mock_db, "SEPTA_RR", "MED5309_20261129_SID1", target_date
+            )
+
+        assert result is not None
+        assert result[0]["station_code"] == "SEPR90005"
+        assert result[0]["train_id"] == "5309P"
 
     @pytest.mark.parametrize(
         ("trip_id", "expected"),
@@ -1823,44 +1945,6 @@ class TestLirrTrainIdFromGtfs:
         assert _lirr_train_id_from_gtfs("UNKNOWN") == "LUNKNOWN"
 
 
-class TestMnrTrainIdFromGtfs:
-    """Tests for _mnr_train_id_from_gtfs helper.
-
-    MNR real-time collector generates train IDs as "M{digits}" where digits are
-    the last 6 characters of trip_id filtered to digits only (e.g., "M631700").
-    GTFS stores the bare number in trip_short_name. This helper must normalize
-    both formats to "M631700".
-    """
-
-    def test_bare_number_gets_m_prefix(self):
-        """trip_short_name is a bare number like '631700'."""
-        assert _mnr_train_id_from_gtfs("631700") == "M631700"
-
-    def test_already_prefixed_unchanged(self):
-        """Real-time format 'M631700' should pass through unchanged."""
-        assert _mnr_train_id_from_gtfs("M631700") == "M631700"
-
-    def test_long_trip_id_extracts_last_6_digits(self):
-        """Long GTFS trip_id: last 6 chars filtered to digits."""
-        assert _mnr_train_id_from_gtfs("MNR_20260119_631700") == "M631700"
-
-    def test_mixed_alphanumeric_suffix(self):
-        """Last 6 chars with mixed alpha/digits keep only digits."""
-        assert _mnr_train_id_from_gtfs("tripABC123") == "M123"
-
-    def test_short_numeric_trip_id(self):
-        """Short all-numeric trip_id."""
-        assert _mnr_train_id_from_gtfs("8042") == "M8042"
-
-    def test_no_digits_falls_back_to_first_6(self):
-        """Trip_id with no digits in last 6 chars uses first 6 as fallback."""
-        assert _mnr_train_id_from_gtfs("UNKNOWN") == "MUNKNOW"
-
-    def test_single_digit_in_suffix(self):
-        """Even a single digit in last 6 chars is extracted."""
-        assert _mnr_train_id_from_gtfs("ABCDE1FG") == "M1"
-
-
 class TestExtractLirrTrainNumber:
     """Tests for _extract_lirr_train_number helper.
 
@@ -2214,6 +2298,55 @@ class TestGetScheduledDeparturesFilters:
         assert (
             GTFSService._gtfs_time_cutoff(cutoff, target_date, "SUBWAY") == "08:00:00"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "from_station,to_station,expected_sources",
+        [
+            ("NY", None, ["NJT", "AMTRAK", "LIRR"]),
+            ("NY", "TR", ["NJT", "AMTRAK"]),
+            ("GCT", None, ["LIRR", "MNR"]),
+            ("JAM", None, ["LIRR"]),
+            ("S101", None, ["SUBWAY"]),
+            # Station equivalence expansion: NP <-> PNK connects NJT/AMTRAK/PATH
+            ("NP", "PWC", ["PATH"]),
+            ("PHO", None, ["NJT", "PATH"]),
+            ("NRO", "GCT", ["MNR"]),
+        ],
+    )
+    async def test_unscoped_query_prunes_non_serving_sources(
+        self, from_station, to_station, expected_sources
+    ):
+        """Issue #2084: get_scheduled_departures must only query sources that
+        serve from_station (and to_station when provided)."""
+        target_date = date(2026, 4, 23)
+        mock_db = AsyncMock()
+        queried_sources: list[str] = []
+
+        async def record_source(_db, source, _date):
+            queried_sources.append(source)
+            return {"SVC"}
+
+        query_mock = AsyncMock(return_value=[])
+        with (
+            patch.object(
+                self.service, "get_active_service_ids", side_effect=record_source
+            ),
+            patch.object(self.service, "_query_departures_for_source", query_mock),
+        ):
+            await self.service.get_scheduled_departures(
+                db=mock_db,
+                from_station=from_station,
+                to_station=to_station,
+                target_date=target_date,
+                limit=50,
+                data_sources=None,
+            )
+
+        assert queried_sources == expected_sources
+        assert [
+            call.kwargs["data_source"] for call in query_mock.await_args_list
+        ] == expected_sources
 
 
 class TestGtfsCsvRows:

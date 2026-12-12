@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, lazy, Suspense } from 'react';
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
-import { Train, TripOption, OperationsSummaryResponse, TransitSystem } from '../types';
+import { Train, TripOption, OperationsSummaryResponse } from '../types';
 import { apiService } from '../services/api';
 import { useAppStore } from '../store/appStore';
 import { TrainCardSkeleton } from '../components/Skeleton';
@@ -11,7 +11,7 @@ import { TransferTripCard } from '../components/TransferTripCard';
 import { ServiceAlertBanner } from '../components/ServiceAlertBanner';
 import { TrainDistributionChart } from '../components/TrainDistributionChart';
 import { ChevronIcon, RefreshIcon } from '../components/icons';
-import { getStationByCode, LINE_SCOPED_ALERT_SYSTEMS } from '../data/stations';
+import { getStationByCode } from '../data/stations';
 import { formatTime, getTodayDateString } from '../utils/date';
 import { buildRouteStatusUrl, buildTrainUrl, buildTripUrl, parseLineCodes } from '../utils/routes';
 import { tripLegToTrain } from '../utils/trips';
@@ -205,15 +205,6 @@ export function TrainListPage() {
   const serviceAlertDataSource = scopedDataSource
     ?? (allResultDataSources.size === 1 ? [...allResultDataSources][0] : undefined);
 
-  // Only filter alerts by line code where the codes share a vocabulary with the
-  // alert feed's affected_route_ids — see LINE_SCOPED_ALERT_SYSTEMS.
-  const alertRouteIds =
-    isLineScoped
-    && serviceAlertDataSource
-    && LINE_SCOPED_ALERT_SYSTEMS.includes(serviceAlertDataSource as TransitSystem)
-      ? scopedLines
-      : undefined;
-
   const isEmpty = filteredTrains.length === 0 && filteredTransferTrips.length === 0;
   const hasResults = trains.length > 0 || transferTrips.length > 0;
   const routeStatusUrl = useMemo(() => {
@@ -258,9 +249,12 @@ export function TrainListPage() {
         )}
       </div>
 
-      {/* Service alerts for MTA systems; line-scoped when the URL carries a scope */}
+      {/* Service alerts; line-scoped when the URL carries a scope (guarded inside ServiceAlertBanner) */}
       {serviceAlertDataSource && (
-        <ServiceAlertBanner dataSource={serviceAlertDataSource} routeIds={alertRouteIds} />
+        <ServiceAlertBanner
+          dataSource={serviceAlertDataSource}
+          routeIds={isLineScoped ? scopedLines : undefined}
+        />
       )}
 
       {/* Route map (lazy-loaded) */}

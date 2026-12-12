@@ -323,8 +323,12 @@ class Settings(BaseSettings):
 
     @property
     def database_url_sync(self) -> str:
-        """Get synchronous PostgreSQL URL for Alembic migrations."""
-        return str(self.database_url).replace("+asyncpg", "")
+        """Get synchronous (psycopg2) PostgreSQL URL for Alembic and the NJT sync engine.
+
+        The driver is explicit: SQLAlchemy 2.1 maps a bare ``postgresql://`` to
+        psycopg 3, which is not installed.
+        """
+        return str(self.database_url).replace("+asyncpg", "+psycopg2")
 
 
 @lru_cache

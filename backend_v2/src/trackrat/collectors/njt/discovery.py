@@ -10,10 +10,16 @@ from typing import Any
 from sqlalchemy import and_, exists, func, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.collectors.base import BaseDiscoveryCollector
+from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import NJTransitClient
+from trackrat.collectors.njt.journey import (
+    STALE_PRIOR_RUN_THRESHOLD_SECONDS,
+    njt_row_for_board_item,
+)
 from trackrat.config.stations import DISCOVERY_STATIONS
 from trackrat.db.engine import get_session
 from trackrat.models.database import DiscoveryRun, JourneyStop, TrainJourney
@@ -491,6 +497,68 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
         result: TrainJourney | None = await session.scalar(stmt)
         return result
 
+    async def _resolve_journey_date(
+        self,
+        session: AsyncSession,
+        train_id: str,
+        station_code: str,
+        train_data: dict[str, Any],
+        board_departure: datetime,
+    ) -> date | None:
+        """Pick the journey_date a board sighting belongs to, or None to skip.
+
+        Uses ``njt_row_for_board_item`` over ``{sighting_date - 1, sighting_date}``
+        — the same rule ``DepartureService`` uses — so both station-board
+        writers agree around midnight (issue #2066). Only sightings within
+        ``STALE_PRIOR_RUN_THRESHOLD_SECONDS`` after midnight can belong to a
+        run dated the previous day, so daytime sightings return
+        ``sighting_date`` directly.
+
+        Returns ``None`` when no candidate matches and ``sighting_date``
+        already holds a row for a *different* run, so discovery skips the
+        sighting instead of overwriting that other run's row.
+        """
+        sighting_date = board_departure.date()
+        since_midnight = timedelta(
+            hours=board_departure.hour,
+            minutes=board_departure.minute,
+            seconds=board_departure.second,
+        )
+        if since_midnight.total_seconds() > STALE_PRIOR_RUN_THRESHOLD_SECONDS:
+            return sighting_date
+
+        previous_date = sighting_date - timedelta(days=1)
+        result = await session.execute(
+            select(TrainJourney)
+            .where(
+                TrainJourney.train_id == train_id,
+                TrainJourney.journey_date.in_([previous_date, sighting_date]),
+                TrainJourney.data_source == "NJT",
+            )
+            .options(selectinload(TrainJourney.stops))
+            .order_by(TrainJourney.id)
+        )
+        candidates = list(result.scalars().all())
+        if not candidates:
+            return sighting_date
+
+        matched = njt_row_for_board_item(
+            candidates, train_data, sighting_date, station_code=station_code
+        )
+        if matched is not None:
+            return matched.journey_date
+
+        if any(c.journey_date == sighting_date for c in candidates):
+            logger.debug(
+                "discovery_skipped_different_run",
+                train_id=train_id,
+                station_code=station_code,
+                sighting_date=sighting_date.isoformat(),
+            )
+            return None
+
+        return sighting_date
+
     async def process_discovered_trains(
         self,
         session: AsyncSession,
@@ -528,22 +596,31 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                     continue
 
                 scheduled_departure = parse_njt_time(sched_dep_str)
-                journey_date = scheduled_departure.date()
-
-                if not validate_journey_date(journey_date):
-                    logger.warning(
-                        "rejecting_invalid_journey_date",
-                        train_id=train_id,
-                        journey_date=journey_date.isoformat(),
-                        raw_sched_dep=sched_dep_str,
-                    )
-                    continue
 
                 # Disable autoflush inside savepoint to prevent implicit
                 # lock acquisition during SELECTs that can deadlock with
                 # concurrent journey collection. Explicit flush() still works.
                 async with session.begin_nested():
                     with session.no_autoflush:
+                        journey_date = await self._resolve_journey_date(
+                            session,
+                            train_id,
+                            station_code,
+                            train_data,
+                            scheduled_departure,
+                        )
+                        if journey_date is None:
+                            continue
+
+                        if not validate_journey_date(journey_date):
+                            logger.warning(
+                                "rejecting_invalid_journey_date",
+                                train_id=train_id,
+                                journey_date=journey_date.isoformat(),
+                                raw_sched_dep=sched_dep_str,
+                            )
+                            continue
+
                         # Check if journey already exists.
                         # FOR UPDATE SKIP LOCKED prevents deadlocks with
                         # concurrent journey collection by skipping rows
@@ -688,6 +765,14 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                                 )
                                 existing.last_updated_at = now_et()
 
+                            # The board carries the same CAPACITY block the
+                            # board refresh and stop list store; dropping it
+                            # here hid the train's crowding until its next
+                            # full collection.
+                            await apply_njt_capacity(
+                                session, existing, train_data.get("CAPACITY")
+                            )
+
                             continue
 
                         # Before creating a new record, check if a SCHEDULED
@@ -740,6 +825,11 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                                         await self._populate_stop_times_from_discovery(
                                             session, scheduled_match, stops_data
                                         )
+                                    await apply_njt_capacity(
+                                        session,
+                                        scheduled_match,
+                                        train_data.get("CAPACITY"),
+                                    )
 
                                 logger.info(
                                     "fuzzy_matched_scheduled_to_observed",
@@ -806,6 +896,9 @@ class TrainDiscoveryCollector(BaseDiscoveryCollector):
                                 await self._populate_stop_times_from_discovery(
                                     session, journey, stops_data
                                 )
+                            await apply_njt_capacity(
+                                session, journey, train_data.get("CAPACITY")
+                            )
 
                             logger.debug(
                                 "new_journey_discovered",

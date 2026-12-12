@@ -220,6 +220,7 @@ def _arrival(arrival_cls, station_code: str, when: datetime, **extra):
         "station_code": station_code,
         "gtfs_stop_id": f"gtfs-{station_code}",
         "trip_id": "TRIP-1",
+        "train_number": "671",  # MnrArrival only
         "route_id": "1",
         "direction_id": 0,
         "headsign": "Terminal",

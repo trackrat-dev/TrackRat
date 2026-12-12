@@ -1,7 +1,13 @@
 import type { KeyboardEvent } from 'react';
 import { Train } from '../types';
 import { formatRelativeMinutes, getDelayMinutes, isToday } from '../utils/date';
-import { formatArrivalDelayText, formatDelayText } from '../utils/formatting';
+import {
+  formatArrivalDelayText,
+  formatCrowdingLine,
+  formatDelayText,
+  formatTrainDisplayTitle,
+  isSyntheticTrainId,
+} from '../utils/formatting';
 import { StatusBadge } from './StatusBadge';
 import { ShareButton } from './ShareButton';
 import { TimeDisplay } from './TimeDisplay';
@@ -46,6 +52,18 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
     from &&
     train.train_position?.at_station_code === from;
 
+  const crowdingLine =
+    !departed && !train.is_cancelled ? formatCrowdingLine(train.car_count, train.crowding) : null;
+
+  const syntheticId = isSyntheticTrainId(train.data_source);
+  const displayTitle = formatTrainDisplayTitle({
+    trainId: train.train_id,
+    dataSource: train.data_source,
+    observationType: train.observation_type,
+    lineName: train.line.name,
+    destination: train.destination,
+  });
+
   const arrivesLate =
     delayMinutes <= 0 &&
     arrivalDelayMinutes >= ARRIVAL_DELAY_STATUS_THRESHOLD_MINUTES;
@@ -87,9 +105,9 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
       <div className="flex items-start justify-between mb-3">
         <div className="flex-1">
           <div className={`text-lg font-semibold text-text-primary ${train.is_cancelled ? 'line-through' : ''}`}>
-            Train {train.observation_type === 'SCHEDULED' ? 'TBD' : train.train_id}
+            {displayTitle}
           </div>
-          <div className="text-sm text-text-muted">{train.line.name}</div>
+          {!syntheticId && <div className="text-sm text-text-muted">{train.line.name}</div>}
         </div>
         <div className="flex flex-col items-end gap-1">
           <div className="flex items-center gap-2">
@@ -102,6 +120,8 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
                 to: to,
                 journeyDate: train.journey_date,
                 dataSource: train.data_source,
+                lineName: train.line.name,
+                observationType: train.observation_type,
               })}
               className="scale-90"
             />
@@ -152,6 +172,8 @@ export function TrainCard({ train, onClick, from, to, departed = false }: TrainC
             </div>
           </div>
         )}
+
+        {crowdingLine && <div className="text-sm text-text-secondary">{crowdingLine}</div>}
 
         <div className="flex items-center justify-between text-sm">
           <div className="text-text-muted">{train.destination}</div>

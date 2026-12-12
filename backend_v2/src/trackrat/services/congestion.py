@@ -121,7 +121,8 @@ def _stop_pairs_cte(ds_filter: str) -> str:
     so to_station resolves to NULL. segment_data's
     `sp.from_scheduled_departure >= :cutoff_time` predicate narrows the
     admitted cancellations to the relevant window.
-    Requires :cutoff_time in the query's params dict.
+    Requires :cutoff_time, :min_journey_date, and :max_journey_date in the
+    query's params dict.
     """
     return f"""stop_pairs AS (
         SELECT
@@ -154,9 +155,14 @@ def _stop_pairs_cte(ds_filter: str) -> str:
             LEAD(js.scheduled_arrival) OVER w as to_scheduled_arrival,
             LEAD(js.scheduled_departure) OVER w as to_scheduled_departure
         FROM journey_stops js
-        JOIN train_journeys tj_pre ON tj_pre.id = js.journey_id
+        JOIN train_journeys tj_pre
+          ON tj_pre.id = js.journey_id
+         AND tj_pre.journey_date = js.journey_date
         WHERE js.station_code IS NOT NULL
-          AND tj_pre.journey_date >= CURRENT_DATE - INTERVAL '1 day'
+          AND tj_pre.journey_date >= :min_journey_date
+          AND tj_pre.journey_date <= :max_journey_date
+          AND js.journey_date >= :min_journey_date
+          AND js.journey_date <= :max_journey_date
           AND (
               tj_pre.last_updated_at >= :cutoff_time
               OR tj_pre.is_cancelled
@@ -284,15 +290,26 @@ class CongestionAnalyzer:
         """
         from dataclasses import dataclass
 
-        # Get journey IDs
+        # Get journey IDs and their date bounds for journey_stops partition pruning
         journey_ids = [j.id for j in journeys]
 
         if not journey_ids:
             return
 
+        journey_dates = [j.journey_date for j in journeys if j.journey_date is not None]
+        date_filter = ""
+        params: dict[str, Any] = {"journey_ids": journey_ids}
+        if journey_dates:
+            date_filter = (
+                "AND journey_date >= :min_journey_date"
+                " AND journey_date <= :max_journey_date"
+            )
+            params["min_journey_date"] = min(journey_dates)
+            params["max_journey_date"] = max(journey_dates)
+
         # Single query to get the latest departed stop for each journey
         # Uses DISTINCT ON to get one row per journey_id (the most recent)
-        query = text("""
+        query = text(f"""
             SELECT DISTINCT ON (journey_id)
                 journey_id,
                 station_code,
@@ -307,11 +324,12 @@ class CongestionAnalyzer:
                 raw_amtrak_status
             FROM journey_stops
             WHERE journey_id = ANY(:journey_ids)
+                {date_filter}
                 AND actual_departure IS NOT NULL
             ORDER BY journey_id, actual_departure DESC NULLS LAST
             """)
 
-        result = await db.execute(query, {"journey_ids": journey_ids})
+        result = await db.execute(query, params)
         rows = result.fetchall()
 
         # Create a simple dataclass to hold stop data without SQLAlchemy machinery
@@ -591,9 +609,12 @@ class CongestionAnalyzer:
         """)
 
         # Execute query with performance logging
+        now_time = now_et()
         params: dict[str, Any] = {
             "cutoff_time": cutoff_time,
-            "now_time": now_et(),
+            "now_time": now_time,
+            "min_journey_date": cutoff_time.date() - timedelta(days=1),
+            "max_journey_date": now_time.date() + timedelta(days=1),
             "time_window_hours": time_window_hours,
         }
         if data_source:
@@ -907,9 +928,12 @@ class CongestionAnalyzer:
         # Execute query with performance logging
         # Global limit prevents unbounded response sizes (e.g. SUBWAY with 700+ station pairs)
         global_limit = 5000
+        now_time = now_et()
         seg_params: dict[str, Any] = {
             "cutoff_time": cutoff_time,
-            "now_time": now_et(),
+            "now_time": now_time,
+            "min_journey_date": cutoff_time.date() - timedelta(days=1),
+            "max_journey_date": now_time.date() + timedelta(days=1),
             "global_limit": global_limit,
         }
         if data_source:

@@ -11,6 +11,9 @@ on:
       - 'backend_v2/**'
       - 'infra_v2/**'
       - 'webpage_v2/**'
+      # Unit tests in backend_v2/tests/unit/ validate scripts/ (e2e routes,
+      # usage report, ground truth, scrub SQL, etc.).
+      - 'scripts/**'
       - '.github/workflows/ci-cd-v2.yml'
       # The route-topology parity test lives in backend_v2 but reads this Swift
       # file. Without it here, an iOS-only topology edit runs ios-ci.yml alone
@@ -22,6 +25,7 @@ on:
       - 'backend_v2/**'
       - 'infra_v2/**'
       - 'webpage_v2/**'
+      - 'scripts/**'
       - '.github/workflows/ci-cd-v2.yml'
       - 'ios/TrackRat/Shared/RouteTopology.swift'
 
@@ -60,7 +64,7 @@ jobs:
       - name: Install Poetry
         uses: snok/install-poetry@v1
         with:
-          version: 1.7.1
+          version: 2.5.1
           virtualenvs-create: true
           virtualenvs-in-project: true
 
@@ -73,6 +77,10 @@ jobs:
       - name: Install dependencies
         working-directory: backend_v2
         run: poetry install --no-interaction
+
+      - name: Type check
+        working-directory: backend_v2
+        run: poetry run mypy src
 
       - name: Run tests
         working-directory: backend_v2

@@ -1,4 +1,5 @@
 import { TrainDetails, TrainDetailsResponse, PlatformPrediction, OperationsSummaryResponse, TripSearchResponse, SupportedStationsResponse, DelayForecastResponse, FeedbackRequest, ServiceAlertsResponse, TrainHistoryResponse, RouteHistoryResponse, CongestionResponse, DeparturesResponse } from '../types';
+import { getTodayDateString } from '../utils/date';
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'https://apiv2.trackrat.net/api/v2';
 const CACHE_DURATION = 120000; // 2 minutes in milliseconds
@@ -103,7 +104,7 @@ export class APIService {
     date?: string,
     options?: { dataSource?: string; fromStation?: string; signal?: AbortSignal }
   ): Promise<TrainDetailsResponse> {
-    const dateParam = date || new Date().toISOString().split('T')[0];
+    const dateParam = date || getTodayDateString();
     const searchParams = new URLSearchParams({ date: dateParam });
     if (options?.dataSource) searchParams.set('data_source', options.dataSource);
     if (options?.fromStation) searchParams.set('from_station', options.fromStation);

@@ -83,6 +83,8 @@ The V2 backend eliminates the complexity of V1 by:
    - Collects full journey details via `getTrainStopList` (NJT) or station APIs (Amtrak)
    - Updates all stops with actual times and tracks
    - Only collects trains discovered in last 90 minutes
+   - **NJT upstream-5xx cooldown** (#2007, `collectors/njt/client.py`): after `NJT_5XX_TRIP_COUNT` (5) 5xx responses within 30s with no success between, every NJT call process-wide raises `NJTransitCooldownError` without reaching NJT for 60s (`upstream_api_requests` status `cooldown`). The stop-list sweep waits cooldowns out, capped at `STOP_COLLECTION_COOLDOWN_WAIT_BUDGET_SECONDS` (600s) since the last train that reached NJT; past it the rest count as `stop_collections_abandoned` (#2033)
+   - **Amtrak shared cache, coalescing & upstream-5xx cooldown** (#2128, `collectors/amtrak/client.py`): all `AmtrakClient` instances share a module-level 30s `/v3/trains` positive cache and serialize concurrent cold-cache fetches behind an event-loop lock; after `AMTRAK_5XX_TRIP_COUNT` (2) 5xx responses within 30s with no valid Amtrak payload between, calls process-wide raise `AmtrakCooldownError` without reaching Amtraker for 60s (`upstream_api_requests` status `cooldown`)
 
 4. **JIT Update Phase** (On-demand)
    - Refreshes data when requested by users
@@ -105,7 +107,8 @@ train_journeys (
     first_seen_at, last_updated_at, update_count,
     scheduled_departure, scheduled_arrival, actual_departure, actual_arrival,
     has_complete_journey, stops_count, is_cancelled, cancellation_reason, is_completed,
-    api_error_count, is_expired, discovery_track, discovery_station_code
+    api_error_count, is_expired, discovery_track, discovery_station_code,
+    car_count, crowding (latest live reading: observed_at, level, quieter_section)
 
 -- Individual stops with times and tracks
 -- NOTE: updated_arrival / updated_departure have POSITION-DEPENDENT semantics
@@ -130,6 +133,7 @@ journey_stops (
     raw_amtrak_status, raw_njt_departed_flag,
     has_departed_station, departure_source, arrival_source,
     track, track_assigned_at, pickup_only, dropoff_only,
+    crowding_forecast, crowding_observed,
     created_at, updated_at
 )
 
@@ -172,7 +176,7 @@ scheduler_task_runs (
 -- Live Activity tokens
 live_activity_tokens (
     id, push_token, activity_id, train_number,
-    origin_code, destination_code, expires_at
+    origin_code, destination_code, data_source, journey_date, expires_at
 )
 
 -- Validation results
@@ -246,7 +250,14 @@ every nightly top-up for 10+ days in October 2026 (issue #1877). The top-up now
 detects that case and moves the rows (detach DEFAULT, create, re-insert,
 re-attach, in one transaction), logging `partition_default_rows_moved`; a
 top-up failure is also isolated so the other retention phases still run before
-the job reports failure (`retention_partition_topup_failed`).
+the job reports failure (`retention_partition_topup_failed`). Creating or
+attaching a partition locks `train_journeys` (via the cloned FK) *after* the
+partitioned table, the reverse of the collectors' order, which deadlocked nightly
+(issue #1920). `topup_lock_sql` now takes every lock up front in collector order
+under a short `lock_timeout` (5s, then 500ms for the partitioned tables — below
+the 1s `deadlock_timeout`, so the top-up yields rather than a collector), and
+`ensure_future_partitions` runs under `retry_on_deadlock` with a backoff spanning
+the 55s `statement_timeout`.
 
 `journey_stops` gained a `journey_date` column (denormalized from
 `train_journeys.journey_date`) because Postgres requires every unique/primary
@@ -305,6 +316,8 @@ GET /trains/recent-departures?from=NY&data_sources=NJT&limit=50  # Recent depart
 # /routes/history and /routes/summary?scope=route
 GET /trains/{train_id}?date=2024-01-01&refresh=true   # Get specific train journey
 GET /trains/{train_id}/history?date=2024-01-01        # Historical train performance
+# /trains/{train_id}, /predictions/track|delay and /share/train/{train_id}[/image] accept an
+# optional `data_source` to disambiguate train IDs shared by two systems (#2103)
 GET /trains/stations/{station_code}/tracks/occupied   # Real-time track occupancy
 
 # Route Analytics
@@ -335,7 +348,7 @@ POST /feedback                                       # Submit user feedback
 POST /telemetry/onboarding                           # iOS onboarding-funnel event (log-only, no station codes or IP)
 
 # Live Activities Management
-POST /live-activities/register    # Register Live Activity
+POST /live-activities/register    # Register Live Activity (422 `arrives_after_expiry` when the train reaches the destination after the 6h push window, #1979)
 DELETE /live-activities/{token}   # Unregister Live Activity
 
 # Admin (NOT under /api/v2/ prefix)
@@ -378,8 +391,9 @@ The APScheduler runs in-process and handles:
 - **Every 4 min**: MBTA Commuter Rail collection (unified, GTFS-RT)
 - **Every 4 min**: Metra collection (unified, GTFS-RT, requires API token)
 - **Every 3 min**: WMATA/DC Metro collection (REST API, requires API key)
-- **Every 4 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT)
+- **Every 2 min**: SEPTA Regional Rail collection (unified, delay-based GTFS-RT; 2 min because a delay-only feed drifts a full cycle on a train losing time, #2001)
 - **Every 4 min**: SEPTA Metro collection (unified, route-filtered GTFS-RT, schedule-first)
+- **Every 2 min**: TrainTime crowding collection (Metro-North + LIRR car counts and crowding; skipped when `TRAINTIME` is disabled or both `MNR` and `LIRR` are disabled)
 - **Every 5 min**: Journey update checks for active trains
 - **Every 15 min**: NJT journey maintenance (silent-cancellation reconcile + old-journey expiry sweeps, re-homed from the dead `JourneyCollector.collect()` pipeline, #1497)
 - **Every 2 min**: Legacy partition backfill (`journey_stops`/`segment_transit_times`; no-ops once the `*_legacy` tables are dropped — see "Partitioning")
@@ -501,6 +515,7 @@ cancellations isn't captioned "Severe delays" beside a zero average delay (issue
    - SEPTA Regional Rail collector in `collectors/septa_rr/` (collector.py, client.py) — delay-based GTFS-RT, joins static schedule
    - SEPTA Metro collector in `collectors/septa_metro/` (collector.py, client.py) — subway + trolley, route-filtered GTFS-RT, schedule-first serving
    - Service alerts collector in `collectors/service_alerts.py`
+   - Crowding: TrainTime (MNR + LIRR) in `collectors/traintime.py`, NJT `CAPACITY` in `collectors/njt/capacity.py`, shared scale and cue in `services/crowding.py`
    - MTA shared logic in `collectors/mta_common.py` and `collectors/mta_extensions.py`
    - SEPTA shared lifecycle policy (feed-omission expiry / recovery) in `collectors/septa_common.py`
    - Base classes in `collectors/base.py`
@@ -886,7 +901,27 @@ The backend is organized into service classes for better maintainability:
 
 ## Recent Improvements & Known Issues
 
+### Recent Improvements (December 2026)
+- ✅ NJT nightly schedule collection no longer dates last night's in-progress after-midnight tail as a new run for today (issue #2157). At the 00:30 ET run, cross-midnight trains (e.g. 7876 TR 22:57 → NY 00:32, 7276, 3888) still had post-midnight stops in the 27-hour window, forming a separate early-morning cluster dated today that either created a phantom row when the train does not run tonight or collided with tonight's run on `(train_id, today)` and won `scheduled_departure` via the earliest-wins guard — causing tonight's run to mismatch/expire and discovery to file its post-midnight sightings under tomorrow. `NJTScheduleCollector._build_schedule_date_maps` now batch-loads previous-day candidate rows for clusters starting within `STALE_PRIOR_RUN_THRESHOLD_SECONDS` (6h) after midnight and skips any cluster that matches the prior day's row via `njt_row_for_board_item` (sharing one rule with discovery and `DepartureService`, #2066) or collides with a later cluster starting on the same date (cold-start/missing-prior-row guard). (`collectors/njt/schedule.py`, `docs/journey-lifecycle.md`)
+- ✅ SUBWAY no longer expires a recently active trip on its first missed snapshot (issue #2130). NYCT routinely drops and re-adds trips for one poll, often at origin terminals, which blacked out imminent departures for a full 4-minute cycle. Trips updated within the replacement window now need 2 consecutive missed succeeded snapshots (`_REPLACEMENT_MISS_THRESHOLD`, ~4–8 min, inside `SUBWAY_REALTIME_STALE_AFTER`); older ones keep the 3-strike rule (`_STALE_MISS_THRESHOLD`). Both count on `api_error_count`, which reobservation resets (#2088). (`collectors/subway/collector.py`)
+- ✅ Reobserving a live GTFS-RT train clears `is_expired` and resets `api_error_count = 0` across every GTFS-RT collector and JIT path (issue #2088). Single-sourced in `mta_common.update_journey_metadata` guarded by `is_completed is not True and is_cancelled is not True`, so LIRR, MNR, Subway JIT, BART, MBTA, and Metra can neither accumulate non-consecutive feed blips into permanent 3-strike expiry nor strand a mid-route expired train off departure boards when it reappears, while completed/cancelled rows remain final. (`collectors/mta_common.py`, `collectors/subway/collector.py`, `collectors/mnr/collector.py`, `docs/journey-lifecycle.md`)
+
+### Recent Improvements (November 2026)
+- ✅ NJT board sightings around midnight land on their own run's row (issue #2066). Rows are dated by the run's origin (#1499), but the station-board refresh loaded only `journey_date == today`, the stale per-train refresh pass filtered on `journey_date == target_date`, and discovery dated sightings by the *polled station's* `SCHED_DEP_DATE`, so 3888 (TR 23:23 → NY 01:08) had its post-midnight tail written onto the next night's row, mixing two runs' stops, sequences and actuals. Both board refresh (`{yesterday, today, tomorrow}`) and discovery (`{sighting_date - 1, sighting_date}`) now share `njt_row_for_board_item`: candidates with a scheduled stop at the polled station (expanded via `expand_station_codes`) must match within `BOARD_STOP_MATCH_TOLERANCE_SECONDS` (2 min, scheduled fields only — never `updated_*`, no fallback); candidates without a scheduled stop at that station are rejected when `has_complete_journey=True` and fall back to `njt_run_offset_seconds` only when `has_complete_journey=False` (freshly discovered rows or 1-stop `schedule.py` placeholders at another station). Discovery skips a sighting if `sighting_date` is already occupied by a different run, `_stale_njt_station_conditions` includes `target_date - 1` rows only for stops scheduled at or after `start_of_target_date - 3h` with `journey_stops` partition pruning, and `_has_imminent_scheduled_njt` covers `{target_date - 1, target_date}`. Already-mixed rows are not repaired and age out with retention. (`collectors/njt/journey.py`, `collectors/njt/discovery.py`, `services/departure.py`, `docs/journey-lifecycle.md`)
+- ✅ A Live Activity follows the run the rider started it on, not just its train number (issue #2046). NJT and Amtrak date an overnight run by its own departure, so at 23:45 the 00:30 train is dated tomorrow, while the yesterday/today window in `utils/train.live_activity_journey_query` picked this morning's completed run of the same number, and the push job ended the activity at once as "completed". iOS now sends the train's `journey_date` on `/live-activities/register`; it is stored on `live_activity_tokens.journey_date` (migration `838da805b4d7`), the push job groups tokens by it and resolves that exact run, and registration materializes GTFS rows and runs its 6h arrival check on that date. Tokens without a date (shipped clients) keep the window.
+- ✅ Late GTFS-RT trains are no longer completed at their *scheduled* terminal time (issue #2001). `mta_common.update_stop_departure_status` fell through from a stop's future live estimate to the schedule-plus-2-minutes inference, so any train more than 2 minutes late had its terminal flagged departed early; `check_journey_completed` then set `is_completed`, which has no clearer, and every later collection skipped the journey. On 2026-11-28 SEPTA 8352 (~106 min late) froze at 18:56 with its terminal estimate at 20:07 while still running, and three other SEPTA RR trains froze the same evening. A future live estimate now wins over the timetable, and the schedule inference stops at the first stop the train has not reached, so a timetable-only stop after it (skip-stop or short-turn backfill) waits too. Since a train the feed drops before its last estimate passes is then never completed in-feed, the LIRR/MNR/SUBWAY/BART/MBTA/Metra expiry passes go through `mta_common.expire_unseen_journey`, which also completes the run when its last live estimate is within `UNSEEN_COMPLETION_GRACE` (10 min) of now — the Live Activity end push keys on `is_completed`, never `is_expired`. The row stays expired, so boards and congestion are unchanged. SEPTA's omission expiry (`septa_common.reconcile_journey_omissions`, RR and Metro) goes through the same helper: SEPTA drops many trips 0.5–4 min before their terminal estimate, and on 2026-11-29 staging 13 of 68 finished SEPTA RR trains were left expired but never completed until it did. `tests/integration/test_septa_rr_late_train_completion.py` replays two captured SEPTA feed snapshots against SEPTA's own GTFS rows (`tests/fixtures/septa_rr_gtfs_rt/`).
+- ✅ Subway boards drop timetable trains that planned work has taken off the road (issue #2000, `DepartureService._drop_subway_phantoms`). MTA runs planned-work service as replacement trips under ids absent from the static bundle, and those omit skipped stops, so the static trips they replace never enter the feed and lingered as SCHEDULED rows. On a line with a fresh OBSERVED journey, a GTFS row whose trip has already left its origin (read from the NYCT trip id, `subway_trip_origin_time`) is dropped: the feed lists trips 20–60 min ahead, so a running trip is on the board as OBSERVED or does not stop here. On a line with none, rows inside an active planned-work alert whose headline takes the whole line out of service (`[M] is suspended`, `[H] … replaced by … shuttle buses`; never a `between` headline) are dropped. On a live line a row is also dropped, started or not, when the feed is tracking its trip (`subway_feed_train_ids`): skip-stop work is listed as the static trip under its key minus the path suffix (`121750_D..S` for `121750_D..S07R`) and minus the skipped stops, so that journey is the train. A short-key match also needs the same origin station, since two of a day's trips can share origin time, route and direction. This acts only on trips the feed lists, so it needs no lead time; a trip not listed yet keeps its row, so a terminal board under a segment closure (A at 207 St) still relies on the 5-minute stale filter, and a dark feed with no such alert still degrades to the timetable. Headlines qualified by a direction (`Southbound [Q] is suspended`) never count as whole-line.
+- ✅ LIRR/Metro-North GTFS static now downloads from `rrgtfsfeeds.s3.amazonaws.com` (issue #1986). MTA retired the `web.mta.info` bundle URLs, which began redirecting to the mta.info homepage (200 `text/html`) and failed the nightly refresh with a bare `BadZipFile`. `GTFSService` now rejects any non-zip body as a download failure naming the final URL, content type and size (`services/gtfs.py`).
+- ✅ SUBWAY journeys expired after 3 missed snapshots are unexpired when the trip reappears in the feed (issue #1982, later generalized to all GTFS-RT collectors in #2088 — see `docs/journey-lifecycle.md`).
+- ✅ PATH trains departing just after midnight are served before midnight (issue #1918). PATH `journey_date` is the origin departure's and RidePATH lists trains ~40 min ahead, so from ~23:15 such a train is stored under tomorrow; train details, the departures date filter, the GTFS cutoff, the collector's update window and Live Activity updates now admit `date+1` for PATH only.
+- ✅ Amtrak's cross-day fallback (#1500) only reuses a prior-day row for the same physical run (issue #1919): the row must share a feed stop at the same scheduled time (within 1h). Expired-not-completed runs had absorbed the next day's run, filing Sunday NEC trains under Saturday (`collectors/amtrak/journey.py`).
+- ✅ NJT GTFS block train numbers are unpadded (`"0409"` → `"409"`) to match real time, which reports the bare number; 12% of NJT GTFS trips never matched their real-time train (issue #1921). Migration `1878afd52bd6` unpads stored `gtfs_trips` rows, deletes NJT SCHEDULED journeys materialized under a padded number, and re-keys active Live Activity tokens.
+- ✅ `live_activity_tokens.train_number` and `route_alert_subscriptions.train_id` widened to `varchar(64)` (`TRAIN_ID_MAX_LENGTH`, migration `74985c32620b`) — untruncated subway trip ids reach 34 chars and 500'd Live Activity registration. Both request fields are capped at the same length, so anything wider is a 422 (issue #1928).
+- ✅ Partition top-up no longer deadlocks collectors nightly (issue #1920) — see "Partitioning" above.
+
 ### Recent Improvements (October 2026)
+- ✅ One PATH train is no longer split into two journeys by back-calculated origin times that disagree by ≥2 min (issue #1752). Four compounding errors in `collectors/path/`: `get_cumulative_time` missed every segment for trains running opposite to `PATH_ROUTE_STOPS` order and fell back to the flat 3 min/segment default (up to ~11 min off on NWK-WTC); arrivals were timed from RidePATH's minute-rounded `arrivalTimeMessage` (off by −30s..+60s) instead of `secondsToArrival`, which `ridepath_client.py` now prefers, falling back to the message; `segment_times.py` took one arbitrary GTFS trip per route — often a construction/holiday variant with a hold baked in — and now takes the per-direction median across every trip (borrowing the other direction only when GTFS has no trip running that way); and an empty load was cached for the process lifetime, so it now retries and a PATH GTFS refresh calls `clear_cache`. Measured same-train spread: max 1.95 min, under the 2-minute `SAME_TRAIN_TOLERANCE_MINUTES`.
+- ✅ Amtrak stops with unmapped station codes are no longer silently dropped (issue #1866). A live-feed replay found 21 Amtraker codes missing from `AMTRAK_TO_INTERNAL_STATION_MAP` (`config/stations/amtrak.py`) — Bridgeport (`BRP`, every NEC train), Greenville SC, Keystone and San Joaquins stops, and the Canadian stops now sent as VIA codes (`MTRL`, `TRTO`, `VCVR`, …; Amtrak's GTFS still uses `MTR`/`TWO`/`VAC`, so both spellings map). Middletown PA maps to `MIDPA`, Ashland VA to `ASDVA` (PATCO owns `ASD`), and Newark Airport (`EWR`) to `NA` instead of being folded into Newark Penn. The new stops were added to the `amtrak-nec`, `amtrak-keystone` and San Joaquins routes in the backend/iOS/web topologies so congestion doesn't drop them as off-route. Discovery logs `amtrak_unmapped_stations` once per run for any remaining gap, and `scripts/ground-truth-validate.py` now ignores the VIA Rail and Brightline trains Amtraker also lists.
 - ✅ Station boards no longer list trains that terminate at the station as departures (issue #1882). `/trains/departures` and `/trains/recent-departures` called with only `from` (both clients' Station Details screens) returned every journey stopping there, including ones whose stop was their last — 37/100 NY Penn rows, 55/100 Hoboken and 48/100 GCT on staging were arrivals listed with the station itself as destination, and a SEPTA through-train (inbound trip ending at Suburban Station, outbound trip starting there) appeared twice at the same minute. Both board loops now skip a journey for which `journey_terminates_at_station` holds (positional via `terminal_stop_index`, so unsequenced NJT discovery/schedule rows are kept), and `GTFSService._query_departures_for_source` requires a later stop in the same trip *in SQL*, before its 250-row cap, so a terminal's arrivals can't crowd its departures off the board. Route searches (`from`+`to`) are unchanged. With terminal from-stops gone, `_effective_updated_time`'s #1492 terminal branch was unreachable and was removed; the exemption remains on the arrival block. (`services/departure.py`, `services/gtfs.py`)
 
 ### Recent Improvements (September 2026)

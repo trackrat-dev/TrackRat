@@ -31,8 +31,13 @@ from trackrat.collectors.septa_metro.collector import SeptaMetroCollector
 from trackrat.collectors.septa_rr.collector import SeptaRailCollector
 from trackrat.collectors.service_alerts import collect_service_alerts
 from trackrat.collectors.subway.collector import SubwayCollector
+from trackrat.collectors.traintime import TrainTimeCollector
 from trackrat.collectors.wmata.collector import WMATACollector
-from trackrat.db.engine import _is_postgresql_concurrency_error, get_session
+from trackrat.db.engine import (
+    _is_postgresql_concurrency_error,
+    get_session,
+    retry_on_deadlock,
+)
 from trackrat.db.partitioning import (
     drop_old_partitions,
     ensure_future_partitions,
@@ -63,6 +68,7 @@ from trackrat.utils.time import (
 )
 from trackrat.utils.train import (
     effective_njt_updated_times,
+    live_activity_journey_query,
     stop_sequence_sort_key,
 )
 
@@ -89,6 +95,13 @@ ACTIVE_JOURNEY_LOOKBACK_HOURS = 3
 # reports the filesystem that runs out — the same one `/health` and `/metrics`
 # read before #1344 moved them to the data disk.
 BOOT_DISK_PATH = "/"
+
+# Retry budget for the retention partition top-up (issue #1920). Backoff waits
+# 5 + 10 + 20 + 40 = 75s between attempts, longer than the pool's 55s
+# statement_timeout, so any reader holding journey_stops when the first
+# attempt hit its lock_timeout has finished before the last one.
+PARTITION_TOPUP_MAX_ATTEMPTS = 5
+PARTITION_TOPUP_RETRY_BASE_DELAY = 5.0
 
 
 class SchedulerService:
@@ -127,11 +140,8 @@ class SchedulerService:
         if self._sync_engine is None:
             from sqlalchemy import create_engine
 
-            db_url = str(self.settings.database_url).replace(
-                "postgresql+asyncpg", "postgresql"
-            )
             self._sync_engine = create_engine(
-                db_url,
+                self.settings.database_url_sync,
                 pool_pre_ping=True,
                 pool_size=10,
                 max_overflow=20,
@@ -294,8 +304,10 @@ class SchedulerService:
 
         self.scheduler.add_job(
             self.run_septa_rr_collection,
+            # 2 min, not 4: the feed is delay-only, so a train losing time drifts
+            # from SEPTA by up to a full cycle between collections (issue #2001).
             trigger=IntervalTrigger(
-                minutes=4, start_date=now + timedelta(seconds=240), jitter=30
+                minutes=2, start_date=now + timedelta(seconds=240), jitter=30
             ),
             id="septa_rr_collection",
             name="SEPTA Regional Rail Collection",
@@ -311,6 +323,19 @@ class SchedulerService:
             ),
             id="septa_metro_collection",
             name="SEPTA Metro Collection",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=120,
+        )
+
+        self.scheduler.add_job(
+            self.run_traintime_collection,
+            # Starts after the LIRR/MNR collectors have created today's journeys.
+            trigger=IntervalTrigger(
+                minutes=2, start_date=now + timedelta(seconds=300), jitter=30
+            ),
+            id="traintime_collection",
+            name="TrainTime Crowding Collection",
             replace_existing=True,
             max_instances=1,
             misfire_grace_time=120,
@@ -1152,12 +1177,40 @@ class SchedulerService:
             executed = await run_with_freshness_check(
                 db=db,
                 task_name="septa_rr_collection",
-                minimum_interval_seconds=calculate_safe_interval(4),
+                minimum_interval_seconds=calculate_safe_interval(2),
                 task_func=do_septa_rr_collection_work,
-                timeout_seconds=calculate_task_timeout(4),
+                timeout_seconds=calculate_task_timeout(2),
             )
             if not executed:
                 logger.debug("septa_rr_collection_skipped_still_fresh")
+
+    async def run_traintime_collection(self) -> None:
+        """Collect Metro-North and LIRR crowding and car counts from TrainTime."""
+        if self.settings.is_data_source_disabled("TRAINTIME") or all(
+            self.settings.is_data_source_disabled(s) for s in ("MNR", "LIRR")
+        ):
+            return
+        task_id = f"traintime_collection_{now_et().isoformat()}"
+
+        async def do_traintime_collection_work() -> dict[str, Any]:
+            task = asyncio.current_task()
+            if task:
+                self._running_tasks[task_id] = task
+            try:
+                return await TrainTimeCollector().run()
+            finally:
+                self._running_tasks.pop(task_id, None)
+
+        async with get_session() as db:
+            executed = await run_with_freshness_check(
+                db=db,
+                task_name="traintime_collection",
+                minimum_interval_seconds=calculate_safe_interval(2),
+                task_func=do_traintime_collection_work,
+                timeout_seconds=calculate_task_timeout(2),
+            )
+            if not executed:
+                logger.debug("traintime_collection_skipped_still_fresh")
 
     async def run_septa_metro_collection(self) -> None:
         """Run unified SEPTA Metro collection (subway + trolley)."""
@@ -1915,10 +1968,13 @@ class SchedulerService:
             train_ids=list(unique_trains.keys()),
         )
 
-        try:
-            # Import here to avoid circular imports
-            from trackrat.collectors.amtrak.client import AmtrakClient
+        # Import here to avoid circular imports
+        from trackrat.collectors.amtrak.client import (
+            AmtrakClient,
+            AmtrakCooldownError,
+        )
 
+        try:
             # Make single API call to get all train data
             async with AmtrakClient() as client:
                 all_trains_data = await client.get_all_trains()
@@ -2011,6 +2067,12 @@ class SchedulerService:
             else:
                 logger.warning("no_valid_amtrak_trains_found_for_collection")
 
+        except AmtrakCooldownError as e:
+            logger.warning(
+                "amtrak_batch_collection_skipped_cooldown",
+                error=str(e),
+                train_count=len(unique_trains),
+            )
         except Exception as e:
             logger.error(
                 "amtrak_batch_collection_failed",
@@ -2954,11 +3016,19 @@ class SchedulerService:
                 # a partition to land in. Idempotent. Isolated: phases 1-5
                 # don't depend on it, so a failure here is re-raised only after
                 # they run — one bad partition must not halt all retention
-                # (issue #1877).
+                # (issue #1877). Retried on a lock timeout or deadlock: the
+                # top-up re-reads its state each pass, and the backoff spans
+                # more than the 55s statement_timeout, so a long reader
+                # holding journey_stops finishes between attempts (#1920).
                 topup_error: Exception | None = None
                 try:
                     async with get_session() as db:
-                        await ensure_future_partitions(db)
+                        await retry_on_deadlock(
+                            db,
+                            lambda: ensure_future_partitions(db),
+                            max_attempts=PARTITION_TOPUP_MAX_ATTEMPTS,
+                            base_delay=PARTITION_TOPUP_RETRY_BASE_DELAY,
+                        )
                 except Exception as e:
                     topup_error = e
                     logger.error(
@@ -3658,6 +3728,9 @@ class SchedulerService:
                 task_name="route_history_cache_precompute",
                 minimum_interval_seconds=safe_interval,
                 task_func=do_cache_work,
+                # Up to 50 param sets x the 45s per-call cap (#2031) is ~37 min,
+                # all while holding this task's row lock (issue #1993).
+                timeout_seconds=calculate_task_timeout(5),
             )
 
             if not executed:
@@ -3705,12 +3778,20 @@ class SchedulerService:
                     # whichever journey the unfiltered query happens to return.
                     # data_source is None for tokens registered by older iOS
                     # clients that never sent it; those keep the legacy
-                    # unfiltered behavior.
-                    trains_to_update: dict[tuple[str, str | None], list[Any]] = {}
+                    # unfiltered behavior. journey_date splits same-numbered
+                    # runs (this morning's and tonight's overnight run, issue
+                    # #2046); None for older clients, which keep the window.
+                    trains_to_update: dict[
+                        tuple[str, str | None, date | None], list[Any]
+                    ] = {}
                     for token in active_tokens:
                         if not token.train_number:
                             continue
-                        key = (token.train_number, token.data_source)
+                        key = (
+                            token.train_number,
+                            token.data_source,
+                            token.journey_date,
+                        )
                         trains_to_update.setdefault(key, []).append(token)
 
                     logger.info(
@@ -3728,51 +3809,19 @@ class SchedulerService:
                         return
 
                     # Update each train's Live Activities
-                    for (train_number, data_source), tokens in trains_to_update.items():
-                        # Get latest journey for this train. Filter by
-                        # data_source when the token has one to avoid picking
-                        # the wrong journey on cross-system train_id collisions.
-                        #
-                        # Don't anchor to today's date alone: PATH (and any
-                        # late-night service) stamps ``journey_date`` from the
-                        # origin departure, which for trains that begin late
-                        # in the ET evening sits on the *previous* calendar
-                        # day once the user pulls into a midnight-or-later
-                        # stop. An equality filter on today's date would miss
-                        # those rows and silently stop push updates while the
-                        # trip is still in progress (issue #1211). Search a
-                        # 2-day window (yesterday + today) and take the most
-                        # recently updated journey — token ``expires_at`` is
-                        # only 6 h so we can't pick up something genuinely
-                        # stale, and ``ORDER BY journey_date DESC`` keeps
-                        # tomorrow's pre-generated SCHEDULED rows from
-                        # outranking today's OBSERVED one for recurring NJT
-                        # train numbers.
-                        today = now_et().date()
-                        journey_filters = [
-                            TrainJourney.train_id == train_number,
-                            TrainJourney.journey_date >= today - timedelta(days=1),
-                            TrainJourney.journey_date <= today,
-                        ]
-                        if data_source:
-                            journey_filters.append(
-                                TrainJourney.data_source == data_source
-                            )
-                        journey_stmt = (
-                            select(TrainJourney)
-                            .where(and_(*journey_filters))
-                            .order_by(
-                                TrainJourney.journey_date.desc(),
-                                TrainJourney.last_updated_at.desc(),
-                            )
-                            .limit(1)
-                            .options(
-                                selectinload(TrainJourney.stops),
-                                selectinload(TrainJourney.segment_times),
-                                selectinload(TrainJourney.dwell_times),
-                                selectinload(TrainJourney.progress),
-                                selectinload(TrainJourney.progress_snapshots),
-                            )
+                    for (
+                        train_number,
+                        data_source,
+                        journey_date,
+                    ), tokens in trains_to_update.items():
+                        journey_stmt = live_activity_journey_query(
+                            train_number, data_source, journey_date
+                        ).options(
+                            selectinload(TrainJourney.stops),
+                            selectinload(TrainJourney.segment_times),
+                            selectinload(TrainJourney.dwell_times),
+                            selectinload(TrainJourney.progress),
+                            selectinload(TrainJourney.progress_snapshots),
                         )
 
                         journey = session.scalar(journey_stmt)
@@ -3782,14 +3831,137 @@ class SchedulerService:
                                 "journey_not_found_for_live_activity",
                                 train_number=train_number,
                                 data_source=data_source,
+                                journey_date=(
+                                    str(journey_date) if journey_date else None
+                                ),
                             )
                             continue
+
+                        # Refresh stale active journeys before checking termination
+                        # or building push payloads. Already-completed/cancelled
+                        # journeys skip straight to the end-of-activity block below.
+                        if self.jit_service and not (
+                            journey.is_completed or journey.is_cancelled
+                        ):
+                            # Force JIT refresh for trains with active LAs awaiting track assignment
+                            # This ensures we poll the transit API every LA cycle (~1 min) for
+                            # trains approaching departure without a track, rather than waiting
+                            # for the normal staleness threshold (~60s).
+                            force_refresh_for_track = False
+                            if journey.data_source in ("NJT", "LIRR", "MNR"):
+                                for t in tokens:
+                                    if t.track_notified_at is not None:
+                                        continue
+                                    origin_stop = next(
+                                        (
+                                            s
+                                            for s in (journey.stops or [])
+                                            if s.station_code == t.origin_code
+                                        ),
+                                        None,
+                                    )
+                                    if not origin_stop or origin_stop.track:
+                                        continue  # Already has track or stop not found
+                                    # Delay-aware estimate (issue #1504): the raw
+                                    # updated_departure is the schedule at NJT
+                                    # intermediate stops, which would force track
+                                    # polling earlier than needed for late trains.
+                                    (
+                                        eff_arrival,
+                                        eff_departure,
+                                    ) = effective_njt_updated_times(
+                                        origin_stop, journey.data_source
+                                    )
+                                    dep_time = (
+                                        eff_departure
+                                        or eff_arrival
+                                        or origin_stop.scheduled_departure
+                                    )
+                                    if (
+                                        dep_time
+                                        and (
+                                            ensure_timezone_aware(dep_time) - now_et()
+                                        ).total_seconds()
+                                        < 1800
+                                    ):
+                                        force_refresh_for_track = True
+                                        logger.info(
+                                            "force_refresh_for_track_assignment",
+                                            train_number=train_number,
+                                            origin_code=t.origin_code,
+                                        )
+                                        break
+
+                            if (
+                                force_refresh_for_track
+                                or self.jit_service.needs_refresh(journey)
+                            ):
+                                logger.info(
+                                    "live_activity_journey_stale",
+                                    train_number=train_number,
+                                    last_updated=(
+                                        ensure_timezone_aware(
+                                            journey.last_updated_at
+                                        ).isoformat()
+                                        if journey.last_updated_at
+                                        else None
+                                    ),
+                                )
+
+                                try:
+                                    # Create an async session for the JIT service.
+                                    # Re-query AFTER this block exits so jit_session
+                                    # has committed and our separate SyncSession
+                                    # (READ COMMITTED) sees the new writes (#2086).
+                                    async with get_session() as jit_session:
+                                        refreshed_journey = (
+                                            await self.jit_service.ensure_fresh_data(
+                                                jit_session,
+                                                train_number,
+                                                journey.journey_date,
+                                                force_refresh=force_refresh_for_track,
+                                                data_source=data_source,
+                                            )
+                                        )
+
+                                    if refreshed_journey:
+                                        # populate_existing reloads both scalar columns
+                                        # and eagerly-loaded relationships (stops,
+                                        # progress, etc.) in this session's identity map.
+                                        refreshed_journey_obj = session.scalar(
+                                            journey_stmt.execution_options(
+                                                populate_existing=True
+                                            )
+                                        )
+                                        if refreshed_journey_obj:
+                                            journey = refreshed_journey_obj
+                                            logger.info(
+                                                "live_activity_journey_refreshed",
+                                                train_number=train_number,
+                                                new_last_updated=(
+                                                    ensure_timezone_aware(
+                                                        journey.last_updated_at
+                                                    ).isoformat()
+                                                    if journey.last_updated_at
+                                                    else None
+                                                ),
+                                            )
+                                except Exception as e:
+                                    logger.warning(
+                                        "live_activity_refresh_failed",
+                                        train_number=train_number,
+                                        error=str(e),
+                                        error_type=type(e).__name__,
+                                    )
+                                    # Continue with stale data rather than failing
 
                         # End the Live Activity only on actual journey termination.
                         # `is_expired` is a collector-side bookkeeping flag (data feed
                         # stopped, validator mismatch, yesterday's leftover) and can
                         # flip transiently while the user's trip is still in progress,
                         # so it must not drive end-of-activity pushes.
+                        # Checked after JIT refresh so a journey marked completed or
+                        # cancelled during refresh ends in the same tick (#2086).
                         should_end = journey.is_completed or journey.is_cancelled
 
                         if should_end:
@@ -3850,121 +4022,6 @@ class SchedulerService:
                                     )
 
                             continue  # Skip normal update processing
-
-                        # Force JIT refresh for trains with active LAs awaiting track assignment
-                        # This ensures we poll the transit API every LA cycle (~1 min) for
-                        # trains approaching departure without a track, rather than waiting
-                        # for the normal staleness threshold (~60s).
-                        force_refresh_for_track = False
-                        if journey.data_source in ("NJT", "LIRR", "MNR"):
-                            for t in tokens:
-                                if t.track_notified_at is not None:
-                                    continue
-                                origin_stop = next(
-                                    (
-                                        s
-                                        for s in (journey.stops or [])
-                                        if s.station_code == t.origin_code
-                                    ),
-                                    None,
-                                )
-                                if not origin_stop or origin_stop.track:
-                                    continue  # Already has track or stop not found
-                                # Delay-aware estimate (issue #1504): the raw
-                                # updated_departure is the schedule at NJT
-                                # intermediate stops, which would force track
-                                # polling earlier than needed for late trains.
-                                (
-                                    eff_arrival,
-                                    eff_departure,
-                                ) = effective_njt_updated_times(
-                                    origin_stop, journey.data_source
-                                )
-                                dep_time = (
-                                    eff_departure
-                                    or eff_arrival
-                                    or origin_stop.scheduled_departure
-                                )
-                                if (
-                                    dep_time
-                                    and (
-                                        ensure_timezone_aware(dep_time) - now_et()
-                                    ).total_seconds()
-                                    < 1800
-                                ):
-                                    force_refresh_for_track = True
-                                    logger.info(
-                                        "force_refresh_for_track_assignment",
-                                        train_number=train_number,
-                                        origin_code=t.origin_code,
-                                    )
-                                    break
-
-                        # Check if journey data is stale (>60 seconds old)
-                        if (
-                            force_refresh_for_track
-                            or journey.last_updated_at is None
-                            or self._is_stale(
-                                ensure_timezone_aware(journey.last_updated_at)
-                            )
-                        ):
-                            logger.info(
-                                "live_activity_journey_stale",
-                                train_number=train_number,
-                                last_updated=(
-                                    ensure_timezone_aware(
-                                        journey.last_updated_at
-                                    ).isoformat()
-                                    if journey.last_updated_at
-                                    else None
-                                ),
-                            )
-
-                            # Refresh the data using JIT service
-                            if self.jit_service:
-                                try:
-                                    # Create an async session for the JIT service
-                                    async with get_session() as jit_session:
-                                        refreshed_journey = (
-                                            await self.jit_service.ensure_fresh_data(
-                                                jit_session,
-                                                train_number,
-                                                journey.journey_date,
-                                                force_refresh=True,
-                                                data_source=data_source,
-                                            )
-                                        )
-
-                                        if refreshed_journey:
-                                            # Remove stale journey from session identity map
-                                            # so we get fresh data including updated stops
-                                            # (session.refresh doesn't reload eagerly-loaded relationships)
-                                            session.expunge(journey)
-                                            # Re-query to get fresh data from database
-                                            refreshed_journey_obj = session.scalar(
-                                                journey_stmt
-                                            )
-                                            if refreshed_journey_obj:
-                                                journey = refreshed_journey_obj
-                                                logger.info(
-                                                    "live_activity_journey_refreshed",
-                                                    train_number=train_number,
-                                                    new_last_updated=(
-                                                        ensure_timezone_aware(
-                                                            journey.last_updated_at
-                                                        ).isoformat()
-                                                        if journey.last_updated_at
-                                                        else None
-                                                    ),
-                                                )
-                                except Exception as e:
-                                    logger.warning(
-                                        "live_activity_refresh_failed",
-                                        train_number=train_number,
-                                        error=str(e),
-                                        error_type=type(e).__name__,
-                                    )
-                                    # Continue with stale data rather than failing
 
                         # Process each token individually to calculate personalized content state
                         for token in tokens:

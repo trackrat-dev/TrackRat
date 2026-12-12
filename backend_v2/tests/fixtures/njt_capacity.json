@@ -1,0 +1,534 @@
+{
+ "3872": [
+  {
+   "VEHICLE_NO": "3872",
+   "LATITUDE": "40.6294850000",
+   "LONGITUDE": "-74.2517720000",
+   "CREATED_TIME": "03-Dec-2026 07:55:05 PM",
+   "VEHICLE_TYPE": "1",
+   "CUR_PERCENTAGE": "30",
+   "CUR_CAPACITY_COLOR": "#0B6623",
+   "CUR_PASSENGER_COUNT": "269",
+   "PREV_PERCENTAGE": "30",
+   "PREV_CAPACITY_COLOR": " #0B6623",
+   "PREV_PASSENGER_COUNT": "269",
+   "SECTIONS": [
+    {
+     "SECTION_POSITION": "Back",
+     "CUR_PERCENTAGE": "2",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "47",
+     "CARS": [
+      {
+       "CAR_NO": "5255",
+       "CAR_POSITION": "6",
+       "CAR_REST": true,
+       "CUR_PERCENTAGE": "37",
+       "CUR_CAPACITY_COLOR": "#FFD300",
+       "CUR_PASSENGER_COUNT": "47"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Front",
+     "CUR_PERCENTAGE": "23",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "58",
+     "CARS": [
+      {
+       "CAR_NO": "5458",
+       "CAR_POSITION": "3",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "45",
+       "CUR_CAPACITY_COLOR": "#FFD300",
+       "CUR_PASSENGER_COUNT": "58"
+      },
+      {
+       "CAR_NO": "5317",
+       "CAR_POSITION": "4",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "0",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "0"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Middle",
+     "CUR_PERCENTAGE": "2",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "69",
+     "CARS": [
+      {
+       "CAR_NO": "5420",
+       "CAR_POSITION": "5",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "17",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "22"
+      },
+      {
+       "CAR_NO": "5255",
+       "CAR_POSITION": "5",
+       "CAR_REST": true,
+       "CUR_PERCENTAGE": "37",
+       "CUR_CAPACITY_COLOR": "#FFD300",
+       "CUR_PASSENGER_COUNT": "47"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "5150": [
+  {
+   "VEHICLE_NO": "5150",
+   "LATITUDE": "40.7500480000",
+   "LONGITUDE": "-73.9923660000",
+   "CREATED_TIME": "03-Dec-2026 07:56:50 PM",
+   "VEHICLE_TYPE": "1",
+   "CUR_PERCENTAGE": "19",
+   "CUR_CAPACITY_COLOR": "#0B6623",
+   "CUR_PASSENGER_COUNT": "100",
+   "PREV_PERCENTAGE": "19",
+   "PREV_CAPACITY_COLOR": " #0B6623",
+   "PREV_PASSENGER_COUNT": "102",
+   "SECTIONS": [
+    {
+     "SECTION_POSITION": "Back",
+     "CUR_PERCENTAGE": "1",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "11",
+     "CARS": [
+      {
+       "CAR_NO": "7546",
+       "CAR_POSITION": "4",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "9",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "11"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Front",
+     "CUR_PERCENTAGE": "16",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "41",
+     "CARS": [
+      {
+       "CAR_NO": "7060",
+       "CAR_POSITION": "1",
+       "CAR_REST": true,
+       "CUR_PERCENTAGE": "4",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "5"
+      },
+      {
+       "CAR_NO": "7729",
+       "CAR_POSITION": "2",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "27",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "36"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Middle",
+     "CUR_PERCENTAGE": "1",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "48",
+     "CARS": [
+      {
+       "CAR_NO": "7698",
+       "CAR_POSITION": "3",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "36",
+       "CUR_CAPACITY_COLOR": "#FFD300",
+       "CUR_PASSENGER_COUNT": "48"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "6270": [
+  {
+   "VEHICLE_NO": "6270",
+   "LATITUDE": "40.7500460000",
+   "LONGITUDE": "-73.9923580000",
+   "CREATED_TIME": "02-Dec-2026 10:02:18 PM",
+   "VEHICLE_TYPE": "1",
+   "CUR_PERCENTAGE": "0",
+   "CUR_CAPACITY_COLOR": "#0B6623",
+   "CUR_PASSENGER_COUNT": "0",
+   "PREV_PERCENTAGE": "0",
+   "PREV_CAPACITY_COLOR": " #0B6623",
+   "PREV_PASSENGER_COUNT": "0",
+   "SECTIONS": [
+    {
+     "SECTION_POSITION": "Back",
+     "CUR_PERCENTAGE": "0",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "0",
+     "CARS": [
+      {
+       "CAR_NO": "7704",
+       "CAR_POSITION": "4",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "0",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "0"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Front",
+     "CUR_PERCENTAGE": "0",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "0",
+     "CARS": [
+      {
+       "CAR_NO": "7603",
+       "CAR_POSITION": "2",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "0",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "0"
+      }
+     ]
+    },
+    {
+     "SECTION_POSITION": "Middle",
+     "CUR_PERCENTAGE": "0",
+     "CUR_CAPACITY_COLOR": "#0B6623",
+     "CUR_PASSENGER_COUNT": "0",
+     "CARS": [
+      {
+       "CAR_NO": "7578",
+       "CAR_POSITION": "3",
+       "CAR_REST": false,
+       "CUR_PERCENTAGE": "0",
+       "CUR_CAPACITY_COLOR": "#0B6623",
+       "CUR_PASSENGER_COUNT": "0"
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "3883_stop_list": {
+  "TRAIN_ID": "3883",
+  "LINECODE": "NE",
+  "BACKCOLOR": "#F7505E",
+  "FORECOLOR": "#FFFFFF",
+  "SHADOWCOLOR": "#000000",
+  "DESTINATION": "Trenton",
+  "TRANSFERAT": "",
+  "STOPS": [
+   {
+    "STATION_2CHAR": "NY",
+    "STATIONNAME": "New York Penn Station",
+    "TIME": "03-Dec-2026 08:07:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "BOARDING",
+    "DEP_TIME": "03-Dec-2026 08:07:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:07:00 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "GS",
+      "LINE_NAME": "Gladstone Branch",
+      "LINE_COLOR": "#A1D5AE"
+     },
+     {
+      "LINE_CODE": "MC",
+      "LINE_NAME": "MontClair-Boonton Line",
+      "LINE_COLOR": "#C36366"
+     },
+     {
+      "LINE_CODE": "ME",
+      "LINE_NAME": "ME Line",
+      "LINE_COLOR": "#00953B"
+     },
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "SE",
+    "STATIONNAME": "Secaucus Upper Lvl",
+    "TIME": "03-Dec-2026 08:16:30 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:17:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:16:30 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "BC",
+      "LINE_NAME": "Bergen County Line",
+      "LINE_COLOR": "#98A8BF"
+     },
+     {
+      "LINE_CODE": "GS",
+      "LINE_NAME": "Gladstone Branch",
+      "LINE_COLOR": "#A1D5AE"
+     },
+     {
+      "LINE_CODE": "MC",
+      "LINE_NAME": "MontClair-Boonton Line",
+      "LINE_COLOR": "#C36366"
+     },
+     {
+      "LINE_CODE": "ME",
+      "LINE_NAME": "ME Line",
+      "LINE_COLOR": "#00953B"
+     },
+     {
+      "LINE_CODE": "ML",
+      "LINE_NAME": "Main Line",
+      "LINE_COLOR": "#F2B826"
+     },
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     },
+     {
+      "LINE_CODE": "PV",
+      "LINE_NAME": "Pascack Valley Line",
+      "LINE_COLOR": "#A34F8B"
+     },
+     {
+      "LINE_CODE": "SL",
+      "LINE_NAME": "BetMGM Meadowlands",
+      "LINE_COLOR": "#99CC66"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "NP",
+    "STATIONNAME": "Newark Penn Station",
+    "TIME": "03-Dec-2026 08:24:45 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:26:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:24:45 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     },
+     {
+      "LINE_CODE": "RV",
+      "LINE_NAME": "Raritan Valley Line",
+      "LINE_COLOR": "#FF993E"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "NA",
+    "STATIONNAME": "Newark Airport",
+    "TIME": "03-Dec-2026 08:31:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:32:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:31:00 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "NZ",
+    "STATIONNAME": "North Elizabeth",
+    "TIME": "03-Dec-2026 08:34:45 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:35:15 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:34:45 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "EZ",
+    "STATIONNAME": "Elizabeth",
+    "TIME": "03-Dec-2026 08:37:30 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:38:15 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:37:30 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "LI",
+    "STATIONNAME": "Linden",
+    "TIME": "03-Dec-2026 08:42:45 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:43:45 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:42:45 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "RH",
+    "STATIONNAME": "Rahway",
+    "TIME": "03-Dec-2026 08:46:45 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:47:45 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:46:45 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "NC",
+      "LINE_NAME": "North Jersey Coast Line",
+      "LINE_COLOR": "#009CDB"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "MP",
+    "STATIONNAME": "Metropark",
+    "TIME": "03-Dec-2026 08:53:30 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:54:30 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:53:30 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "MU",
+    "STATIONNAME": "Metuchen",
+    "TIME": "03-Dec-2026 08:58:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 08:59:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 01:58:00 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "ED",
+    "STATIONNAME": "Edison",
+    "TIME": "03-Dec-2026 09:03:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:04:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:03:00 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "NB",
+    "STATIONNAME": "New Brunswick",
+    "TIME": "03-Dec-2026 09:07:15 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:08:15 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:07:15 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "JA",
+    "STATIONNAME": "Jersey Avenue",
+    "TIME": "03-Dec-2026 09:12:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:12:45 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:12:00 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "PJ",
+    "STATIONNAME": "Princeton Junction",
+    "TIME": "03-Dec-2026 09:24:30 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:26:00 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:24:30 AM",
+    "STOP_LINES": [
+     {
+      "LINE_CODE": "PR",
+      "LINE_NAME": "Princeton Branch",
+      "LINE_COLOR": "#E87725"
+     }
+    ]
+   },
+   {
+    "STATION_2CHAR": "HL",
+    "STATIONNAME": "Hamilton",
+    "TIME": "03-Dec-2026 09:31:45 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:32:45 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:31:45 AM",
+    "STOP_LINES": []
+   },
+   {
+    "STATION_2CHAR": "TR",
+    "STATIONNAME": "Trenton",
+    "TIME": "03-Dec-2026 09:44:00 PM",
+    "PICKUP": "",
+    "DROPOFF": "",
+    "DEPARTED": "NO",
+    "STOP_STATUS": "",
+    "DEP_TIME": "03-Dec-2026 09:44:30 PM",
+    "TIME_UTC_FORMAT": "04-Dec-2026 02:44:00 AM",
+    "STOP_LINES": []
+   }
+  ],
+  "CAPACITY": []
+ }
+}

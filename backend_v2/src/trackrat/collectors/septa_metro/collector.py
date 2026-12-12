@@ -237,7 +237,7 @@ class SeptaMetroCollector:
             stats["expired"] = await reconcile_journey_omissions(
                 session,
                 DATA_SOURCE,
-                collection_start.date(),
+                collection_start,
                 present_journey_keys,
             )
 
@@ -258,7 +258,7 @@ class SeptaMetroCollector:
         except Exception as e:
             logger.error(f"SEPTA Metro collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

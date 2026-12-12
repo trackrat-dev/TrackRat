@@ -38,8 +38,9 @@ from trackrat.models.api import (
     TrainHistoryResponse,
     TrainPosition,
 )
-from trackrat.models.database import JourneyStop, TrainJourney
+from trackrat.models.database import JourneyStop, TrainJourney, load_journey_stops
 from trackrat.services.api_cache import ApiCacheService
+from trackrat.services.crowding import crowding_cue
 from trackrat.services.departure import DepartureService, _detect_at_station
 from trackrat.services.direct_forecaster import DirectArrivalForecaster
 from trackrat.services.gtfs import GTFSService
@@ -106,6 +107,13 @@ async def get_departures(
         ),
     ),
     limit: int = Query(50, le=1000, description="Maximum results"),
+    schedule_only: bool = Query(
+        False,
+        description=(
+            "Serve the GTFS static timetable for the date (including trains "
+            "already departed) instead of live data, as future dates always are"
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> DeparturesResponse:
     """Get upcoming train departures from a station, optionally filtered by destination.
@@ -143,7 +151,11 @@ async def get_departures(
     # departures cache — and its data_sources superset fallback — never serves
     # unfiltered rows for a line query (issue #1567 / PR #1585 review).
     use_cache = (
-        date is None and time_from is None and time_to is None and not line_codes
+        date is None
+        and time_from is None
+        and time_to is None
+        and not line_codes
+        and not schedule_only
     )
 
     if use_cache:
@@ -226,6 +238,7 @@ async def get_departures(
         hide_departed,
         source_list,
         line_codes=line_codes,
+        schedule_only=schedule_only,
     )
 
     if use_cache:
@@ -330,15 +343,18 @@ async def _load_journey_for_date(
 ) -> TrainJourney | None:
     """Load a journey by train id, preferring the requested date.
 
-    Falls back to the previous day when the requested date has no such row.
-    ``journey_date`` is a trip's *service* date, so one that departed before
-    midnight keeps yesterday's for its whole life (issue #1752) — while a
-    caller asking "what is this train doing right now" naturally sends today.
-    iOS Live Activities do exactly that: ``fetchAndUpdateTrain`` passes no date
-    at all, so ``APIService`` defaults to ``Date()``, and a cross-midnight trip
-    would otherwise 404 on every 30-second refresh for the rest of its run.
+    Falls back to the previous day, then the next, when the requested date has
+    no such row. ``journey_date`` is a trip's *service* date, so one that
+    departed before midnight keeps yesterday's for its whole life (issue #1752)
+    — while a caller asking "what is this train doing right now" naturally
+    sends today. iOS Live Activities do exactly that: ``fetchAndUpdateTrain``
+    passes no date at all, so ``APIService`` defaults to ``Date()``, and a
+    cross-midnight trip would otherwise 404 on every 30-second refresh for the
+    rest of its run. The mirror case is a trip whose origin departs just after
+    midnight: RidePATH lists it ~40 minutes ahead, so before midnight it is
+    already stored under *tomorrow* and listed on today's boards (issue #1918).
 
-    The requested date always wins, and the previous-day row is accepted only
+    The requested date always wins, and an adjacent-day row is accepted only
     for PATH, whose train ids embed the origin departure's epoch and so can
     never name two different trips. Every other source reuses train numbers
     daily, and "no row today" there usually means today's run is not on record
@@ -349,7 +365,11 @@ async def _load_journey_for_date(
     post-rollback re-query paths below, where the ORM objects have been
     expired.
     """
-    for candidate_date in (journey_date, journey_date - timedelta(days=1)):
+    for candidate_date in (
+        journey_date,
+        journey_date - timedelta(days=1),
+        journey_date + timedelta(days=1),
+    ):
         stmt = select(TrainJourney).where(
             TrainJourney.train_id == train_id,
             TrainJourney.journey_date == candidate_date,
@@ -409,14 +429,21 @@ async def get_train_details(
     if date is None:
         date = (now_for_provider(data_source) if data_source else now_et()).date()
 
-    # For future dates, use GTFS static schedule data
+    # Pre-fetch existing journey so we can fall back to stale data on timeout
+    stale_journey = await _load_journey_for_date(db, train_id, date, data_source)
+
+    # For future dates, use GTFS static schedule data — except a PATH row
+    # already on record: one whose origin departs just after midnight is stored
+    # under tomorrow before midnight (issue #1918), and GTFS cannot resolve
+    # PATH's synthetic real-time ids.
     today = now_et().date()
-    if date > today:
+    if date > today and (stale_journey is None or stale_journey.data_source != "PATH"):
         gtfs_service = GTFSService()
         gtfs_details = await gtfs_service.get_train_details(
             db, train_id, date, data_source=data_source
         )
         if gtfs_details:
+            ensure_source_enabled(gtfs_details.data_source)
             return TrainDetailsResponse(train=gtfs_details)
         # If not found in GTFS, fall through to 404
         raise HTTPException(
@@ -430,12 +457,10 @@ async def get_train_details(
     if data_source in (None, "NJT") and not is_amtrak_train(train_id):
         njt_client = NJTransitClient()
 
-    # Pre-fetch existing journey so we can fall back to stale data on timeout
-    stale_journey = await _load_journey_for_date(db, train_id, date, data_source)
     if stale_journey is not None:
         # Pin to the date the row actually lives under: the JIT lookup below
         # matches journey_date exactly, so a cross-midnight PATH trip found via
-        # the previous-day fallback would otherwise still 404 (issue #1752).
+        # an adjacent-day fallback would otherwise still 404 (#1752, #1918).
         date = stale_journey.journey_date or date
 
     try:
@@ -476,15 +501,17 @@ async def get_train_details(
         # (trains that appear in departure listing but haven't been discovered yet).
         # Guard with try/except: the session may be in a dirty state if JIT
         # refresh failed and rollback couldn't fully recover it.
+        gtfs_details = None
         try:
             gtfs_service = GTFSService()
             gtfs_details = await gtfs_service.get_train_details(
                 db, train_id, date, data_source=data_source
             )
-            if gtfs_details:
-                return TrainDetailsResponse(train=gtfs_details)
         except Exception:
             pass
+        if gtfs_details:
+            ensure_source_enabled(gtfs_details.data_source)
+            return TrainDetailsResponse(train=gtfs_details)
         raise HTTPException(
             status_code=404, detail=f"Train {train_id} not found for date {date}"
         )
@@ -508,6 +535,52 @@ async def get_train_details(
     # A train_id-only request can resolve a residual journey from a disabled
     # source (data still within retention); don't serve it.
     ensure_source_enabled(journey.data_source)
+
+    # An NJT SCHEDULED row keeps its single placeholder stop until
+    # getTrainStopList has data for it, which before the train is live it
+    # usually doesn't (issue #2020) — and since #2011 a prior-run response is
+    # skipped too. GTFS has the full timetable the board already lists. A
+    # cancelled row is kept: GTFS knows nothing of the cancellation. So is an
+    # OBSERVED one: NJT discovery creates incomplete 1-stop rows carrying the
+    # discovery stop's track, which GTFS would serve as SCHEDULED, trackless.
+    if (
+        not journey.has_complete_journey
+        and not journey.is_cancelled
+        and journey.observation_type == "SCHEDULED"
+        and len(journey.stops) < 2
+    ):
+        try:
+            # A savepoint, so a database error in the lookup rolls back only
+            # the lookup: an aborted request transaction would turn get_db's
+            # final commit into a ROLLBACK and drop the JIT writes flushed above.
+            async with db.begin_nested():
+                gtfs_details = await GTFSService().get_train_details(
+                    db,
+                    train_id,
+                    journey.journey_date or date,
+                    data_source=journey.data_source,
+                )
+        except Exception as e:
+            # The DB row is still a valid response; a GTFS failure must not
+            # turn it into a 500.
+            logger.warning(
+                "train_details_placeholder_gtfs_fallback_failed",
+                train_id=train_id,
+                data_source=journey.data_source,
+                error=str(e) or repr(e),
+                error_type=type(e).__name__,
+            )
+            gtfs_details = None
+        if gtfs_details and len(gtfs_details.stops) >= 2:
+            logger.info(
+                "train_details_placeholder_gtfs_fallback",
+                train_id=train_id,
+                data_source=journey.data_source,
+                journey_date=journey.journey_date,
+                db_stops=len(journey.stops),
+                gtfs_stops=len(gtfs_details.stops),
+            )
+            return TrainDetailsResponse(train=gtfs_details)
 
     # Build stop details
     sorted_stops = sorted(journey.stops, key=stop_sequence_sort_key)
@@ -630,6 +703,19 @@ async def get_train_details(
                 )
                 progress.minutes_to_arrival = max(0, minutes_to_arrival)
 
+    # The rider's boarding stop, for its crowding forecast.
+    from_station_codes = (
+        set(expand_station_codes(from_station)) if from_station else set()
+    )
+    boarding_stop = (
+        next(
+            (stop for stop in sorted_stops if stop.station_code in from_station_codes),
+            None,
+        )
+        if from_station_codes
+        else None
+    )
+
     # Build response
     train_details = TrainDetails(
         train_id=journey.train_id,
@@ -666,6 +752,8 @@ async def get_train_details(
         is_completed=journey.is_completed,
         progress=progress,
         predicted_arrival=predicted_arrival,
+        car_count=journey.car_count,
+        crowding=crowding_cue(journey, boarding_stop, now_et()),
     )
 
     # Compute inline track prediction when track is unassigned at the user's origin
@@ -673,7 +761,6 @@ async def get_train_details(
     if include_predictions and from_station:
         from trackrat.config.station_configs import station_has_predictions
 
-        from_station_codes = set(expand_station_codes(from_station))
         # A train that terminates at from_station arrives there and never
         # departs, so it has no boarding track to predict (#1773). The trusted
         # terminal position was already computed above for the #1492 NJT
@@ -789,7 +876,7 @@ async def get_train_history(
                 TrainJourney.journey_date <= end_date,
             )
         )
-        .options(selectinload(TrainJourney.stops))
+        .options(load_journey_stops(start_date, end_date))
         .order_by(TrainJourney.journey_date.desc())
     )
 
@@ -821,11 +908,17 @@ async def get_train_history(
             select(from_stop_alias.id).where(
                 and_(
                     from_stop_alias.journey_id == TrainJourney.id,
+                    from_stop_alias.journey_date == TrainJourney.journey_date,
+                    from_stop_alias.journey_date >= start_date,
+                    from_stop_alias.journey_date <= end_date,
                     from_stop_alias.station_code.in_(from_codes),
                     exists(
                         select(to_stop_alias.id).where(
                             and_(
                                 to_stop_alias.journey_id == TrainJourney.id,
+                                to_stop_alias.journey_date == TrainJourney.journey_date,
+                                to_stop_alias.journey_date >= start_date,
+                                to_stop_alias.journey_date <= end_date,
                                 to_stop_alias.station_code.in_(to_codes),
                                 to_stop_alias.stop_sequence
                                 > from_stop_alias.stop_sequence,
@@ -846,7 +939,7 @@ async def get_train_history(
                     route_filter,
                 )
             )
-            .options(selectinload(TrainJourney.stops))
+            .options(load_journey_stops(start_date, end_date))
             .limit(5000)  # Safety limit to prevent memory issues
         )
 

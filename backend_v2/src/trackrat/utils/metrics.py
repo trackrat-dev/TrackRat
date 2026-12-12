@@ -111,6 +111,7 @@ def track_api_call(
     api_name: str,
     endpoint: str,
     quiet_exceptions: tuple[type[Exception], ...] = (),
+    cooldown_exceptions: tuple[type[Exception], ...] = (),
 ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
     """
     Decorator to track API calls with Prometheus metrics.
@@ -122,6 +123,10 @@ def track_api_call(
             caller (e.g. already logged at the raise site). Logged at debug
             instead of warning to avoid duplicate warning-level noise; the
             error metric is still incremented for all exception types.
+        cooldown_exceptions: Exception types raised *instead of* calling the
+            upstream (a client-side cooldown). Counted as status="cooldown",
+            not "error", with no error count, duration sample or warning:
+            no upstream call was made.
 
     Tracks:
         - Request count by API, endpoint, and status
@@ -138,6 +143,9 @@ def track_api_call(
             try:
                 result = await func(*args, **kwargs)
                 return result
+            except cooldown_exceptions:
+                status = "cooldown"
+                raise
             except Exception as e:
                 status = "error"
                 error_type = type(e).__name__
@@ -147,7 +155,9 @@ def track_api_call(
                     api=api_name, endpoint=endpoint, error_type=error_type
                 ).inc()
 
-                log = logger.debug if isinstance(e, quiet_exceptions) else logger.warning
+                log = (
+                    logger.debug if isinstance(e, quiet_exceptions) else logger.warning
+                )
                 log(
                     "API call failed",
                     api=api_name,
@@ -164,9 +174,10 @@ def track_api_call(
 
                 # Track request duration
                 duration = time.time() - start_time
-                upstream_api_duration.labels(api=api_name, endpoint=endpoint).observe(
-                    duration
-                )
+                if status != "cooldown":
+                    upstream_api_duration.labels(
+                        api=api_name, endpoint=endpoint
+                    ).observe(duration)
 
                 if status == "success":
                     logger.debug(

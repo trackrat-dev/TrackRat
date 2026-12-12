@@ -101,6 +101,7 @@ class TestStopPairsCteNjtCorrection:
         db_session.add_all(stops)
         await db_session.flush()
 
+        today = now_et().date()
         result = await db_session.execute(
             text(
                 f"WITH {_stop_pairs_cte('')} "
@@ -108,7 +109,12 @@ class TestStopPairsCteNjtCorrection:
                 "FROM stop_pairs WHERE journey_id = :jid "
                 "AND from_station = 'NP'"
             ),
-            {"jid": journey.id, "cutoff_time": now_et() - timedelta(hours=3)},
+            {
+                "jid": journey.id,
+                "cutoff_time": now_et() - timedelta(hours=3),
+                "min_journey_date": today - timedelta(days=1),
+                "max_journey_date": today + timedelta(days=1),
+            },
         )
         row = result.one()
 
@@ -155,6 +161,7 @@ class TestStopPairsCteNjtCorrection:
         db_session.add_all(stops)
         await db_session.flush()
 
+        today = now_et().date()
         result = await db_session.execute(
             text(
                 f"WITH {_stop_pairs_cte('')} "
@@ -162,7 +169,12 @@ class TestStopPairsCteNjtCorrection:
                 "FROM stop_pairs WHERE journey_id = :jid "
                 "AND from_station = 'ST1'"
             ),
-            {"jid": journey.id, "cutoff_time": now_et() - timedelta(hours=3)},
+            {
+                "jid": journey.id,
+                "cutoff_time": now_et() - timedelta(hours=3),
+                "min_journey_date": today - timedelta(days=1),
+                "max_journey_date": today + timedelta(days=1),
+            },
         )
         row = result.one()
 

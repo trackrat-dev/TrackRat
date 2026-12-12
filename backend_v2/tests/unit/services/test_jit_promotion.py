@@ -51,6 +51,9 @@ class TestJitPromotion:
         journey.has_complete_journey = False
         journey.stops_count = 0
         journey.last_updated_at = last_updated_at or (now_et() - timedelta(hours=3))
+        # Board refresh picks each item's row by run (issue #2066); these
+        # board items carry no SCHED_DEP_DATE, so today's row is the match.
+        journey.journey_date = now_et().date()
         journey.scheduled_departure = None
         journey.scheduled_arrival = None
         journey.origin_station_code = None

@@ -76,6 +76,22 @@ class TestGenerateTrainId:
     def test_empty_string(self):
         assert _generate_train_id("") == ""
 
+    def test_gtfs_short_name_with_route_prefix_preserves_letter_suffix(self):
+        assert (
+            _generate_train_id("MED5309_20261129_SID1", "MED5309P") == "MED5309P"
+        )
+
+    def test_bare_gtfs_short_name_keeps_trip_id_route_prefix(self):
+        # Bare trip_short_name ("5309P" / "5309") retains the leading route
+        # prefix from trip_id so through-routed legs (LAN5309 vs MED5309)
+        # stay distinct while preserving the trailing suffix (#2087).
+        assert _generate_train_id("MED5309_20261129_SID1", "5309P") == "MED5309P"
+        assert _generate_train_id("MED5309_20261129_SID2", "5309") == "MED5309"
+        assert _generate_train_id("LAN5309_20261129_SID2", "5309") == "LAN5309"
+
+    def test_blank_gtfs_short_name_falls_back_to_trip_id_segment(self):
+        assert _generate_train_id("CHW8312_20260718_SID189411", "   ") == "CHW8312"
+
 
 class TestResolveStaticSchedule:
     """The operating day comes from the wall clock, NOT the trip_id's version date.
@@ -599,6 +615,10 @@ class TestCollect:
 
         assert reconcile.await_args.args[3] == {("CHW8312", date(2026, 7, 18))}
         assert reconcile.await_args.args[4] == set()
+        # Omission expiry completes a finished run against this clock (#2001),
+        # so it must be the collection time, not a bare service date.
+        now_arg = reconcile.await_args.args[2]
+        assert isinstance(now_arg, datetime) and now_arg.tzinfo is not None, now_arg
 
     @pytest.mark.asyncio
     async def test_locally_skipped_trip_protects_only_its_resolved_service_day(
@@ -737,10 +757,36 @@ class TestCollect:
             "trackrat.collectors.septa_rr.collector.reconcile_journey_omissions",
             new_callable=AsyncMock,
         ) as reconcile:
-            stats = await collector.collect(mock_session)
+            with pytest.raises(RuntimeError, match="all 1 trips failed"):
+                await collector.collect(mock_session)
 
-        assert stats["errors"] == 2
         reconcile.assert_not_awaited()
+        mock_session.rollback.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_outer_db_error_propagates_after_rollback(
+        self, collector, mock_client, mock_session
+    ):
+        """Outer DB/commit errors must propagate after rollback (#2099)."""
+        trip = _trip(
+            [SeptaRailStopUpdate(stop_sequence=1, arrival_delay=0, departure_delay=0)]
+        )
+        mock_client.get_trip_updates.return_value = [trip]
+        collector._resolve_static_schedule = AsyncMock(
+            return_value=(date(2026, 7, 18), [_static_stop("SEPR90801", 1, _BASE)])
+        )
+        collector._process_trip = AsyncMock(return_value=("discovered", None))
+        mock_session.commit = AsyncMock(side_effect=OSError("db connection lost"))
+
+        with patch(
+            "trackrat.collectors.septa_rr.collector.reconcile_journey_omissions",
+            new_callable=AsyncMock,
+            return_value=0,
+        ):
+            with pytest.raises(OSError, match="db connection lost"):
+                await collector.collect(mock_session)
+
+        mock_session.rollback.assert_awaited()
 
 
 class TestProcessTrip:
@@ -789,3 +835,98 @@ class TestProcessTrip:
         assert journey.journey_date == _BASE.date()
         # A journey + one stop per merged static stop were added to the session.
         assert session.add.call_count >= 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing_completed", [False, True])
+    @patch("trackrat.collectors.septa_rr.collector.now_et")
+    async def test_disambiguates_same_day_collision_even_if_earlier_run_completed(
+        self, mock_now, collector, existing_completed
+    ):
+        """A later run sharing MED5309 (09:28 vs existing 08:43) must be filed
+        under MED5309_0928 instead of overwriting the earlier run or being
+        dropped once the earlier run completes (#2087)."""
+        origin_earlier = ET.localize(datetime(2026, 11, 29, 8, 43, 0))
+        origin_later = ET.localize(datetime(2026, 11, 29, 9, 28, 0))
+        mock_now.return_value = origin_later - timedelta(minutes=10)
+
+        existing_journey = MagicMock()
+        existing_journey.train_id = "MED5309"
+        existing_journey.scheduled_departure = origin_earlier
+        existing_journey.is_completed = existing_completed
+        existing_journey.is_cancelled = False
+
+        first_lookup = MagicMock()
+        first_lookup.scalar_one_or_none.return_value = existing_journey
+        second_lookup = MagicMock()
+        second_lookup.scalar_one_or_none.return_value = None
+
+        session = AsyncMock()
+        session.execute.side_effect = [first_lookup, second_lookup]
+
+        static_stops = [
+            _static_stop("SEPR90005", 1, origin_later),
+            _static_stop("SEPR90004", 2, origin_later + timedelta(minutes=5)),
+            _static_stop("SEPR90406", 3, origin_later + timedelta(minutes=10)),
+        ]
+        trip = _trip(
+            [SeptaRailStopUpdate(stop_sequence=1, arrival_delay=0, departure_delay=0)],
+            trip_id="MED5309_20261129_SID2",
+            route_id="MED",
+        )
+
+        result, journey = await collector._process_trip(
+            session, trip, origin_later.date(), static_stops
+        )
+
+        assert result == "discovered"
+        assert journey is not None
+        assert journey.train_id == "MED5309_0928"
+        assert journey.scheduled_departure == origin_later
+        assert session.execute.await_count == 2
+
+    @pytest.mark.asyncio
+    @patch("trackrat.collectors.septa_rr.collector.now_et")
+    async def test_collect_records_disambiguated_train_id_as_present(
+        self, mock_now, collector
+    ):
+        """Omission reconciliation must receive the disambiguated journey.train_id
+        so the second run is not falsely expired (#2087)."""
+        mock_now.return_value = _BASE
+        trip = _trip(
+            [SeptaRailStopUpdate(stop_sequence=1, arrival_delay=0, departure_delay=0)],
+            trip_id="MED5309_20261129_SID2",
+            route_id="MED",
+        )
+        collector.client.get_trip_updates = AsyncMock(return_value=[trip])
+        collector._resolve_static_schedule = AsyncMock(
+            return_value=(
+                date(2026, 11, 29),
+                [_static_stop("SEPR90005", 1, _BASE)],
+            )
+        )
+        disambiguated = MagicMock(
+            id=99, train_id="MED5309_0928", journey_date=date(2026, 11, 29)
+        )
+        collector._process_trip = AsyncMock(return_value=("discovered", disambiguated))
+
+        session = AsyncMock()
+        session.begin_nested = MagicMock()
+        session.begin_nested.return_value.__aenter__ = AsyncMock()
+        session.begin_nested.return_value.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "trackrat.collectors.septa_rr.collector."
+                "TransitAnalyzer.analyze_new_segments_bulk",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "trackrat.collectors.septa_rr.collector.reconcile_journey_omissions",
+                new_callable=AsyncMock,
+                return_value=0,
+            ) as reconcile,
+        ):
+            await collector.collect(session)
+
+        assert reconcile.await_args.args[3] == {("MED5309_0928", date(2026, 11, 29))}
+        assert reconcile.await_args.args[4] == set()

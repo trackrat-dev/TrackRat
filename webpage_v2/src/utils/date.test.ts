@@ -2,8 +2,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { formatTime, getDelayMinutes, getTodayDateString, isToday, formatDate, formatRelativeMinutes } from './date';
 
 describe('formatTime', () => {
-  it('formats ISO datetime to 12-hour time', () => {
-    expect(formatTime('2025-01-15T14:30:00Z')).toMatch(/2:30|9:30/); // depends on timezone
+  it('formats ISO datetime in Eastern Time (EST and EDT)', () => {
+    expect(formatTime('2025-01-15T14:30:00Z')).toBe('9:30 AM');
+    expect(formatTime('2025-07-15T14:30:00Z')).toBe('10:30 AM');
+    expect(formatTime('2026-11-29T01:30:00Z')).toBe('8:30 PM');
   });
 
   it('returns "N/A" for invalid date strings', () => {
@@ -51,13 +53,20 @@ describe('getTodayDateString', () => {
     expect(result).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
 
-  it('returns local calendar date, not UTC date', () => {
+  it('returns Eastern Time calendar date after UTC midnight rollover (EST)', () => {
     vi.useFakeTimers();
-    // Jan 15 at 23:30 UTC = Jan 15 in UTC, but could be Jan 16 in UTC+1.
-    // getTodayDateString uses local time, so with fake timers (which default
-    // to UTC internally in vitest/jsdom), this should return "2025-01-15".
-    vi.setSystemTime(new Date('2025-01-15T23:30:00Z'));
-    expect(getTodayDateString()).toBe('2025-01-15');
+    // 2026-11-29T01:30:00Z is 20:30 EST on 2026-11-28 (UTC is already Nov 29)
+    vi.setSystemTime(new Date('2026-11-29T01:30:00Z'));
+    expect(getTodayDateString()).toBe('2026-11-28');
+  });
+
+  it('returns Eastern Time calendar date after UTC midnight rollover (EDT)', () => {
+    vi.useFakeTimers();
+    // 2026-07-01T03:30:00Z is 23:30 EDT on 2026-06-30; 04:00Z is midnight EDT on 2026-07-01
+    vi.setSystemTime(new Date('2026-07-01T03:30:00Z'));
+    expect(getTodayDateString()).toBe('2026-06-30');
+    vi.setSystemTime(new Date('2026-07-01T04:00:00Z'));
+    expect(getTodayDateString()).toBe('2026-07-01');
   });
 });
 
@@ -71,9 +80,12 @@ describe('isToday', () => {
     expect(isToday(today)).toBe(true);
   });
 
-  it('returns true for today as full ISO string', () => {
-    const today = new Date().toISOString();
-    expect(isToday(today)).toBe(true);
+  it('returns true for today as full ISO string even after UTC midnight rollover', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-29T01:30:00Z'));
+    expect(isToday(new Date().toISOString())).toBe(true);
+    expect(isToday('2026-11-28')).toBe(true);
+    expect(isToday('2026-11-29')).toBe(false);
   });
 
   it('returns false for a past date', () => {
@@ -86,25 +98,21 @@ describe('isToday', () => {
     expect(isToday('')).toBe(true);
   });
 
-  it('uses string comparison, not parseISO — avoids UTC midnight bug', () => {
+  it('uses Eastern calendar date comparison — avoids UTC midnight bug', () => {
     vi.useFakeTimers();
-    // Simulate Jan 14 at 23:30 local time (via fake timers in UTC).
-    // The old parseISO("2025-01-15") would produce UTC midnight Jan 15,
-    // which date-fns isToday() would compare against the local day (Jan 14)
-    // and incorrectly return false in some timezones. With string comparison,
-    // "2025-01-15" !== "2025-01-14" correctly returns false.
     vi.setSystemTime(new Date('2025-01-14T23:30:00Z'));
     expect(getTodayDateString()).toBe('2025-01-14');
     expect(isToday('2025-01-14')).toBe(true);
     expect(isToday('2025-01-15')).toBe(false);
   });
 
-  it('correctly handles bare date vs full ISO for the same day', () => {
+  it('correctly handles bare date vs timezone-aware ISO for the Eastern day', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2025-06-20T12:00:00Z'));
     expect(isToday('2025-06-20')).toBe(true);
-    expect(isToday('2025-06-20T00:00:00Z')).toBe(true);
-    expect(isToday('2025-06-20T23:59:59Z')).toBe(true);
+    expect(isToday('2025-06-20T04:00:00Z')).toBe(true); // 00:00 EDT Jun 20
+    expect(isToday('2025-06-21T03:59:59Z')).toBe(true); // 23:59:59 EDT Jun 20
+    expect(isToday('2025-06-20T00:00:00Z')).toBe(false); // 20:00 EDT Jun 19
     expect(isToday('2025-06-21')).toBe(false);
     expect(isToday('2025-06-19')).toBe(false);
   });
@@ -148,8 +156,14 @@ describe('formatRelativeMinutes', () => {
 });
 
 describe('formatDate', () => {
-  it('formats ISO date to readable format', () => {
+  it('formats bare YYYY-MM-DD dates without timezone shift', () => {
+    expect(formatDate('2025-01-15')).toBe('Jan 15, 2025');
+  });
+
+  it('formats ISO datetime in Eastern Time', () => {
     expect(formatDate('2025-01-15T14:30:00Z')).toBe('Jan 15, 2025');
+    // 2026-11-29T01:30:00Z is 8:30 PM EST on Nov 28
+    expect(formatDate('2026-11-29T01:30:00Z')).toBe('Nov 28, 2026');
   });
 
   it('returns original string for invalid dates', () => {

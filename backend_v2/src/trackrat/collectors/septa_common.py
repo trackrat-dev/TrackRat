@@ -1,16 +1,18 @@
 """Shared lifecycle policy for SEPTA real-time collectors."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
+from trackrat.collectors.mta_common import expire_unseen_journey
 from trackrat.models.database import TrainJourney
 
 OMISSION_EXPIRY_THRESHOLD = 3
 
 
-class SeptaFeedFetchError(RuntimeError):
+class SeptaFeedFetchError(FeedFetchError):
     """Raised when a SEPTA feed cannot provide a usable snapshot."""
 
 
@@ -49,12 +51,19 @@ def mark_journey_omitted(journey: TrainJourney) -> bool:
 async def reconcile_journey_omissions(
     session: AsyncSession,
     data_source: str,
-    service_date: date,
+    now: datetime,
     present_journey_keys: set[tuple[str, date]],
     unresolved_present_train_ids: set[str] | None = None,
 ) -> int:
-    """Apply SEPTA presence/omission state from one valid nonempty snapshot."""
+    """Apply SEPTA presence/omission state from one valid nonempty snapshot.
+
+    SEPTA drops many trips from its feed a few minutes before their terminal
+    estimate, so a trip that expires by omission is also completed when its run
+    has finished (``expire_unseen_journey``). Otherwise it would never complete,
+    and the Live Activity end push keys on ``is_completed`` (issue #2001).
+    """
     unresolved_present_train_ids = unresolved_present_train_ids or set()
+    service_date = now.date()
     result = await session.execute(
         select(TrainJourney).where(
             TrainJourney.data_source == data_source,
@@ -74,5 +83,6 @@ async def reconcile_journey_omissions(
             # same-number journey from a different service day.
             continue
         elif mark_journey_omitted(journey):
+            await expire_unseen_journey(session, journey, now)
             expired += 1
     return expired

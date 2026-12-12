@@ -84,6 +84,22 @@ struct V2TrainPosition: Codable {
     }
 }
 
+/// How full a train is (backend services/crowding.py). `summary` is display-ready,
+/// e.g. "Few seats left · more room in the back" or "Expected: plenty of seats".
+struct V2Crowding: Codable, Equatable {
+    let level: String
+    let quieterSection: String?
+    let source: String
+    let observedAt: Date?
+    let summary: String
+
+    enum CodingKeys: String, CodingKey {
+        case level, source, summary
+        case quieterSection = "quieter_section"
+        case observedAt = "observed_at"
+    }
+}
+
 struct V2TrainDeparture: Codable {
     let trainId: String
     let journeyDate: Date?
@@ -100,6 +116,8 @@ struct V2TrainDeparture: Codable {
     let isExpired: Bool
     let progress: V2JourneyProgress?
     let predictedArrival: Date?
+    let carCount: Int?
+    let crowding: V2Crowding?
 
     enum CodingKeys: String, CodingKey {
         case trainId = "train_id"
@@ -114,6 +132,8 @@ struct V2TrainDeparture: Codable {
         case isExpired = "is_expired"
         case progress
         case predictedArrival = "predicted_arrival"
+        case carCount = "car_count"
+        case crowding
     }
 
     init(from decoder: Decoder) throws {
@@ -133,6 +153,8 @@ struct V2TrainDeparture: Codable {
         isExpired = try container.decodeIfPresent(Bool.self, forKey: .isExpired) ?? false
         progress = try container.decodeIfPresent(V2JourneyProgress.self, forKey: .progress)
         predictedArrival = try container.decodeIfPresent(Date.self, forKey: .predictedArrival)
+        carCount = try container.decodeIfPresent(Int.self, forKey: .carCount)
+        crowding = try container.decodeIfPresent(V2Crowding.self, forKey: .crowding)
     }
 
     // Helper to check if this is a scheduled (not observed) train
@@ -193,6 +215,8 @@ struct V2TripLeg: Codable {
     let observationType: String?
     let isCancelled: Bool
     let trainPosition: V2TrainPosition?
+    let carCount: Int?
+    let crowding: V2Crowding?
 
     enum CodingKeys: String, CodingKey {
         case trainId = "train_id"
@@ -202,6 +226,8 @@ struct V2TripLeg: Codable {
         case observationType = "observation_type"
         case isCancelled = "is_cancelled"
         case trainPosition = "train_position"
+        case carCount = "car_count"
+        case crowding
     }
 }
 
@@ -334,6 +360,8 @@ struct V2TrainDetails: Codable {
     let isCancelled: Bool
     let cancellationReason: String?
     let isCompleted: Bool
+    let carCount: Int?
+    let crowding: V2Crowding?
 
     enum CodingKeys: String, CodingKey {
         case trainId = "train_id"
@@ -348,6 +376,8 @@ struct V2TrainDetails: Codable {
         case isCancelled = "is_cancelled"
         case cancellationReason = "cancellation_reason"
         case isCompleted = "is_completed"
+        case carCount = "car_count"
+        case crowding
     }
     
     // Helper to check if this is a scheduled (not observed) train

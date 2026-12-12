@@ -4,6 +4,7 @@ import SwiftUI
 /// (route status, station details). For interactive trip-planning cards
 /// see `TrainCard` in `TrainListView.swift`.
 struct TrainRow: View {
+    @EnvironmentObject private var appState: AppState
     let train: TrainV2
     let dataSource: String
 
@@ -37,17 +38,27 @@ struct TrainRow: View {
                     Text("Train \(train.trainId)")
                         .font(.subheadline.bold())
                 }
-                HStack(spacing: 8) {
-                    if let track = train.track, !track.isEmpty {
-                        Text("Track \(track)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                let trackText = train.track.flatMap { $0.isEmpty ? nil : $0 }
+                if trackText != nil || train.isCancelled {
+                    HStack(spacing: 8) {
+                        if let track = trackText {
+                            Text("Track \(track)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        if train.isCancelled {
+                            Text("Cancelled")
+                                .font(.caption.bold())
+                                .foregroundColor(.red)
+                        }
                     }
-                    if train.isCancelled {
-                        Text("Cancelled")
-                            .font(.caption.bold())
-                            .foregroundColor(.red)
-                    }
+                }
+                if appState.showSeatEstimates, !train.isCancelled, let crowdingLine = train.crowdingLine {
+                    Text(crowdingLine)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
                 }
             }
 

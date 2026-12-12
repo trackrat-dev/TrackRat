@@ -6,19 +6,20 @@ Follows the same pattern as the LIRR collector.
 """
 
 import asyncio
-import logging
 from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.metra.client import MetraArrival, MetraClient, MetraFetchError
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
     ORIGIN_TRAVEL_BUFFER,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     infer_missing_origin,
     origin_actual_departure,
@@ -37,9 +38,10 @@ from trackrat.db.engine import get_session
 from trackrat.models.database import JourneyStop, TrainJourney
 from trackrat.services.gtfs import GTFSService
 from trackrat.services.transit_analyzer import TransitAnalyzer
+from trackrat.utils.logging import get_logger
 from trackrat.utils.time import now_for_provider
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 DATA_SOURCE = "METRA"
 
@@ -149,8 +151,9 @@ class MetraCollector:
 
             # Fetch all arrivals — let MetraFetchError propagate. Also wrap in
             # wait_for so a hung request (beyond the client's own timeout)
-            # can't consume the whole 480s scheduler budget — we bail with
-            # empty stats and pick it up next cycle (~4 min).
+            # can't consume the whole 480s scheduler budget — abort with
+            # FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
@@ -159,12 +162,13 @@ class MetraCollector:
             except MetraFetchError as e:
                 _consecutive_empty_cycles = 0
                 raise RuntimeError(f"Metra feed fetch failed: {e}") from e
-            except TimeoutError:
+            except TimeoutError as e:
+                _consecutive_empty_cycles = 0
                 logger.warning(
                     "metra_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("Metra feed fetch timed out") from e
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -178,10 +182,8 @@ class MetraCollector:
                 _consecutive_empty_cycles += 1
                 logger.warning(
                     "metra_empty_feed",
-                    extra={
-                        "consecutive_empty_cycles": _consecutive_empty_cycles,
-                        "auth_method": self.client._auth_method,
-                    },
+                    consecutive_empty_cycles=_consecutive_empty_cycles,
+                    auth_method=self.client._auth_method,
                 )
                 return stats
 
@@ -252,7 +254,7 @@ class MetraCollector:
             for journey in stale_result.scalars():
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                     logger.info(
                         f"Metra journey expired: {journey.train_id} "
@@ -266,12 +268,10 @@ class MetraCollector:
                 f"{stats['errors']} errors"
             )
 
-        except RuntimeError:
-            raise
         except Exception as e:
             logger.error(f"Metra collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 
@@ -586,9 +586,7 @@ class MetraCollector:
         try:
             arrivals = await self.client.get_all_arrivals()
         except MetraFetchError:
-            logger.warning(
-                "metra_jit_fetch_failed", extra={"train_id": journey.train_id}
-            )
+            logger.warning("metra_jit_fetch_failed", train_id=journey.train_id)
             return
 
         journey_station_codes = {

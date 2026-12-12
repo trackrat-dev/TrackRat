@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
+from trackrat.collectors.amtrak.client import AmtrakCooldownError
 from trackrat.collectors.amtrak.journey import AmtrakJourneyCollector
 from trackrat.collectors.bart.collector import BARTCollector
 from trackrat.collectors.lirr.collector import LIRRCollector
@@ -367,6 +368,13 @@ class JustInTimeUpdateService:
                     )
                     journey = refreshed
 
+            except AmtrakCooldownError as e:
+                logger.warning(
+                    "journey_refresh_skipped_cooldown",
+                    train_id=train_id,
+                    journey_id=journey.id,
+                    error=str(e),
+                )
             except Exception as e:
                 logger.error(
                     "failed_to_refresh_journey",
@@ -408,9 +416,9 @@ class JustInTimeUpdateService:
 
         return journey
 
-    # Data sources with high-frequency background collectors (every 4 min).
+    # Data sources with high-frequency background collectors (every 2-4 min).
     # JIT refresh for these sources creates lock contention with negligible
-    # freshness gain, so we use the collector interval as the staleness baseline.
+    # freshness gain, so the slowest collector interval is the staleness baseline.
     _HIGH_FREQ_COLLECTOR_SOURCES = {
         "PATH",
         "LIRR",
@@ -423,7 +431,7 @@ class JustInTimeUpdateService:
         "SEPTA_RR",
         "SEPTA_METRO",
     }
-    _HIGH_FREQ_STALENESS_SECONDS = 240  # 4 minutes, matches collector interval
+    _HIGH_FREQ_STALENESS_SECONDS = 240  # 4 min; SEPTA RR collects every 2 min
 
     def needs_refresh(self, journey: TrainJourney) -> bool:
         """Determine if a journey needs a data refresh.

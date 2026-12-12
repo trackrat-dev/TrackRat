@@ -13,12 +13,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from trackrat.collectors.base import FeedFetchError
 from trackrat.collectors.lirr.client import LirrArrival, LIRRClient
 from trackrat.collectors.mta_common import (
     JOURNEY_UPDATE_LOAD_OPTIONS,
     ORIGIN_TRAVEL_BUFFER,
     build_complete_stops,
     check_journey_completed,
+    expire_unseen_journey,
     group_candidate_trips_by_overlap,
     infer_missing_origin,
     origin_actual_departure,
@@ -138,19 +140,20 @@ class LIRRCollector:
 
             # Fetch all arrivals. Wrap in wait_for so an upstream MTA outage
             # (hung connects, stalled reads beyond the phase timeouts) can't
-            # consume the whole 480s scheduler budget — we bail with empty
-            # stats and pick it up next cycle (~4 min).
+            # consume the whole 480s scheduler budget — abort with
+            # FeedFetchError so run_with_freshness_check preserves
+            # last_successful_run and retries next cycle.
             try:
                 arrivals = await asyncio.wait_for(
                     self.client.get_all_arrivals(),
                     timeout=_FEED_FETCH_TIMEOUT_SECONDS,
                 )
-            except TimeoutError:
+            except TimeoutError as e:
                 logger.warning(
                     "lirr_feed_fetch_timed_out | timeout_s=%.1f",
                     _FEED_FETCH_TIMEOUT_SECONDS,
                 )
-                return stats
+                raise FeedFetchError("LIRR feed fetch timed out") from e
 
             stats["total_arrivals"] = len(arrivals)
 
@@ -224,7 +227,7 @@ class LIRRCollector:
             for journey in stale_result.scalars():
                 journey.api_error_count = (journey.api_error_count or 0) + 1
                 if journey.api_error_count >= 3:
-                    journey.is_expired = True
+                    await expire_unseen_journey(session, journey, collection_start)
                     stats["expired"] += 1
                     logger.info(
                         f"LIRR journey expired: {journey.train_id} "
@@ -241,7 +244,7 @@ class LIRRCollector:
         except Exception as e:
             logger.error(f"LIRR collection failed: {e}")
             await session.rollback()
-            stats["errors"] += 1
+            raise
 
         return stats
 

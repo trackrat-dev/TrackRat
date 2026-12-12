@@ -1980,4 +1980,144 @@ class TrainV2Tests: XCTestCase {
         XCTAssertNil(stops.journeyRange(from: "XX", to: "HB"), "Unknown origin shows every stop")
         XCTAssertNil(stops.journeyRange(from: "HB", to: "PS"), "Reversed journey shows every stop")
     }
+
+    // MARK: - Crowding Line
+
+    private let fewSeats = V2Crowding(
+        level: "FEW_SEATS",
+        quieterSection: "rear",
+        source: "live",
+        observedAt: Date(),
+        summary: "Few seats left · more room in the back"
+    )
+
+    func testCrowdingLineJoinsCarCountAndSummary() {
+        var train = createTestTrainV2()
+        train.carCount = 10
+        train.crowding = fewSeats
+        XCTAssertEqual(train.crowdingLine, "10 cars · Few seats left · more room in the back")
+    }
+
+    func testCrowdingLineShowsEitherPartAlone() {
+        var train = createTestTrainV2()
+        train.carCount = 8
+        XCTAssertEqual(train.crowdingLine, "8 cars")
+        train.carCount = nil
+        train.crowding = fewSeats
+        XCTAssertEqual(train.crowdingLine, "Few seats left · more room in the back")
+    }
+
+    func testCrowdingLineUsesSingularForOneCar() {
+        var train = createTestTrainV2()
+        train.carCount = 1
+        XCTAssertEqual(train.crowdingLine, "1 car")
+    }
+
+    func testCrowdingLineIsNilWhenNothingIsKnown() {
+        var train = createTestTrainV2()
+        XCTAssertNil(train.crowdingLine)
+        train.carCount = 0
+        XCTAssertNil(train.crowdingLine)
+        train.crowding = V2Crowding(
+            level: "MANY_SEATS",
+            quieterSection: nil,
+            source: "live",
+            observedAt: nil,
+            summary: ""
+        )
+        XCTAssertNil(train.crowdingLine)
+        train.carCount = 8
+        XCTAssertEqual(train.crowdingLine, "8 cars")
+    }
+
+    @MainActor
+    func testSeatEstimatesAreOffUntilTheRiderOptsIn() {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: "showSeatEstimates")
+        defer { defaults.set(saved, forKey: "showSeatEstimates") }
+        defaults.removeObject(forKey: "showSeatEstimates")
+
+        let fresh = AppState()
+        print("🐀 seat estimates on a fresh install: \(fresh.showSeatEstimates)")
+        XCTAssertFalse(fresh.showSeatEstimates, "Seat estimates are a beta: hidden until opted into")
+        XCTAssertNil(
+            defaults.object(forKey: "showSeatEstimates"),
+            "Launching must not store the default, or a later default change can't tell untouched from off"
+        )
+
+        fresh.showSeatEstimates = true
+        print("🐀 seat estimates after opting in, on relaunch: \(AppState().showSeatEstimates)")
+        XCTAssertTrue(AppState().showSeatEstimates, "Opting in must survive a relaunch")
+
+        fresh.showSeatEstimates = false
+        XCTAssertFalse(AppState().showSeatEstimates, "Opting back out must survive a relaunch")
+    }
+
+    func testDirectTripCarriesCrowdingToTrain() {
+        let timing = StationTiming(code: "NY", name: "New York Penn Station", scheduledTime: Date(), updatedTime: nil, actualTime: nil, track: nil)
+        let leg = TripLeg(
+            trainId: "L1978",
+            journeyDate: nil,
+            line: LineInfo(code: "RK", name: "Ronkonkoma", color: "#A626AA"),
+            dataSource: "LIRR",
+            destination: "Ronkonkoma",
+            boarding: timing,
+            alighting: timing,
+            observationType: "OBSERVED",
+            isCancelled: false,
+            trainPosition: nil,
+            carCount: 10,
+            crowding: fewSeats
+        )
+        let trip = TripOption(legs: [leg], transfers: [], departureTime: Date(), arrivalTime: Date(), totalDurationMinutes: 81, isDirect: true)
+        let train = trip.asTrainV2()
+        XCTAssertEqual(train?.carCount, 10)
+        XCTAssertEqual(train?.crowding, fewSeats)
+    }
+
+    func testCachedTrainKeepsCrowdingThroughCoding() throws {
+        var train = createTestTrainV2()
+        train.carCount = 6
+        train.crowding = fewSeats
+        let decoded = try JSONDecoder().decode(TrainV2.self, from: JSONEncoder().encode(train))
+        XCTAssertEqual(decoded.carCount, 6)
+        XCTAssertEqual(decoded.crowding?.summary, fewSeats.summary)
+    }
+
+    func testLegacyCachedTrainWithoutCrowdingKeysDecodesCleanly() throws {
+        // Cached JSON written before car_count / crowding existed omits both keys.
+        let train = createTestTrainV2()
+        let encoded = try JSONEncoder().encode(train)
+        let rawObject = try JSONSerialization.jsonObject(with: encoded)
+        var jsonObject = try XCTUnwrap(rawObject as? [String: Any])
+        jsonObject.removeValue(forKey: "car_count")
+        jsonObject.removeValue(forKey: "crowding")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+
+        let decoded = try JSONDecoder().decode(TrainV2.self, from: legacyData)
+        XCTAssertEqual(decoded.trainId, train.trainId)
+        XCTAssertNil(decoded.carCount)
+        XCTAssertNil(decoded.crowding)
+        XCTAssertNil(decoded.crowdingLine)
+    }
+
+    // MARK: - Train Class Display Name
+
+    func testTrainClassMatchesEveryTrainSystemDisplayName() {
+        for system in TrainSystem.allCases {
+            let train = createTestTrainV2(dataSource: system.rawValue)
+            XCTAssertEqual(
+                train.trainClass,
+                system.displayName,
+                "trainClass for \(system.rawValue) should match TrainSystem.displayName"
+            )
+        }
+        XCTAssertEqual(createTestTrainV2(dataSource: "SEPTA_RR").trainClass, "SEPTA Regional Rail")
+        XCTAssertEqual(createTestTrainV2(dataSource: "SEPTA_METRO").trainClass, "SEPTA Metro")
+    }
+
+    func testTrainClassUnknownDataSourceDoesNotDefaultToNJTransit() {
+        let train = createTestTrainV2(dataSource: "CALTRAIN")
+        XCTAssertEqual(train.trainClass, "CALTRAIN")
+    }
 }

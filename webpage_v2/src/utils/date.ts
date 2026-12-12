@@ -1,9 +1,35 @@
-import { differenceInMinutes, format, parseISO } from 'date-fns';
+import { differenceInMinutes, parseISO } from 'date-fns';
+
+const EASTERN_TIME_ZONE = 'America/New_York';
+const BARE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+const etTimeFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: EASTERN_TIME_ZONE,
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+});
+
+const etIsoDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: EASTERN_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const etDisplayDateFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: EASTERN_TIME_ZONE,
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
 
 export function formatTime(dateString: string): string {
   try {
     const date = parseISO(dateString);
-    return format(date, 'h:mm a');
+    if (Number.isNaN(date.getTime())) return 'N/A';
+    return etTimeFormatter.format(date);
   } catch {
     return 'N/A';
   }
@@ -23,13 +49,21 @@ export function getDelayMinutes(scheduled?: string, actual?: string): number {
 }
 
 export function getTodayDateString(): string {
-  const today = new Date();
-  return format(today, 'yyyy-MM-dd');
+  return etIsoDateFormatter.format(new Date());
 }
 
 export function isToday(dateString: string): boolean {
+  if (BARE_DATE_RE.test(dateString)) {
+    return dateString === getTodayDateString();
+  }
+  if (TZ_SUFFIX_RE.test(dateString)) {
+    const date = parseISO(dateString);
+    if (!Number.isNaN(date.getTime())) {
+      return etIsoDateFormatter.format(date) === getTodayDateString();
+    }
+  }
   const bare = dateString.slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(bare)) return true;
+  if (!BARE_DATE_RE.test(bare)) return true;
   return bare === getTodayDateString();
 }
 
@@ -51,7 +85,11 @@ export function formatRelativeMinutes(dateString: string, now: Date = new Date()
 
 export function formatDate(dateString: string): string {
   try {
-    return format(parseISO(dateString), 'MMM d, yyyy');
+    // Parse bare YYYY-MM-DD at noon UTC so Eastern Time keeps the same calendar day
+    // regardless of the browser's local timezone.
+    const date = parseISO(BARE_DATE_RE.test(dateString) ? `${dateString}T12:00:00Z` : dateString);
+    if (Number.isNaN(date.getTime())) return dateString;
+    return etDisplayDateFormatter.format(date);
   } catch {
     return dateString;
   }

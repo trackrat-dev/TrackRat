@@ -12,7 +12,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from trackrat.collectors.amtrak.client import AmtrakClient
+from trackrat.collectors.amtrak.client import AmtrakClient, AmtrakCooldownError
 from trackrat.collectors.njt.client import NJTransitClient
 from trackrat.config.stations import INTERNAL_TO_AMTRAK_STATION_MAP
 from trackrat.db.engine import get_session
@@ -106,7 +106,7 @@ class TrainValidationService:
         """Get NJ Transit trains for a specific route."""
         if not self.njt_client:
             logger.error("NJT client not initialized")
-            return set()
+            raise RuntimeError("NJT client not initialized")
 
         try:
             # Get departure board for origin station
@@ -142,7 +142,7 @@ class TrainValidationService:
                 to_station=to_station,
                 error=repr(e),
             )
-            return set()
+            raise
 
     async def get_amtrak_trains_for_route(
         self, from_station: str, to_station: str
@@ -154,7 +154,7 @@ class TrainValidationService:
         """
         if not self.amtrak_client:
             logger.error("Amtrak client not initialized")
-            return set()
+            raise RuntimeError("Amtrak client not initialized")
 
         try:
             # Map our internal codes to Amtrak codes
@@ -237,6 +237,14 @@ class TrainValidationService:
 
             return relevant_trains
 
+        except AmtrakCooldownError as e:
+            logger.warning(
+                "amtrak_route_scan_skipped_cooldown",
+                from_station=from_station,
+                to_station=to_station,
+                error=str(e),
+            )
+            raise
         except Exception as e:
             logger.error(
                 "amtrak_route_scan_failed",
@@ -244,7 +252,7 @@ class TrainValidationService:
                 to_station=to_station,
                 error=repr(e),
             )
-            return set()
+            raise
 
     async def get_trains_from_our_api(
         self, from_station: str, to_station: str, source: str | None = None
@@ -259,7 +267,7 @@ class TrainValidationService:
         """
         if not self.http_client:
             logger.error("HTTP client not initialized")
-            return set()
+            raise RuntimeError("HTTP client not initialized")
 
         try:
             # Call our departures endpoint
@@ -283,21 +291,9 @@ class TrainValidationService:
                     status_code=response.status_code,
                     response_text=response.text[:500],
                 )
-                return set()
-
-            data = response.json()
-            trains = {train["train_id"] for train in data.get("departures", [])}
-
-            logger.info(
-                "api_route_scan_complete",
-                from_station=from_station,
-                to_station=to_station,
-                trains_found=len(trains),
-                train_ids=sorted(trains),
-            )
-
-            return trains
-
+            else:
+                data = response.json()
+                trains = {train["train_id"] for train in data.get("departures", [])}
         except Exception as e:
             logger.error(
                 "api_scan_failed",
@@ -305,7 +301,23 @@ class TrainValidationService:
                 to_station=to_station,
                 error=repr(e),
             )
-            return set()
+            raise
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Departures API returned HTTP {response.status_code} "
+                f"for {from_station}->{to_station}"
+            )
+
+        logger.info(
+            "api_route_scan_complete",
+            from_station=from_station,
+            to_station=to_station,
+            trains_found=len(trains),
+            train_ids=sorted(trains),
+        )
+
+        return trains
 
     async def verify_train_details_accessible(self, train_id: str) -> dict[str, Any]:
         """Verify if a specific train is accessible via our train details API."""
@@ -342,122 +354,177 @@ class TrainValidationService:
                 "error": repr(e),
             }
 
+    async def _validate_source(
+        self,
+        from_station: str,
+        to_station: str,
+        source: str,
+        timestamp: datetime,
+        db: AsyncSession | None = None,
+    ) -> ValidationResult | None:
+        """Validate a single (route, source) pair.
+
+        Propagates upstream and internal API fetch errors so callers can
+        distinguish outages from genuinely empty route sets.
+        """
+        start_time = time.time()
+        route_label = f"{from_station}->{to_station}"
+
+        # Query our API scoped to this source so missing/extra compare
+        # like-for-like against the source's transit reference.
+        api_trains = await self.get_trains_from_our_api(
+            from_station, to_station, source
+        )
+
+        # Get trains from transit API
+        if source == "NJT":
+            transit_trains = await self.get_njt_trains_for_route(
+                from_station, to_station
+            )
+        elif source == "AMTRAK":
+            transit_trains = await self.get_amtrak_trains_for_route(
+                from_station, to_station
+            )
+        else:
+            logger.error(f"Unknown source: {source}")
+            return None
+
+        # Create validation result
+        result = ValidationResult(
+            route=route_label,
+            source=source,
+            transit_trains=transit_trains,
+            api_trains=api_trains,
+            timestamp=timestamp,
+        )
+
+        # Record metrics
+        train_validation_coverage.labels(
+            route=route_label,
+            source=source,
+        ).observe(result.coverage_percent)
+
+        if result.missing_trains:
+            missing_trains_detected.labels(
+                route=route_label,
+                source=source,
+            ).inc(len(result.missing_trains))
+
+        train_validation_duration.labels(
+            route=route_label,
+            source=source,
+        ).observe(time.time() - start_time)
+
+        # Fix #3 & #4: Enhanced logging with stale data detection
+        # Log detailed info about validation results
+        missing_details = {}  # Initialize outside the if block
+
+        if result.missing_trains or result.extra_trains:
+            # Verify accessibility of missing trains (configurable limit)
+            max_to_verify = self.settings.validation_max_trains_to_verify
+            for train_id in list(result.missing_trains)[:max_to_verify]:
+                details = await self.verify_train_details_accessible(train_id)
+                missing_details[train_id] = details
+
+            # Log if we found discrepancies
+            log_method = logger.warning if result.missing_trains else logger.info
+
+            log_method(
+                "validation_discrepancies_found",
+                route=result.route,
+                source=result.source,
+                coverage_percent=result.coverage_percent,
+                missing_count=len(result.missing_trains),
+                missing_trains=sorted(result.missing_trains)[:10],  # Show first 10
+                extra_count=len(result.extra_trains),
+                extra_trains=sorted(result.extra_trains)[
+                    :10
+                ],  # Show first 10 stale trains
+                transit_train_count=len(transit_trains),
+                api_train_count=len(api_trains),
+                missing_train_sample_details=missing_details,
+                timestamp=timestamp.isoformat(),
+            )
+
+            # Additional detailed log for debugging (only if debug level)
+            logger.debug(
+                "validation_full_details",
+                route=result.route,
+                source=result.source,
+                all_transit_trains=sorted(transit_trains),
+                all_api_trains=sorted(api_trains),
+                all_missing=sorted(result.missing_trains),
+                all_extra=sorted(result.extra_trains),
+            )
+        else:
+            logger.info(
+                "route_validation_passed",
+                route=result.route,
+                source=result.source,
+                coverage_percent=result.coverage_percent,
+                transit_train_count=len(transit_trains),
+                api_train_count=len(api_trains),
+                perfect_match=True,
+            )
+
+        # Save to database for persistence
+        await self._save_validation_result(result, missing_details, db=db)
+        return result
+
     async def validate_route(
         self,
         from_station: str,
         to_station: str,
         sources: list[str],
         db: AsyncSession | None = None,
+        failed_sources: list[str] | None = None,
     ) -> list[ValidationResult]:
-        """Validate a single route for all specified sources."""
+        """Validate a single route for all specified sources.
+
+        Each source is validated independently so one failing provider does not
+        prevent validating another provider on a shared corridor. When
+        ``failed_sources`` is provided, failed source names are appended to it;
+        otherwise an exception is raised if every source on the route fails.
+        """
         results = []
         timestamp = now_et()
+        errors: list[Exception] = []
 
         for source in sources:
-            start_time = time.time()
-            route_label = f"{from_station}->{to_station}"
-
-            # Query our API scoped to this source so missing/extra compare
-            # like-for-like against the source's transit reference.
-            api_trains = await self.get_trains_from_our_api(
-                from_station, to_station, source
-            )
-
-            # Get trains from transit API
-            if source == "NJT":
-                transit_trains = await self.get_njt_trains_for_route(
-                    from_station, to_station
+            try:
+                result = await self._validate_source(
+                    from_station, to_station, source, timestamp, db=db
                 )
-            elif source == "AMTRAK":
-                transit_trains = await self.get_amtrak_trains_for_route(
-                    from_station, to_station
+            except AmtrakCooldownError as e:
+                errors.append(e)
+                if failed_sources is not None:
+                    failed_sources.append(source)
+                logger.warning(
+                    "route_validation_skipped_cooldown",
+                    from_station=from_station,
+                    to_station=to_station,
+                    source=source,
+                    error=str(e),
                 )
-            else:
-                logger.error(f"Unknown source: {source}")
+                continue
+            except Exception as e:
+                errors.append(e)
+                if failed_sources is not None:
+                    failed_sources.append(source)
+                logger.error(
+                    "route_validation_failed",
+                    from_station=from_station,
+                    to_station=to_station,
+                    source=source,
+                    error=repr(e),
+                )
                 continue
 
-            # Create validation result
-            result = ValidationResult(
-                route=route_label,
-                source=source,
-                transit_trains=transit_trains,
-                api_trains=api_trains,
-                timestamp=timestamp,
-            )
+            if result is not None:
+                results.append(result)
 
-            # Record metrics
-            train_validation_coverage.labels(
-                route=route_label,
-                source=source,
-            ).observe(result.coverage_percent)
-
-            if result.missing_trains:
-                missing_trains_detected.labels(
-                    route=route_label,
-                    source=source,
-                ).inc(len(result.missing_trains))
-
-            train_validation_duration.labels(
-                route=route_label,
-                source=source,
-            ).observe(time.time() - start_time)
-
-            # Fix #3 & #4: Enhanced logging with stale data detection
-            # Log detailed info about validation results
-            missing_details = {}  # Initialize outside the if block
-
-            if result.missing_trains or result.extra_trains:
-                # Verify accessibility of missing trains (configurable limit)
-                max_to_verify = self.settings.validation_max_trains_to_verify
-                for train_id in list(result.missing_trains)[:max_to_verify]:
-                    details = await self.verify_train_details_accessible(train_id)
-                    missing_details[train_id] = details
-
-                # Log if we found discrepancies
-                log_method = logger.warning if result.missing_trains else logger.info
-
-                log_method(
-                    "validation_discrepancies_found",
-                    route=result.route,
-                    source=result.source,
-                    coverage_percent=result.coverage_percent,
-                    missing_count=len(result.missing_trains),
-                    missing_trains=sorted(result.missing_trains)[:10],  # Show first 10
-                    extra_count=len(result.extra_trains),
-                    extra_trains=sorted(result.extra_trains)[
-                        :10
-                    ],  # Show first 10 stale trains
-                    transit_train_count=len(transit_trains),
-                    api_train_count=len(api_trains),
-                    missing_train_sample_details=missing_details,
-                    timestamp=timestamp.isoformat(),
-                )
-
-                # Additional detailed log for debugging (only if debug level)
-                logger.debug(
-                    "validation_full_details",
-                    route=result.route,
-                    source=result.source,
-                    all_transit_trains=sorted(transit_trains),
-                    all_api_trains=sorted(api_trains),
-                    all_missing=sorted(result.missing_trains),
-                    all_extra=sorted(result.extra_trains),
-                )
-            else:
-                logger.info(
-                    "route_validation_passed",
-                    route=result.route,
-                    source=result.source,
-                    coverage_percent=result.coverage_percent,
-                    transit_train_count=len(transit_trains),
-                    api_train_count=len(api_trains),
-                    perfect_match=True,
-                )
-
-            results.append(result)
-
-            # Save to database for persistence
-            await self._save_validation_result(result, missing_details, db=db)
+        if errors and not results and failed_sources is None:
+            raise errors[0]
 
         return results
 
@@ -522,15 +589,29 @@ class TrainValidationService:
         """
         logger.info("starting_train_validation", routes=self.MONITORED_ROUTES)
 
-        all_results = []
+        all_results: list[ValidationResult] = []
         validation_status = "success"
+        source_attempted: dict[str, int] = {}
+        source_failed: dict[str, int] = {}
 
         for from_st, to_st, sources in self.MONITORED_ROUTES:
+            for source in sources:
+                source_attempted[source] = source_attempted.get(source, 0) + 1
+
+            route_failed_sources: list[str] = []
             try:
-                results = await self.validate_route(from_st, to_st, sources, db=db)
+                results = await self.validate_route(
+                    from_st,
+                    to_st,
+                    sources,
+                    db=db,
+                    failed_sources=route_failed_sources,
+                )
                 all_results.extend(results)
             except Exception as e:
                 validation_status = "failure"
+                for source in sources:
+                    source_failed[source] = source_failed.get(source, 0) + 1
                 logger.error(
                     "route_validation_failed",
                     from_station=from_st,
@@ -538,6 +619,11 @@ class TrainValidationService:
                     sources=sources,
                     error=repr(e),
                 )
+            else:
+                if route_failed_sources:
+                    validation_status = "failure"
+                    for source in route_failed_sources:
+                        source_failed[source] = source_failed.get(source, 0) + 1
 
         # Record overall validation run metric
         train_validation_runs.labels(status=validation_status).inc()
@@ -566,5 +652,19 @@ class TrainValidationService:
                 for r in all_results
             },
         )
+
+        # Propagate total source outages so run_with_freshness_check does not
+        # stamp last_successful_run when an upstream was unreachable across
+        # every monitored route (issue #1507 / #2129).
+        totally_failed_sources = sorted(
+            source
+            for source, attempted in source_attempted.items()
+            if attempted > 0 and source_failed.get(source, 0) >= attempted
+        )
+        if totally_failed_sources:
+            raise RuntimeError(
+                "Train validation failed for all monitored routes on source(s): "
+                + ", ".join(totally_failed_sources)
+            )
 
         return all_results

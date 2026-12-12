@@ -13,7 +13,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from trackrat.collectors.amtrak.client import AmtrakClient
+from trackrat.collectors.amtrak.client import AmtrakClient, AmtrakEmptyFeedError
 from trackrat.collectors.base import BaseJourneyCollector
 from trackrat.config.stations import AMTRAK_TO_INTERNAL_STATION_MAP, get_station_name
 from trackrat.db.engine import get_session, with_db_retry
@@ -24,6 +24,12 @@ from trackrat.utils.locks import with_train_lock
 from trackrat.utils.time import normalize_to_et, now_et
 
 logger = get_logger(__name__)
+
+# How far a stop's scheduled departure may drift between two sightings of the
+# same physical run for the prior-day fallback to treat them as one. The same
+# train number's next-day run is ~24h apart at every stop, so any value well
+# under that separates the two (issue #1919).
+PRIOR_DAY_SAME_RUN_TOLERANCE = timedelta(hours=1)
 
 
 def _generate_train_id(train_num: str) -> str:
@@ -159,6 +165,8 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             new_stop = JourneyStop(
                 journey_id=journey_id, station_code=station_code, **stop_data
             )
+            if new_stop.track and not new_stop.track_assigned_at:
+                new_stop.track_assigned_at = now_et()
             session.add(new_stop)
             return new_stop
 
@@ -193,7 +201,7 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             # Find the specific train by ID
             for train_list in all_trains.values():
                 for train in train_list:
-                    if train.trainID == train_id:
+                    if train.provider == "Amtrak" and train.trainID == train_id:
                         return train  # type: ignore[no-any-return]
 
         return None
@@ -256,12 +264,52 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
                 # duplicate D+1 row shadows the real one. Fall back to the
                 # immediately prior service day for the same train before
                 # creating, so a requeued expired row (or any mid-run
-                # overnight row) is reused, not orphaned. The is_completed
-                # guard avoids capturing a genuinely different prior-day run
-                # of the same daily train number: yesterday's run is
-                # completed by the time today's departs. Overnight service is
+                # overnight row) is reused, not orphaned. Overnight service is
                 # at most one calendar day behind the derived date, so a
                 # single-day back-window suffices.
+                #
+                # The row must also be the same physical run: it must already
+                # hold one of the feed's tracked stops at the same scheduled
+                # time. Any stop, not just the first surviving one: a
+                # pattern-generated SCHEDULED row keeps only the stations
+                # common to every sampled run, so it can lack that stop while
+                # sharing later ones. is_completed alone cannot tell yesterday's run
+                # apart, because a run that drops out of the feed is expired,
+                # never completed — so every daytime run was merged into the
+                # previous day's row, Sunday's runs never existed under a
+                # Sunday journey_date, and the pattern scheduler had no Sunday
+                # history to project from (issue #1919).
+                same_time_stops = []
+                for stop in train_data.stations:
+                    internal_code = AMTRAK_TO_INTERNAL_STATION_MAP.get(stop.code)
+                    if not internal_code:
+                        continue
+                    for column, raw_time in (
+                        (JourneyStop.scheduled_departure, stop.schDep),
+                        (JourneyStop.scheduled_arrival, stop.schArr),
+                    ):
+                        if not raw_time:
+                            continue
+                        feed_time = self._parse_amtrak_time(raw_time)
+                        if feed_time is None:
+                            continue
+                        same_time_stops.append(
+                            and_(
+                                JourneyStop.station_code == internal_code,
+                                column.between(
+                                    feed_time - PRIOR_DAY_SAME_RUN_TOLERANCE,
+                                    feed_time + PRIOR_DAY_SAME_RUN_TOLERANCE,
+                                ),
+                            )
+                        )
+                same_run_stop = (
+                    select(JourneyStop.id)
+                    .where(
+                        JourneyStop.journey_id == TrainJourney.id,
+                        or_(*same_time_stops),
+                    )
+                    .exists()
+                )
                 existing = await session.scalar(
                     select(TrainJourney)
                     .where(
@@ -271,6 +319,7 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
                             == journey_date - timedelta(days=1),
                             TrainJourney.data_source == "AMTRAK",
                             TrainJourney.is_completed.is_(False),
+                            same_run_stop,
                         )
                     )
                     .with_for_update(skip_locked=True)
@@ -631,19 +680,42 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
         )
 
         # Get the train data from Amtrak API
-        train_data = None
-        async with self.client:
-            # Get all trains (from cache if available)
-            all_trains = await self.client.get_all_trains()
+        try:
+            async with self.client:
+                # Get all trains (from cache if available)
+                all_trains = await self.client.get_all_trains()
+        except AmtrakEmptyFeedError as e:
+            logger.warning(
+                "amtrak_refresh_skipped_empty_feed",
+                train_id=journey.train_id,
+                train_num=train_num,
+                reason=str(e),
+            )
+            return
 
-            # Find train by train number (Amtrak uses train number not train ID)
-            for train_list in all_trains.values():
-                for train in train_list:
-                    if train.trainNum == train_num:
-                        train_data = train
-                        break
-                if train_data:
-                    break
+        # Filter to Amtrak-operated trains and guard against an empty or
+        # non-Amtrak-only snapshot (defense-in-depth if a caller bypasses
+        # AmtrakClient). Striking a journey on a zero-Amtrak snapshot would
+        # prematurely expire or complete active mid-run trains (#2127).
+        amtrak_trains = [
+            train
+            for train_list in all_trains.values()
+            for train in train_list
+            if train.provider == "Amtrak"
+        ]
+        if not amtrak_trains:
+            logger.warning(
+                "amtrak_refresh_skipped_empty_feed",
+                train_id=journey.train_id,
+                train_num=train_num,
+            )
+            return
+
+        # Find train by train number (Amtrak uses train number not train ID)
+        train_data = next(
+            (train for train in amtrak_trains if train.trainNum == train_num),
+            None,
+        )
 
         if not train_data:
             logger.warning(
@@ -827,7 +899,7 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
             pickup_only: bool = False
             dropoff_only: bool = False
 
-            stop_data = {
+            stop_data: dict[str, Any] = {
                 "station_name": station_name,
                 "stop_sequence": stop_sequence,
                 "scheduled_arrival": scheduled_arrival,
@@ -882,18 +954,8 @@ class AmtrakJourneyCollector(BaseJourneyCollector):
                     journey_id=journey.id,
                     journey_date=journey.journey_date,
                     station_code=internal_code,
-                    station_name=station_name,
-                    stop_sequence=stop_sequence,
-                    scheduled_arrival=scheduled_arrival,
-                    scheduled_departure=scheduled_departure,
-                    actual_arrival=actual_arrival,
-                    actual_departure=actual_departure,
-                    arrival_source="api_observed" if actual_arrival else None,
-                    has_departed_station=departed,
-                    raw_amtrak_status=amtrak_stop.status,
-                    track=track,
-                    pickup_only=pickup_only,
-                    dropoff_only=dropoff_only,
+                    track_assigned_at=now_et() if track else None,
+                    **stop_data,
                 )
                 session.add(new_stop)
                 tracked_stops.append(new_stop)

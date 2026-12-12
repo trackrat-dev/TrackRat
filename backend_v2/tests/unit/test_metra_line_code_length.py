@@ -114,8 +114,11 @@ def _create_metra_up_nw_journey() -> TrainJourney:
     journey.first_seen_at = now
     journey.update_count = 1
     journey.stops_count = 2
+    journey.car_count = None
+    journey.crowding = None
 
     from_stop = Mock(spec=JourneyStop)
+    from_stop.crowding_forecast = None
     from_stop.station_code = "HARVARD"
     from_stop.station_name = "Harvard"
     from_stop.stop_sequence = 1

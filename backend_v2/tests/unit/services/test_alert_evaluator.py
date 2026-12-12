@@ -24,6 +24,7 @@ from trackrat.models.database import (
     TrainJourney,
 )
 from trackrat.services.alert_evaluator import (
+    _ROUTES_BY_ID,
     COOLDOWN_MINUTES,
     DELAY_THRESHOLD_MINUTES,
     FREQUENCY_FIRST_SOURCES,
@@ -37,6 +38,7 @@ from trackrat.services.alert_evaluator import (
     _generate_digest_summary,
     _is_significantly_delayed,
     _is_within_time_window,
+    _resolve_digest_endpoints,
     evaluate_morning_digests,
     evaluate_route_alerts,
     prune_stale_device_registrations,
@@ -3193,3 +3195,167 @@ class TestPruneStaleDeviceRegistrations:
         ).scalar_one_or_none()
         print(f"  after race: registered={device is not None}")
         assert device is not None, "The returning device must end up registered"
+
+
+class _StubSummaryResult:
+    """Minimal summary response carrying a body string."""
+
+    headline = ""
+    body = "Trains running normally."
+
+
+class _RecordingSummaryService:
+    """Records `(from_station, to_station, data_source)` passed to get_route_summary."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str | None]] = []
+
+    async def get_route_summary(
+        self,
+        db: AsyncSession,
+        *,
+        from_station: str,
+        to_station: str,
+        data_source: str | None = None,
+    ) -> _StubSummaryResult:
+        self.calls.append((from_station, to_station, data_source))
+        return _StubSummaryResult()
+
+
+@pytest.mark.asyncio
+class TestDigestLineEndpointResolution:
+    """Regression tests for issue #2095 — SEPTA Metro reverse-direction
+    morning digests must query `reverse_stations` endpoints instead of mixing
+    an outbound `stations[-1]` with an inbound terminus.
+    """
+
+    async def test_septa_metro_disjoint_terminals_reverse_direction(self):
+        """A route with distinct outbound/inbound terminals passes
+        `(reverse_stations[0], reverse_stations[-1])` for the reverse direction.
+        """
+        route = Route(
+            id="septa-metro-test-disjoint",
+            name="Test Trolley",
+            data_source="SEPTA_METRO",
+            line_codes=frozenset({"T99"}),
+            stations=("SEPM_O0", "SEPM_O1", "SEPM_O2"),
+            reverse_stations=("SEPM_I0", "SEPM_I1", "SEPM_I2"),
+        )
+        summary_service = _RecordingSummaryService()
+
+        with patch.dict(_ROUTES_BY_ID, {route.id: route}):
+            body = await _generate_digest_summary(
+                None,  # type: ignore[arg-type]
+                summary_service,  # type: ignore[arg-type]
+                data_source="SEPTA_METRO",
+                line_id=route.id,
+                direction=route.reverse_stations[-1],
+                from_station_code=None,
+                to_station_code=None,
+                train_id=None,
+            )
+
+        assert body == "Trains running normally."
+        assert summary_service.calls == [("SEPM_I0", "SEPM_I2", "SEPTA_METRO")]
+        assert _resolve_digest_endpoints(route, route.stations[-1]) == (
+            "SEPM_O0",
+            "SEPM_O2",
+        )
+        assert _resolve_digest_endpoints(route, None) == ("SEPM_O0", "SEPM_O2")
+        print(f"  Verified disjoint terminals: {summary_service.calls}")
+
+    async def test_septa_metro_d1_shared_terminus_uses_reverse_stations(self):
+        """On SEPTA Metro D1, `SEPM15497` is both `stations[0]` and
+        `reverse_stations[-1]`, while the other end differs (`SEPM1947` vs
+        `SEPM1948`). Reverse digest must pass `('SEPM1948', 'SEPM15497')`,
+        not `('SEPM1947', 'SEPM15497')`."""
+        route = _ROUTES_BY_ID["septa-metro-d1"]
+        assert route.reverse_stations, "D1 must have reverse_stations"
+        assert route.stations[0] == route.reverse_stations[-1]
+        assert route.stations[-1] != route.reverse_stations[0]
+
+        summary_service = _RecordingSummaryService()
+        await _generate_digest_summary(
+            None,  # type: ignore[arg-type]
+            summary_service,  # type: ignore[arg-type]
+            data_source="SEPTA_METRO",
+            line_id=route.id,
+            direction=route.reverse_stations[-1],
+            from_station_code=None,
+            to_station_code=None,
+            train_id=None,
+        )
+        await _generate_digest_summary(
+            None,  # type: ignore[arg-type]
+            summary_service,  # type: ignore[arg-type]
+            data_source="SEPTA_METRO",
+            line_id=route.id,
+            direction=route.stations[-1],
+            from_station_code=None,
+            to_station_code=None,
+            train_id=None,
+        )
+
+        assert summary_service.calls == [
+            (route.reverse_stations[0], route.reverse_stations[-1], "SEPTA_METRO"),
+            (route.stations[0], route.stations[-1], "SEPTA_METRO"),
+        ]
+        print(f"  Verified D1 endpoints: {summary_service.calls}")
+
+    async def test_septa_metro_t2_reverse_handles_both_terminus_codes(self):
+        """On SEPTA Metro T2, `stations[0]` (`SEPM20932`) and
+        `reverse_stations[-1]` (`SEPM610`) differ. Both reverse-direction
+        codes must resolve to `(reverse_stations[0], reverse_stations[-1])`."""
+        route = _ROUTES_BY_ID["septa-metro-t2"]
+        assert route.reverse_stations, "T2 must have reverse_stations"
+        assert route.stations[0] != route.reverse_stations[-1]
+
+        summary_service = _RecordingSummaryService()
+        for direction in (
+            route.reverse_stations[-1],
+            route.stations[0],
+            route.stations[-1],
+        ):
+            await _generate_digest_summary(
+                None,  # type: ignore[arg-type]
+                summary_service,  # type: ignore[arg-type]
+                data_source="SEPTA_METRO",
+                line_id=route.id,
+                direction=direction,
+                from_station_code=None,
+                to_station_code=None,
+                train_id=None,
+            )
+
+        assert summary_service.calls == [
+            (route.reverse_stations[0], route.reverse_stations[-1], "SEPTA_METRO"),
+            (route.reverse_stations[0], route.reverse_stations[-1], "SEPTA_METRO"),
+            (route.stations[0], route.stations[-1], "SEPTA_METRO"),
+        ]
+        print(f"  Verified T2 endpoints: {summary_service.calls}")
+
+    async def test_single_sequence_route_endpoints(self):
+        """Single-sequence routes (no `reverse_stations`) resolve forward,
+        reverse, and unspecified directions to distinct endpoints."""
+        route = _ROUTES_BY_ID["njt-nec"]
+        assert route.reverse_stations == ()
+
+        summary_service = _RecordingSummaryService()
+        for direction in (route.stations[-1], route.stations[0], None):
+            await _generate_digest_summary(
+                None,  # type: ignore[arg-type]
+                summary_service,  # type: ignore[arg-type]
+                data_source="NJT",
+                line_id=route.id,
+                direction=direction,
+                from_station_code=None,
+                to_station_code=None,
+                train_id=None,
+            )
+
+        assert summary_service.calls == [
+            (route.stations[0], route.stations[-1], "NJT"),
+            (route.stations[-1], route.stations[0], "NJT"),
+            (route.stations[0], route.stations[-1], "NJT"),
+        ]
+        print(f"  Verified NJT NEC endpoints: {summary_service.calls}")

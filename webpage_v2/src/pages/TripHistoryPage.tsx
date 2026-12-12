@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { TripHistoryEntry } from '../types';
 import { storageService } from '../services/storage';
 import { formatTime } from '../utils/date';
+import { isSyntheticTrainId } from '../utils/formatting';
 
 export function TripHistoryPage() {
   const [history, setHistory] = useState<TripHistoryEntry[]>([]);
@@ -118,7 +119,8 @@ export function TripHistoryPage() {
                             {entry.departureName} → {entry.destinationName}
                           </div>
                           <div className="text-sm text-text-muted mt-1">
-                            {entry.lineName || 'Trip'}{entry.trainId ? ` • Train ${entry.trainId}` : ''}
+                            {entry.lineName || 'Trip'}
+                            {entry.trainId && !isSyntheticTrainId(entry.dataSource) ? ` • Train ${entry.trainId}` : ''}
                           </div>
                           <div className="text-sm text-text-muted mt-1">
                             {entry.scheduledDeparture ? formatTime(entry.scheduledDeparture) : 'Unknown time'}

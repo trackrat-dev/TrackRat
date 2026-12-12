@@ -51,6 +51,48 @@ describe('TrainCard', () => {
     expect(screen.getByText('Train TBD')).toBeInTheDocument();
   });
 
+  it('hides raw synthetic trip IDs on Subway, PATH, and SEPTA Metro', () => {
+    const { unmount } = renderCard(
+      makeTrain({
+        train_id: 'S6X-L0S2-6-1091-S01_055500_6..S02R',
+        data_source: 'SUBWAY',
+        line: { code: '6X', name: '6 Pelham Express', color: '#00933C' },
+        destination: 'Brooklyn Bridge-City Hall',
+      })
+    );
+    expect(screen.getByText('6 Pelham Express to Brooklyn Bridge-City Hall')).toBeInTheDocument();
+    expect(screen.queryByText(/S6X-L0S2/)).not.toBeInTheDocument();
+    // Line name is already in the title, so it shouldn't repeat as a subtitle.
+    expect(screen.queryByText('6 Pelham Express')).not.toBeInTheDocument();
+    unmount();
+
+    renderCard(
+      makeTrain({
+        train_id: '849102',
+        data_source: 'SEPTA_METRO',
+        observation_type: 'SCHEDULED',
+        line: { code: 'SEPTA-B1', name: 'Broad Street Line Local', color: '#F26100' },
+        destination: 'Fern Rock',
+      })
+    );
+    expect(screen.getByText('Broad Street Line Local to Fern Rock')).toBeInTheDocument();
+    expect(screen.queryByText(/849102/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Train TBD')).not.toBeInTheDocument();
+  });
+
+  it('keeps real public train numbers on SEPTA Regional Rail', () => {
+    renderCard(
+      makeTrain({
+        train_id: '512',
+        data_source: 'SEPTA_RR',
+        line: { code: 'PAO', name: 'Paoli/Thorndale Line', color: '#4F758B' },
+        destination: 'Thorndale',
+      })
+    );
+    expect(screen.getByText('Train 512')).toBeInTheDocument();
+    expect(screen.getByText('Paoli/Thorndale Line')).toBeInTheDocument();
+  });
+
   it('shows "On time" badge when no delay', () => {
     renderCard(makeTrain());
 
@@ -246,6 +288,34 @@ describe('TrainCard', () => {
       }));
 
       expect(screen.queryByText(/in \d+ min/)).not.toBeInTheDocument();
+    });
+  });
+
+  describe('crowding', () => {
+    const crowding = {
+      level: 'FEW_SEATS' as const,
+      quieter_section: 'rear' as const,
+      source: 'live' as const,
+      observed_at: '2025-01-15T13:58:00-05:00',
+      summary: 'Few seats left · more room in the back',
+    };
+
+    it('shows the car count and how full the train is', () => {
+      renderCard(makeTrain({ car_count: 6, crowding }));
+      expect(screen.getByText('6 cars · Few seats left · more room in the back')).toBeInTheDocument();
+    });
+
+    it('hides it for departed and cancelled trains', () => {
+      const { unmount } = renderCard(makeTrain({ car_count: 6, crowding }), { departed: true });
+      expect(screen.queryByText(/6 cars/)).not.toBeInTheDocument();
+      unmount();
+      renderCard(makeTrain({ car_count: 6, crowding, is_cancelled: true }));
+      expect(screen.queryByText(/6 cars/)).not.toBeInTheDocument();
+    });
+
+    it('shows nothing when neither is known', () => {
+      renderCard(makeTrain());
+      expect(screen.queryByText(/cars|seats/)).not.toBeInTheDocument();
     });
   });
 });

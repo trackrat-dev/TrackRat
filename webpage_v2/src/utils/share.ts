@@ -1,8 +1,22 @@
-import { buildTrainUrl } from './routes';
+import { formatTrainDisplayTitle, isSyntheticTrainId } from './formatting';
 
 /**
  * Share utilities using Web Share API with clipboard fallback
  */
+
+const DEFAULT_SHARE_ORIGIN = 'https://apiv2.trackrat.net';
+
+function getShareOrigin(): string {
+  const apiBase = import.meta.env.VITE_API_BASE_URL;
+  if (apiBase) {
+    try {
+      return new URL(apiBase).origin;
+    } catch {
+      // Relative or invalid URL — fall back to production share host.
+    }
+  }
+  return DEFAULT_SHARE_ORIGIN;
+}
 
 export interface ShareData {
   title: string;
@@ -64,7 +78,9 @@ async function copyToClipboard(text: string): Promise<void> {
 }
 
 /**
- * Build share data for a train
+ * Build share data for a train.
+ * Emits `/share/train/{train_id}` on the API host so unfurlers (iMessage, Slack, etc.)
+ * receive dynamic OG previews and iOS Universal Links route straight into the app.
  */
 export function buildTrainShareData(params: {
   trainId: string;
@@ -74,27 +90,41 @@ export function buildTrainShareData(params: {
   to?: string;
   journeyDate?: string;
   dataSource?: string;
+  lineName?: string;
+  observationType?: string;
 }): ShareData {
-  const { trainId, origin, destination, from, to, journeyDate, dataSource } = params;
-  const basePath = import.meta.env.BASE_URL || '/';
-  const normalizedBasePath = basePath === '/' ? '' : basePath.replace(/\/$/, '');
-  const routeUrl = buildTrainUrl({
+  const {
     trainId,
+    origin,
+    destination,
     from,
     to,
-    date: journeyDate,
+    journeyDate,
     dataSource,
-  });
-  const url = new URL(`${normalizedBasePath}${routeUrl}`, window.location.origin);
+    lineName,
+    observationType,
+  } = params;
+  const url = new URL(`/share/train/${encodeURIComponent(trainId)}`, getShareOrigin());
 
-  // Keep from/to in the query string for shared links so route context survives
-  // even when the canonical path already encodes both stations.
+  if (journeyDate) url.searchParams.set('date', journeyDate);
   if (from) url.searchParams.set('from', from);
   if (to) url.searchParams.set('to', to);
+  if (dataSource) url.searchParams.set('data_source', dataSource);
+
+  const displayTitle = formatTrainDisplayTitle({
+    trainId,
+    dataSource,
+    observationType,
+    lineName,
+    destination,
+  });
+  const textSubject = isSyntheticTrainId(dataSource)
+    ? lineName?.trim() || 'this train'
+    : displayTitle;
 
   return {
-    title: `Train ${trainId} - TrackRat`,
-    text: `Check out Train ${trainId} from ${origin} to ${destination} on TrackRat`,
+    title: `${displayTitle} - TrackRat`,
+    text: `Check out ${textSubject} from ${origin} to ${destination} on TrackRat`,
     url: url.toString(),
   };
 }

@@ -6,9 +6,12 @@ in-memory so these tests run fast and deterministically.
 
 import sys
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
+from itertools import pairwise
 
 import pytest
+
+from trackrat.config.route_topology import ALL_ROUTES
 
 # Add scripts dir so we can import the validation module
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts"))
@@ -1105,6 +1108,19 @@ class TestNormTrainNumber:
     def test_non_numeric_whitespace_stripped(self):
         assert _norm_train_number("  ab ") == "AB"
 
+    def test_preserves_trailing_letter_suffix(self):
+        """5309P and 5309 are distinct SEPTA RR runs (#2087)."""
+        assert _norm_train_number("5309P") == "5309P"
+        assert _norm_train_number("5309p") == "5309P"
+        assert _norm_train_number("MED5309P") == "5309P"
+        assert _norm_train_number("MED5309") == "5309"
+        assert _norm_train_number("MED5309P") != _norm_train_number("MED5309")
+
+    def test_strips_disambiguation_suffix(self):
+        """TrackRat's _HHMM collision suffix normalizes back to the train number (#2087)."""
+        assert _norm_train_number("MED5309_0928") == "5309"
+        assert _norm_train_number("MED5309P_0843") == "5309P"
+
 
 # --- Tests for compare_by_train_number (issue #1575) ---
 
@@ -1189,6 +1205,52 @@ class TestCompareByTrainNumber:
 
         assert len(result.matches) == 1
         assert len(result.tr_only) == 1  # the duplicate isn't silently dropped
+
+    def test_suffixed_5309p_does_not_pair_against_5309(self):
+        """Departed MED5309P at 08:51 must not pair against GT 5309 at 09:38 (#2087)."""
+        gt = [_gt(minutes_offset=50, train_id="5309")]
+        tr = [_tr(minutes_offset=3, train_id="MED5309P")]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert result.matches == []
+        assert [g.train_id for g in result.gt_only] == ["5309"]
+        assert [t.train_id for t in result.tr_only] == ["MED5309P"]
+
+    def test_same_number_pairs_closest_run_not_earlier_departed_run(self):
+        """With hide_departed=false, TR holds both departed 08:51 MED5309 and
+        upcoming 09:38 MED5309_0928; GT 5309 at 09:38 must pair with 09:38 (#2087)."""
+        gt = [_gt(minutes_offset=50, train_id="5309")]
+        tr = [
+            _tr(minutes_offset=3, train_id="MED5309"),
+            _tr(minutes_offset=50, train_id="MED5309_0928"),
+        ]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert len(result.matches) == 1
+        assert result.matches[0].tr.train_id == "MED5309_0928"
+        assert result.matches[0].delta_seconds == 0
+        assert result.matches[0].within_tolerance is True
+        assert [t.train_id for t in result.tr_only] == ["MED5309"]
+
+    def test_multiple_same_number_runs_pair_in_time_order(self):
+        gt = [
+            _gt(minutes_offset=10, train_id="5309"),
+            _gt(minutes_offset=57, train_id="5309"),
+        ]
+        tr = [
+            _tr(minutes_offset=58, train_id="MED5309_0928"),
+            _tr(minutes_offset=10, train_id="MED5309"),
+        ]
+        result = compare_by_train_number(gt, tr, "SEPR90406", tolerance_minutes=2.0)
+
+        assert len(result.matches) == 2
+        assert [(m.tr.train_id, m.delta_seconds) for m in result.matches] == [
+            ("MED5309", 0),
+            ("MED5309_0928", 60),
+        ]
+        assert all(m.within_tolerance for m in result.matches)
+        assert result.gt_only == []
+        assert result.tr_only == []
 
     def test_empty_gt(self):
         tr = [_tr(minutes_offset=10, train_id="8312")]
@@ -1608,6 +1670,219 @@ class TestProbeLineDeparturesLineCodeFilter:
         assert errors == []
 
 
+class TestProbeLineDeparturesObservedPreference:
+    """Real-time lines must not short-circuit on off-peak SCHEDULED rows (#2133).
+
+    Peak-direction subway express routes (6X, 7X, Z) are ordered Manhattan ->
+    outer borough, so the first probe ``(stations[-2], stations[-1])`` checks
+    the outbound PM-peak direction. During AM peak, outbound still returns
+    later-day ``SCHEDULED`` rows from the 26h GTFS merge, while the reverse
+    direction carries live ``OBSERVED`` trains.
+    """
+
+    STATIONS = ["S726", "S710", "S702", "S701"]
+
+    @staticmethod
+    def _patch_fetch(monkeypatch, segment_deps):
+        calls: list[tuple[str, str]] = []
+
+        def fake_fetch(client, base_url, origin, dest, source, lines=None):
+            calls.append((origin, dest))
+            return list(segment_deps.get((origin, dest), []))
+
+        monkeypatch.setattr(gtv, "fetch_trackrat_departures", fake_fetch)
+        return calls
+
+    def test_peak_direction_line_probes_reverse_for_observed(self, monkeypatch):
+        seg = {
+            ("S702", "S701"): [
+                _tr(train_id="pm_sched", line_code="7X", observation_type="SCHEDULED")
+            ],
+            ("S701", "S702"): [
+                _tr(train_id="am_live", line_code="7X", observation_type="OBSERVED")
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["am_live"]
+        assert direction == "S701->S702"
+        assert errors == []
+        assert calls == [("S702", "S701"), ("S701", "S702")]
+
+    def test_observed_on_later_candidate_beats_earlier_scheduled_only(
+        self, monkeypatch
+    ):
+        seg = {
+            ("S702", "S701"): [
+                _tr(train_id="pm_sched", line_code="7X", observation_type="SCHEDULED")
+            ],
+            ("S726", "S710"): [
+                _tr(train_id="inner_live", line_code="7X", observation_type="OBSERVED")
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["inner_live"]
+        assert direction == "S726->S710"
+        assert errors == []
+        assert calls == [("S702", "S701"), ("S701", "S702"), ("S726", "S710")]
+
+    def test_falls_back_to_first_scheduled_when_no_segment_is_observed(
+        self, monkeypatch
+    ):
+        seg = {
+            ("S702", "S701"): [
+                _tr(
+                    train_id="first_sched",
+                    line_code="7X",
+                    observation_type="SCHEDULED",
+                )
+            ],
+            ("S726", "S710"): [
+                _tr(
+                    train_id="later_sched",
+                    line_code="7X",
+                    observation_type="SCHEDULED",
+                )
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SUBWAY", self.STATIONS, frozenset({"7X"})
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["first_sched"]
+        assert direction == "S702->S701"
+        assert errors == []
+
+    def test_schedule_only_line_short_circuits_on_first_scheduled_response(
+        self, monkeypatch
+    ):
+        # SEPTA Metro Market-Frankford (SEPTA-L1) is schedule-only; probing
+        # additional segments looking for OBSERVED rows would waste HTTP calls.
+        line_codes = frozenset({"SEPTA-L1"})
+        assert not gtv.expects_real_time_departures("SEPTA_METRO", line_codes)
+        seg = {
+            ("S702", "S701"): [
+                _tr(
+                    train_id="l1_sched",
+                    line_code="SEPTA-L1",
+                    observation_type="SCHEDULED",
+                )
+            ],
+            ("S701", "S702"): [
+                _tr(
+                    train_id="l1_obs",
+                    line_code="SEPTA-L1",
+                    observation_type="OBSERVED",
+                )
+            ],
+        }
+        calls = self._patch_fetch(monkeypatch, seg)
+
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "SEPTA_METRO", self.STATIONS, line_codes
+        )
+
+        print(
+            f"calls={calls} direction={direction} "
+            f"deps={[(d.train_id, d.observation_type) for d in deps]}"
+        )
+        assert [d.train_id for d in deps] == ["l1_sched"]
+        assert direction == "S702->S701"
+        assert errors == []
+        assert calls == [("S702", "S701")]
+
+
+class TestCoverageProbeScope:
+    """``coverage_probe_scope`` must let the sweep see Port Jervis service (#1999).
+
+    Production departures tag every Port Jervis train ``MA`` or ``BE`` (e.g.
+    2026-11-28 HB->PO: ``79 BE``, ``0081 MA``); ``PJ`` never appears, so probing
+    with the topology's ``lines=PJ`` reported the line permanently empty.
+    """
+
+    @staticmethod
+    def _njt_route(route_id):
+        routes = {r.id: r for r in gtv.get_routes_for_data_source("NJT")}
+        assert route_id in routes, f"{route_id} missing from NJT topology"
+        return routes[route_id]
+
+    def test_port_jervis_probes_suffern_west_with_main_and_bergen_codes(self):
+        route = self._njt_route("njt-port-jervis")
+        stations, codes = gtv.coverage_probe_scope(route)
+        print(f"probe stations={stations} codes={sorted(codes)}")
+        assert stations == ["SF", "XG", "TC", "RM", "CW", "CB", "MD", "OS", "PO"]
+        assert codes == frozenset({"PJ", "MA", "BE"})
+
+    @pytest.mark.parametrize("route_id", sorted(gtv.COVERAGE_PROBE_SCOPES))
+    def test_scoped_probe_segments_are_exclusive_to_the_route(self, route_id):
+        # The widened codes belong to sibling lines, so a probed segment that a
+        # sibling also serves would let a live sibling mask a dark line.
+        route = next((r for r in ALL_ROUTES if r.id == route_id), None)
+        assert route, f"{route_id} missing from route_topology"
+        routes = gtv.get_routes_for_data_source(route.data_source)
+        stations, _codes = gtv.coverage_probe_scope(route)
+        shared = [
+            (a, b, other.id)
+            for a, b in pairwise(stations)
+            for other in routes
+            if other.id != route_id and other.contains_segment(a, b)
+        ]
+        print(f"{route_id} probe stations={stations} shared segments={shared}")
+        assert shared == []
+
+    def test_unscoped_route_is_unchanged(self):
+        route = self._njt_route("njt-main")
+        stations, codes = gtv.coverage_probe_scope(route)
+        assert stations == list(route.stations)
+        assert codes == route.line_codes
+
+    def test_sweep_finds_running_port_jervis_line(self, monkeypatch):
+        # Production-shaped board: OS->PO carries Bergen-coded train 79 and the
+        # trunk carries Main Line trains. The scoped probe must find 79 and never
+        # look at the shared trunk.
+        calls: list[tuple[str, str, frozenset | None]] = []
+
+        def fake_fetch(client, base_url, origin, dest, source, lines=None):
+            calls.append((origin, dest, lines))
+            if (origin, dest) == ("OS", "PO"):
+                return [_tr(train_id="79", dest="PO", line_code="BE")]
+            return [_tr(train_id="main", line_code="MA")]
+
+        monkeypatch.setattr(gtv, "fetch_trackrat_departures", fake_fetch)
+        stations, codes = gtv.coverage_probe_scope(self._njt_route("njt-port-jervis"))
+        deps, direction, errors = gtv._probe_line_departures(
+            None, "http://x", "NJT", stations, codes
+        )
+        print(f"calls={calls} direction={direction} deps={[d.train_id for d in deps]}")
+        assert [d.train_id for d in deps] == ["79"]
+        assert direction == "OS->PO"
+        assert errors == []
+        assert calls == [("OS", "PO", codes)]
+
+
 class _RecordingClient:
     """httpx.Client stand-in that records the params of each GET."""
 
@@ -1973,3 +2248,117 @@ class TestAmtrakGroundTruthProvider:
         ids = sorted({a.train_id for a in arrivals})
         print(f"ground-truth train ids: {ids}")
         assert ids == ["A63"], f"VIA v45 must be excluded, got {ids}"
+
+
+class TestGtfsrtDuplicateStopUpdates:
+    """A repeated stop_time_update must not become a second GT row (issue #1994).
+
+    The 7 train's ``050700_7..N`` at S726 appeared twice in the Subway feed on
+    five daily reports. Each copy became a ground-truth row; one paired with
+    TrackRat's same trip at Δ0s and the other was reported missing. These
+    tests drive the real ``_fetch_gtfsrt_ground_truth`` with the real Subway
+    model and train-id generator; only the feed client is replaced, since the
+    live MTA feed cannot be made to repeat a trip on demand.
+    """
+
+    TRIP_ID = "050700_7..N"
+
+    @staticmethod
+    def _arrival(trip_id: str, station: str, minutes: int):
+        from trackrat.collectors.subway.client import SubwayArrival
+
+        when = datetime.now(UTC) + timedelta(minutes=minutes)
+        return SubwayArrival(
+            station_code=station,
+            gtfs_stop_id=f"{station[1:]}N",
+            trip_id=trip_id,
+            route_id="7",
+            direction_id=1,
+            headsign="Flushing-Main St",
+            arrival_time=when,
+            departure_time=when,
+            delay_seconds=0,
+            track=None,
+            nyct_train_id=None,
+            is_assigned=True,
+        )
+
+    def _fetch(self, feed: list):
+        from trackrat.collectors.subway.collector import (
+            _generate_train_id as subway_train_id,
+        )
+
+        class FeedClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get_all_arrivals(self):
+                return feed, {"7"}
+
+        rows = gtv._fetch_gtfsrt_ground_truth(
+            FeedClient, lambda arr: subway_train_id(arr.trip_id, arr.route_id)
+        )
+        for row in rows:
+            print(
+                f"GT row: {row.train_id} {row.station_code} -> {row.destination_code}"
+            )
+        return rows
+
+    def test_repeated_stop_update_yields_one_row(self):
+        feed = [
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival(self.TRIP_ID, "S701", 50),
+        ]
+        rows = self._fetch(feed)
+        at_s726 = [r for r in rows if r.station_code == "S726"]
+        assert len(at_s726) == 1, f"expected one S726 row, got {len(at_s726)}"
+        assert at_s726[0].destination_code == "S701"
+
+    def test_deduplicated_row_pairs_and_nothing_is_left_missing(self):
+        """The reported symptom, end to end: no unpaired GT row remains."""
+        feed = [
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival(self.TRIP_ID, "S701", 50),
+        ]
+        gt = [r for r in self._fetch(feed) if r.station_code == "S726"]
+        tr = [
+            TrackRatDeparture(
+                train_id=gt[0].train_id,
+                destination_code="S701",
+                destination_name="Flushing-Main St",
+                departure_time=gt[0].expected_time,
+                line_code="7",
+                line_color="#B933AD",
+                observation_type="OBSERVED",
+            )
+        ]
+        pairs = pair_by_train_id(gt, tr, 120)
+        print(f"pairs={pairs}")
+        assert pairs == {0: 0}
+        assert len(pairs) == len(gt), "every GT row must pair; none reported missing"
+
+    def test_same_trip_at_different_stations_is_kept(self):
+        """Dedup keys on (trip, station), so a trip's other stops survive."""
+        feed = [
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival(self.TRIP_ID, "S725", 12),
+            self._arrival(self.TRIP_ID, "S701", 50),
+        ]
+        stations = sorted(r.station_code for r in self._fetch(feed))
+        assert stations == ["S701", "S725", "S726"]
+
+    def test_distinct_trips_at_one_station_are_kept(self):
+        feed = [
+            self._arrival(self.TRIP_ID, "S726", 10),
+            self._arrival("051200_7..N", "S726", 15),
+            self._arrival(self.TRIP_ID, "S701", 50),
+            self._arrival("051200_7..N", "S701", 55),
+        ]
+        at_s726 = [r for r in self._fetch(feed) if r.station_code == "S726"]
+        assert len(at_s726) == 2
+        assert len({r.train_id for r in at_s726}) == 2

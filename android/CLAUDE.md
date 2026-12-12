@@ -61,7 +61,7 @@ android/app/src/main/java/com/trackrat/android/
 │   └── Stations.kt             # Station coordinates (distinct from data/models/Stations.kt)
 ├── di/                         # Hilt DI modules
 ├── navigation/                 # TrackRatDestinations, Navigator
-├── services/                   # TrainTrackingService, RatSense, Notifications, TrackingStateRepository, TrainUpdateReceiver
+├── services/                   # TrainTrackingService, RatSense, Notifications, TrackingStateRepository
 ├── ui/
 │   ├── advanced/               # Advanced config screen
 │   ├── components/             # Reusable UI (BottomSheet, Loading, etc.)
@@ -120,7 +120,7 @@ All times are Eastern Time (handled by `ZonedDateTimeAdapter`).
 
 ### Ongoing Notifications
 - `TrainTrackingService`: Foreground service
-- 30-second updates via AlarmManager
+- 30-second coroutine polling loop
 - Custom notification layouts
 - Auto-stop on arrival
 

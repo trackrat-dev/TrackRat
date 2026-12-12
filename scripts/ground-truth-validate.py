@@ -25,7 +25,10 @@ from trackrat.collectors.path.collector import (  # noqa: E402
     _get_destination_station_from_headsign,
 )
 from trackrat.collectors.path.ridepath_client import RIDEPATH_API_URL  # noqa: E402
-from trackrat.config.route_topology import get_routes_for_data_source  # noqa: E402
+from trackrat.config.route_topology import (  # noqa: E402
+    Route,
+    get_routes_for_data_source,
+)
 from trackrat.config.stations import (  # noqa: E402
     DISCOVERY_STATIONS,
     AMTRAK_TO_INTERNAL_STATION_MAP,
@@ -495,15 +498,36 @@ def fetch_amtrak_ground_truth() -> list[GroundTruthArrival]:
 # --- Fetch ground truth from GTFS-RT (LIRR / Metro-North) ---
 
 
+def dedupe_trip_stop_arrivals(arrivals: list) -> list:
+    """Keep the first arrival per (trip_id, station_code), preserving order.
+
+    GTFS-RT feeds occasionally repeat a trip's stop_time_update (the 7 train's
+    ``050700_7..N`` at S726 did so in five daily reports). Each copy became its
+    own ground-truth row, ``pair_by_train_id`` matched only one of them, and
+    the other was reported as a missing train with a same-trip TrackRat match
+    at Δ0s (issue #1994). One trip departs a station once, so later copies
+    carry no information.
+    """
+    seen: set[tuple[str, str]] = set()
+    unique = []
+    for arr in arrivals:
+        key = (arr.trip_id, arr.station_code)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(arr)
+    return unique
+
+
 def _fetch_gtfsrt_ground_truth(
     client_class: type,
-    generate_train_id: Callable[[str, str], str] | None = None,
+    generate_train_id: Callable[[Any], str] | None = None,
 ) -> list[GroundTruthArrival]:
     """Fetch ground truth departures from a GTFS-RT feed (shared by LIRR, MNR, Subway).
 
     Args:
         client_class: The GTFS-RT client class (LIRRClient, MNRClient, SubwayClient).
-        generate_train_id: Optional function (trip_id, route_id) -> train_id,
+        generate_train_id: Optional function (client arrival) -> train_id,
             enabling strong-signal matching against TrackRat.
     """
     arrivals: list[GroundTruthArrival] = []
@@ -516,6 +540,8 @@ def _fetch_gtfsrt_ground_truth(
         # SubwayClient returns (arrivals, succeeded_feeds) tuple
         if isinstance(all_arrivals, tuple):
             all_arrivals = all_arrivals[0]
+
+        all_arrivals = dedupe_trip_stop_arrivals(all_arrivals)
 
         # Group by trip_id to find destination (last stop)
         trips: dict[str, list] = {}
@@ -541,12 +567,11 @@ def _fetch_gtfsrt_ground_truth(
             now = datetime.now(timezone.utc)
             minutes_away = max(0, int((expected_time - now).total_seconds() / 60))
 
-            # Derive train_id from trip_id (+ route_id) using collector's logic
+            # Derive train_id from the arrival using the collector's logic
             train_id = ""
             if generate_train_id:
                 try:
-                    route_id = getattr(arr, "route_id", "")
-                    train_id = generate_train_id(arr.trip_id, route_id)
+                    train_id = generate_train_id(arr)
                 except Exception as exc:
                     # Falling back to an empty train_id is right — a bad ID is
                     # worse than none, since pair_by_train_id would mispair on
@@ -605,7 +630,7 @@ def fetch_lirr_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.lirr.collector import _generate_train_id as lirr_train_id
 
     return _fetch_gtfsrt_ground_truth(
-        LIRRClient, generate_train_id=lambda tid, rid: lirr_train_id(tid)
+        LIRRClient, generate_train_id=lambda arr: lirr_train_id(arr.trip_id)
     )
 
 
@@ -615,7 +640,7 @@ def fetch_mnr_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.mnr.collector import _generate_train_id as mnr_train_id
 
     return _fetch_gtfsrt_ground_truth(
-        MNRClient, generate_train_id=lambda tid, rid: mnr_train_id(tid)
+        MNRClient, generate_train_id=lambda arr: mnr_train_id(arr.train_number)
     )
 
 
@@ -624,7 +649,10 @@ def fetch_subway_ground_truth() -> list[GroundTruthArrival]:
     from trackrat.collectors.subway.client import SubwayClient
     from trackrat.collectors.subway.collector import _generate_train_id as subway_train_id
 
-    return _fetch_gtfsrt_ground_truth(SubwayClient, generate_train_id=subway_train_id)
+    return _fetch_gtfsrt_ground_truth(
+        SubwayClient,
+        generate_train_id=lambda arr: subway_train_id(arr.trip_id, arr.route_id),
+    )
 
 
 # --- Fetch TrackRat departures ---
@@ -1172,15 +1200,73 @@ def _norm_train_number(train_id: str) -> str:
     SEPTA's Arrivals API and TrackRat both identify SEPTA Regional Rail trains by
     the GTFS ``trip_short_name``, but the line prefix is inconsistent between them
     (TrackRat keeps ``CHW8312`` from the trip_id; SEPTA's board may report the
-    bare ``8312`` or a differently-prefixed ``WTR8360``). SEPTA RR train numbers
-    are unique per service day, so the digit sequence identifies the train
-    regardless of prefix. Falls back to the uppercased string when there are no
-    digits so non-numeric ids still compare sanely.
+    bare ``8312`` or a differently-prefixed ``WTR8360``). Strip only the leading
+    route prefix (and any TrackRat ``_HHMM`` disambiguation suffix) so trailing
+    letter suffixes like ``5309P`` stay distinct from ``5309`` (#2087). Falls back
+    to the uppercased string when there are no digits.
     """
-    if not train_id:
+    cleaned = train_id.strip().upper()
+    if not cleaned:
         return ""
-    digits = "".join(ch for ch in train_id if ch.isdigit())
-    return digits or train_id.strip().upper()
+    base = cleaned.split("_", 1)[0] or cleaned
+    stripped = re.sub(r"^[A-Z-]+", "", base)
+    return stripped if any(ch.isdigit() for ch in stripped) else cleaned
+
+
+def _pair_train_number_group(
+    gt_group: list[GroundTruthArrival],
+    tr_group: list[TrackRatDeparture],
+) -> tuple[
+    list[tuple[GroundTruthArrival, TrackRatDeparture]],
+    list[GroundTruthArrival],
+    list[TrackRatDeparture],
+]:
+    """Pair same-number GT and TR runs in time order minimizing total |delta|.
+
+    Maximizes match count (``min(len(gt_group), len(tr_group))``) first and
+    minimizes total absolute time difference second. Unlike ``pair_by_train_id``,
+    pairs beyond tolerance are still returned so ``compare_by_train_number``
+    surfaces genuine time drift as ``within_tolerance=False`` (FAIL).
+    """
+    gt_sorted = sorted(gt_group, key=lambda g: g.expected_time)
+    tr_sorted = sorted(tr_group, key=lambda t: t.departure_time)
+    m, n = len(gt_sorted), len(tr_sorted)
+
+    def better(left: IdPairing, right: IdPairing) -> IdPairing:
+        if left[0] != right[0]:
+            return left if left[0] > right[0] else right
+        if left[1] != right[1]:
+            return left if left[1] < right[1] else right
+        return left if left[2] < right[2] else right
+
+    dp: list[list[IdPairing]] = [
+        [(0, 0, ()) for _ in range(n + 1)] for _ in range(m + 1)
+    ]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            best = better(dp[i - 1][j], dp[i][j - 1])
+            delta = abs(
+                int(
+                    (
+                        tr_sorted[j - 1].departure_time - gt_sorted[i - 1].expected_time
+                    ).total_seconds()
+                )
+            )
+            prev = dp[i - 1][j - 1]
+            cand: IdPairing = (
+                prev[0] + 1,
+                prev[1] + delta,
+                prev[2] + ((i - 1, j - 1),),
+            )
+            dp[i][j] = better(best, cand)
+
+    chosen = dp[m][n][2]
+    matched_gt = {i for i, _ in chosen}
+    matched_tr = {j for _, j in chosen}
+    pairs = [(gt_sorted[i], tr_sorted[j]) for i, j in chosen]
+    gt_left = [g for i, g in enumerate(gt_sorted) if i not in matched_gt]
+    tr_left = [t for j, t in enumerate(tr_sorted) if j not in matched_tr]
+    return pairs, gt_left, tr_left
 
 
 def compare_by_train_number(
@@ -1199,6 +1285,11 @@ def compare_by_train_number(
     the train number guarantees overlap whenever both sources see the same
     physical train.
 
+    When multiple runs share a normalized number (e.g. a departed earlier run
+    alongside an upcoming run under ``hide_departed=false``, #2087), runs within
+    each key are paired in time order to minimize total time delta rather than
+    blindly letting the first TrackRat row win.
+
     A GT and TR entry sharing a normalized train number form a match, with
     ``delta_seconds`` = TR departure minus GT expected time (signed) and
     ``within_tolerance`` set from ``tolerance_minutes``. GT trains with no
@@ -1208,25 +1299,32 @@ def compare_by_train_number(
     """
     result = TrainNumberComparison(station=station)
 
-    # Index TrackRat departures by normalized train number. First occurrence
-    # wins; any extras (duplicate numbers, or entries with no number) are
-    # surfaced as tr_only so nothing is silently dropped.
-    tr_by_number: dict[str, TrackRatDeparture] = {}
-    tr_leftover: list[TrackRatDeparture] = []
+    gt_by_number: dict[str, list[GroundTruthArrival]] = {}
+    for gt in gt_arrivals:
+        key = _norm_train_number(gt.train_id)
+        if key:
+            gt_by_number.setdefault(key, []).append(gt)
+        else:
+            result.gt_only.append(gt)
+
+    tr_by_number: dict[str, list[TrackRatDeparture]] = {}
     for tr in tr_departures:
         key = _norm_train_number(tr.train_id)
-        if key and key not in tr_by_number:
-            tr_by_number[key] = tr
+        if key:
+            tr_by_number.setdefault(key, []).append(tr)
         else:
-            tr_leftover.append(tr)
+            result.tr_only.append(tr)
 
     tolerance_secs = tolerance_minutes * 60
     matched_keys: set[str] = set()
-    for gt in gt_arrivals:
-        key = _norm_train_number(gt.train_id)
-        tr = tr_by_number.get(key) if key else None
-        if tr is not None and key not in matched_keys:
-            matched_keys.add(key)
+    for key, gt_group in gt_by_number.items():
+        tr_group = tr_by_number.get(key)
+        if not tr_group:
+            result.gt_only.extend(gt_group)
+            continue
+        matched_keys.add(key)
+        pairs, gt_left, tr_left = _pair_train_number_group(gt_group, tr_group)
+        for gt, tr in pairs:
             delta = int((tr.departure_time - gt.expected_time).total_seconds())
             result.matches.append(
                 TrainNumberMatch(
@@ -1236,13 +1334,12 @@ def compare_by_train_number(
                     within_tolerance=abs(delta) <= tolerance_secs,
                 )
             )
-        else:
-            result.gt_only.append(gt)
+        result.gt_only.extend(gt_left)
+        result.tr_only.extend(tr_left)
 
-    for key, tr in tr_by_number.items():
+    for key, tr_group in tr_by_number.items():
         if key not in matched_keys:
-            result.tr_only.append(tr)
-    result.tr_only.extend(tr_leftover)
+            result.tr_only.extend(tr_group)
 
     return result
 
@@ -2268,6 +2365,34 @@ def scoped_line_violations(
     return sorted({(d.line_code or BLANK_LINE_CODE) for d in departures} - line_codes)
 
 
+# Routes whose departures never carry the topology's own ``line_codes``, mapped to
+# (first station of the stretch only this route serves, codes its trains carry).
+# NJT real time and GTFS both tag Port Jervis trains with their Hoboken routing,
+# Main (``MA``) or Bergen County (``BE``); ``PJ`` reaches only service alerts, so
+# a ``lines=PJ`` probe reports a running line as permanently empty (#1999). Main
+# and Bergen also run the HB..SF trunk, so the probe is confined to Suffern and
+# west, where every MA/BE train is a Port Jervis train.
+COVERAGE_PROBE_SCOPES: dict[str, tuple[str, frozenset[str]]] = {
+    "njt-port-jervis": ("SF", frozenset({"MA", "BE"})),
+}
+
+
+def coverage_probe_scope(route: Route) -> tuple[list[str], frozenset[str]]:
+    """Return the (stations, line_codes) the coverage sweep probes for ``route``.
+
+    Unchanged for every route except those in ``COVERAGE_PROBE_SCOPES``, which are
+    cut to their exclusive stretch and widened by the codes their trains actually
+    carry (the topology's own codes are kept, so a later canonicalization to them
+    still counts).
+    """
+    stations = list(route.stations)
+    scope = COVERAGE_PROBE_SCOPES.get(route.id)
+    if scope is None:
+        return stations, route.line_codes
+    first_station, departure_codes = scope
+    return stations[stations.index(first_station) :], route.line_codes | departure_codes
+
+
 def _probe_line_departures(
     client: httpx.Client,
     base_url: str,
@@ -2282,9 +2407,17 @@ def _probe_line_departures(
     branches that run through Center City), reporting a running line as empty.
     Instead probe a few *adjacent* segments — approaching the inner terminal
     first (usually busiest), then leaving the outer terminal, then a midpoint,
-    then the full route — in both directions, and return the first non-empty
-    result. Adjacent stations always share a direct route, so any train on the
-    line traversing that segment is surfaced.
+    then the full route — in both directions. Adjacent stations always share a
+    direct route, so any train on the line traversing that segment is surfaced.
+
+    For lines expected to carry real-time departures, a ``SCHEDULED``-only
+    response (zero ``OBSERVED``) is saved as a fallback rather than returned
+    immediately, and probing continues across the reverse direction and
+    remaining candidates. Peak-direction lines (e.g. Subway 6X/7X/Z, whose
+    stations are ordered Manhattan -> outer borough) return later-day
+    ``SCHEDULED`` rows on their off-peak direction while running live
+    ``OBSERVED`` trains in the opposite direction (#2133). Schedule-only lines
+    still return on the first non-empty response.
 
     A shared segment carries *sibling* lines too (e.g. NJT Bergen County's
     busiest segment MZ->SF is also on the Main Line), so the request is scoped
@@ -2314,6 +2447,8 @@ def _probe_line_departures(
         if a != b and (a, b) not in candidates:
             candidates.append((a, b))
 
+    expects_live = expects_real_time_departures(source, line_codes)
+    fallback: tuple[list[TrackRatDeparture], str] | None = None
     contract_errors: list[str] = []
     for a, b in candidates:
         for origin, dest in [(a, b), (b, a)]:
@@ -2337,7 +2472,14 @@ def _probe_line_departures(
                     contract_errors.append(f"{source}: {segment} ({detail})")
                 deps = [d for d in deps if d.line_code in line_codes]
             if deps:
-                return deps, segment, contract_errors
+                if not expects_live or any(
+                    d.observation_type == "OBSERVED" for d in deps
+                ):
+                    return deps, segment, contract_errors
+                if fallback is None:
+                    fallback = (deps, segment)
+    if fallback is not None:
+        return fallback[0], fallback[1], contract_errors
     return [], f"{stations[0]}<->{stations[-1]}", contract_errors
 
 
@@ -2422,12 +2564,12 @@ def run_line_coverage(
             live_expected_lines = 0
             live_observed_total = 0
             for route in routes:
-                stations = list(route.stations)
+                stations, line_codes = coverage_probe_scope(route)
                 if len(stations) < 2:
                     continue
                 lines_checked += 1
                 deps, direction, probe_errors = _probe_line_departures(
-                    client, base_url, source, stations, route.line_codes
+                    client, base_url, source, stations, line_codes
                 )
                 contract_failures.extend(probe_errors)
                 label = f"{route.name} [{route.id}] ({direction})"
@@ -2436,7 +2578,7 @@ def run_line_coverage(
                     obs = sum(1 for d in deps if d.observation_type == "OBSERVED")
                     sched = sum(1 for d in deps if d.observation_type == "SCHEDULED")
                     expects_live = expects_real_time_departures(
-                        source, route.line_codes
+                        source, line_codes
                     )
                     if expects_live:
                         live_expected_lines += 1

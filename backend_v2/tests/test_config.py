@@ -17,7 +17,7 @@ def test_settings_database_url_normalization():
         database_url="postgresql://user:pass@localhost/db", njt_api_token="token"
     )
     assert settings.database_url == "postgresql+asyncpg://user:pass@localhost/db"
-    assert settings.database_url_sync == "postgresql://user:pass@localhost/db"
+    assert settings.database_url_sync == "postgresql+psycopg2://user:pass@localhost/db"
 
 
 def test_settings_missing_required_fields():
