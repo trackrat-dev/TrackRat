@@ -1903,6 +1903,113 @@ class TestPathCutoffTime:
         expected = current_time + timedelta(minutes=32)
         assert abs((cutoff - expected).total_seconds()) < 1
 
+    async def test_far_future_observed_row_does_not_suppress_timetable(
+        self, db_session: AsyncSession
+    ):
+        """A fresh OBSERVED row hours ahead must not set the cutoff (#2174).
+
+        Production had PATH_PWC_newark_1797051300 scheduled for 23:55 while
+        the board was read at ~20:10. The collector refreshes every active
+        journey's ``last_updated_at`` each cycle, so the row passed the
+        freshness check and hid every timetable train up to 23:57. A row
+        beyond PATH_REALTIME_HORIZON is ignored, so with nothing else observed
+        the board falls back to the full timetable.
+        """
+        service = DepartureService()
+        current_time = now_et()
+        today = current_time.date()
+
+        ghost = TrainJourney(
+            train_id="PATH_PWC_newark_far_future",
+            journey_date=today,
+            data_source="PATH",
+            observation_type="OBSERVED",
+            line_code="NWK-WTC",
+            destination="Newark",
+            origin_station_code="PWC",
+            terminal_station_code="PNK",
+            scheduled_departure=current_time + timedelta(hours=3, minutes=45),
+            first_seen_at=current_time - timedelta(minutes=60),
+            last_updated_at=current_time - timedelta(minutes=1),
+            update_count=116,
+        )
+        ghost.stops = [
+            JourneyStop(
+                station_code="PWC",
+                station_name="World Trade Center",
+                scheduled_departure=current_time + timedelta(hours=3, minutes=45),
+                stop_sequence=0,
+                has_departed_station=False,
+            )
+        ]
+        db_session.add(ghost)
+        await db_session.commit()
+
+        cutoff = await service._get_path_cutoff_time(
+            db_session, "PWC", current_time, today
+        )
+
+        print(f"current_time={current_time} cutoff={cutoff}")
+        assert abs((cutoff - current_time).total_seconds()) < 1, (
+            f"Far-future row set cutoff to {cutoff}; expected {current_time} "
+            "so the timetable is served"
+        )
+
+    async def test_far_future_row_does_not_extend_cutoff_past_live_coverage(
+        self, db_session: AsyncSession
+    ):
+        """A far-future row alongside real coverage leaves the cutoff at the real one.
+
+        Live trains 10 and 55 minutes out (within PATH_REALTIME_HORIZON) still
+        suppress their duplicate timetable rows; a third row 2h out is ignored
+        rather than pushing the cutoff to 2h and hiding everything between.
+        """
+        service = DepartureService()
+        current_time = now_et()
+        today = current_time.date()
+
+        for suffix, offset in (
+            ("live_10", timedelta(minutes=10)),
+            ("live_55", timedelta(minutes=55)),
+            ("ghost_120", timedelta(minutes=120)),
+        ):
+            journey = TrainJourney(
+                train_id=f"PATH_PWC_hoboken_{suffix}",
+                journey_date=today,
+                data_source="PATH",
+                observation_type="OBSERVED",
+                line_code="HOB-WTC",
+                destination="Hoboken",
+                origin_station_code="PWC",
+                terminal_station_code="PHO",
+                scheduled_departure=current_time + offset,
+                first_seen_at=current_time - timedelta(minutes=20),
+                last_updated_at=current_time - timedelta(minutes=1),
+                update_count=5,
+            )
+            journey.stops = [
+                JourneyStop(
+                    station_code="PWC",
+                    station_name="World Trade Center",
+                    scheduled_departure=current_time + offset,
+                    stop_sequence=0,
+                    has_departed_station=False,
+                )
+            ]
+            db_session.add(journey)
+        await db_session.commit()
+
+        cutoff = await service._get_path_cutoff_time(
+            db_session, "PWC", current_time, today
+        )
+
+        expected = current_time + timedelta(minutes=57)
+        print(f"current_time={current_time} cutoff={cutoff} expected={expected}")
+        assert abs((cutoff - expected).total_seconds()) < 1, (
+            f"Cutoff {cutoff} should be the +55 live train + 2 min buffer "
+            f"({expected}); the +120 row must be ignored"
+        )
+
     async def test_stale_row_does_not_set_horizon_for_fresh_station(
         self, db_session: AsyncSession
     ):
