@@ -159,6 +159,13 @@ PATH_OBSERVED_CUTOFF_BUFFER = timedelta(minutes=2)
 # stalled and the board degrades to schedule-only.
 PATH_REALTIME_STALE_AFTER = timedelta(minutes=10)
 
+# How far past now an observed PATH stop may be and still set the timetable
+# cutoff (issue #2174). RidePATH lists trains about 40 minutes out, so a real
+# observed stop lies within that plus a margin. Without a bound, one OBSERVED
+# row hours ahead (still "fresh", because the collector touches every active
+# journey each cycle) suppressed every timetable row up to its departure.
+PATH_REALTIME_HORIZON = timedelta(minutes=60)
+
 # How stale a subway line's newest collection may be before the line stops
 # counting as live for ``_drop_subway_phantoms``. Same 4-minute collector
 # cadence, and so the same margin, as PATH_REALTIME_STALE_AFTER.
@@ -1715,6 +1722,11 @@ class DepartureService:
         newest collection is older than ``PATH_REALTIME_STALE_AFTER``,
         ``current_time`` is returned so the board degrades to the full
         timetable rather than to an empty list.
+
+        Observed stops more than ``PATH_REALTIME_HORIZON`` past
+        ``current_time`` are ignored: no RidePATH listing reaches that far, so
+        such a row cannot be real-time coverage and must not hide the timetable
+        in front of it (#2174).
         """
         # Latest scheduled departure among observed PATH trains at this
         # station whose own collection is still fresh. Freshness is applied
@@ -1758,6 +1770,7 @@ class DepartureService:
                 TrainJourney.last_updated_at >= stale_before,
                 JourneyStop.station_code.in_(expand_station_codes(station_code)),
                 JourneyStop.scheduled_departure > current_time,
+                JourneyStop.scheduled_departure <= current_time + PATH_REALTIME_HORIZON,
             )
         )
         last_observed = result.scalar()
