@@ -166,6 +166,7 @@ Physical device recommended for:
 - Route alerts beyond `SubscriptionService.freeRouteAlertLimit` are the only paywalled feature. Every transit system is free and unlimited, and both directions of a route are configurable for free — a round trip is 2 subscriptions, which is why the limit has to clear 2. Gate on `AlertSubscriptionService.isAtFreeLimit` before opening an editor and `wouldExceedFreeLimit(adding:)` when saving a batch — never a raw `count >= limit`, which a two-direction save overshoots.
 - `debugOverrideEnabled` in SubscriptionService controls Pro feature override (defaults to `false`)
 - Car counts and crowding (`TrainV2.crowdingLine`) are opt-in: every view that renders them gates on `AppState.showSeatEstimates` (Settings → "Show Seat Estimates", off by default). The web shows them unconditionally.
+- Departure odds on train details gate on `AppState.showDepartureOdds` (Settings → "Show Departure Odds", off by default; moved out of `AdvancedConfigurationView` in #2163). Both toggles are labeled "Experimental" in Settings.
 
 ---
 
