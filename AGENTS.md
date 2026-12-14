@@ -411,6 +411,11 @@ bash scripts/create-and-restore-db-then-train-model.sh
 - Shared logic in `mta_common.py` (stop merging, departure inference, completion detection)
 - GTFS static schedules backfill stops that GTFS-RT omits (e.g., origin terminals)
 
+**Train Crowding (Metro-North, LIRR, NJT):**
+- MNR/LIRR: `collectors/traintime.py` runs every 2 minutes over MTA TrainTime's unofficial backend (plain requests, nothing identifying; independently disableable via `TRAINTIME` in `TRACKRAT_DISABLED_DATA_SOURCES`). Runs carry no GTFS trip id, so they are matched to active journeys by train number (a run with a `train_num` only claims a journey with that `train_id`, #2158) and verified against scheduled origin and terminal times (±60s); stats are logged as `traintime_collection_complete`
+- NJT: the train-level `CUR_CAPACITY_COLOR` from the `CAPACITY` block on station boards (discovery and board refresh) and stop lists (`collectors/njt/capacity.py`; green, yellow and red read as many seats, few seats and standing room); NJT's per-car list is unreliable, so it gives no car count or quieter section
+- One scale and the rider-facing cue live in `services/crowding.py`: a live reading under 10 minutes old, else the boarding stop's forecast, else nothing. Served as `car_count` + `crowding` on departures, trip-search legs and train details
+
 **Backend Data Collection (NYC Subway - Unified GTFS-RT):**
 - Single collector processes 8 GTFS-RT feeds covering 36 routes and 472 stations
 - Uses MTA's official GTFS-RT feeds with shared logic from `mta_common.py`
@@ -595,7 +600,7 @@ terraform apply -var="environment=production"
 
 **Deployment Triggers**: Push to `main` → staging, push to `production` → production.
 
-**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests, terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, or `webpage_v2/` changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime by UDID, then `build-for-testing`, pre-boots the simulator, and runs `test-without-building` with parallel testing off so no clones are booted, #2042).
+**CI (GitHub Actions)**: `.github/workflows/ci-cd-v2.yml` runs backend tests (plus `mypy src`), terraform validation, and web/Docker builds on `backend_v2/`, `infra_v2/`, `webpage_v2/`, `scripts/` (unit tests in `backend_v2/tests/unit/` validate the scripts), or workflow-file changes — plus `ios/TrackRat/Shared/RouteTopology.swift`, because the route-topology parity test lives in `backend_v2` but reads that Swift file, and an iOS-only topology edit would otherwise run `ios-ci.yml` (Xcode only) and merge the drift unnoticed. `.github/workflows/ios-ci.yml` builds and tests the iOS app on `ios/` changes (runs on the `xcode-27` image for the iOS 27 SDK; selects the newest available iOS simulator runtime by UDID, then `build-for-testing`, pre-boots the simulator, and runs `test-without-building` with parallel testing off so no clones are booted, #2042).
 
 ## GCP Log Viewing (Cloud Environment)
 
@@ -689,7 +694,7 @@ PYTHONPATH=/tmp/pylibs:$PYTHONPATH python3 .claude/scripts/gcp-logs.py --raw
 - Backend API endpoints: `backend_v2/src/trackrat/api/`
 - Backend models: `backend_v2/src/trackrat/models/`
 - Backend entrypoint: `backend_v2/src/trackrat/main.py`, `backend_v2/src/trackrat/settings.py`
-- Backend collectors: `backend_v2/src/trackrat/collectors/` (base.py, mta_common.py, mta_extensions.py, septa_common.py, service_alerts.py at root; njt/, amtrak/, path/, lirr/, mnr/, subway/, bart/, mbta/, metra/, wmata/, septa_rr/, septa_metro/ as packages)
+- Backend collectors: `backend_v2/src/trackrat/collectors/` (base.py, mta_common.py, mta_extensions.py, septa_common.py, service_alerts.py, traintime.py at root; njt/, amtrak/, path/, lirr/, mnr/, subway/, bart/, mbta/, metra/, wmata/, septa_rr/, septa_metro/ as packages)
 - Backend config: `backend_v2/src/trackrat/config/` (stations/ package, route_topology, station_configs, platform_mappings, transfer_points)
 - Backend utilities: `backend_v2/src/trackrat/utils/` (logging, metrics, request_stats, locks, time, train, sanitize, scheduler_utils, system_stats)
 - Backend database: `backend_v2/src/trackrat/db/` (database.py, engine.py, migrations_runner.py, partitioning.py, migrations/)
