@@ -2362,3 +2362,110 @@ class TestGtfsrtDuplicateStopUpdates:
         at_s726 = [r for r in self._fetch(feed) if r.station_code == "S726"]
         assert len(at_s726) == 2
         assert len({r.train_id for r in at_s726}) == 2
+
+
+class TestRunAllProvidersCounters:
+    """#2177: under --all each provider's SUMMARY and its 'no ground-truth data'
+    guard must see only that provider's results, while the counters left behind
+    (which drive the exit code) hold the grand total across every provider."""
+
+    @pytest.fixture(autouse=True)
+    def reset_counters(self, monkeypatch):
+        monkeypatch.setattr(gtv, "PASS_COUNT", 0)
+        monkeypatch.setattr(gtv, "FAIL_COUNT", 0)
+        monkeypatch.setattr(gtv, "WARN_COUNT", 0)
+        monkeypatch.setattr(gtv, "SKIP_COUNT", 0)
+
+    @staticmethod
+    def _failing_runner(*_args, **_kwargs):
+        gtv.log_pass("a matched train")
+        gtv.log_fail("a missing train")
+        gtv.print_summary(1)
+
+    @staticmethod
+    def _clean_runner(*_args, **_kwargs):
+        gtv.log_pass("a matched train")
+        gtv.log_pass("another matched train")
+        gtv.log_skip("a skipped direction")
+        gtv.print_summary(1)
+
+    def test_later_provider_summary_reports_only_its_own_counts(self, capsys):
+        gtv.run_all_providers(
+            {"FIRST": self._failing_runner, "SECOND": self._clean_runner},
+            "http://unused",
+            2.0,
+        )
+        out = capsys.readouterr().out
+        print(out)
+        summaries = out.split("========== SUMMARY ==========")
+        assert len(summaries) == 3, f"expected two per-provider summaries:\n{out}"
+        second = summaries[2].split("========== GRAND TOTAL")[0]
+        assert (
+            "PASS\x1b[0m: 2" in second
+        ), f"SECOND summary should show its own 2 passes:\n{second}"
+        assert (
+            "FAIL\x1b[0m: 0" in second
+        ), f"SECOND summary inherited FIRST's failure:\n{second}"
+        assert (
+            "ALL PASSED" in second
+        ), f"SECOND printed FAILED for FIRST's failure:\n{second}"
+
+    def test_counters_hold_grand_total_and_grand_summary_names_failures(self, capsys):
+        gtv.run_all_providers(
+            {"FIRST": self._failing_runner, "SECOND": self._clean_runner},
+            "http://unused",
+            2.0,
+        )
+        out = capsys.readouterr().out
+        print(out)
+        assert (gtv.PASS_COUNT, gtv.FAIL_COUNT, gtv.WARN_COUNT, gtv.SKIP_COUNT) == (
+            3,
+            1,
+            0,
+            1,
+        )
+        grand = out.split("========== GRAND TOTAL ==========")[1]
+        assert "FIRST      PASS: 1  FAIL: 1  WARN: 0  SKIP: 0" in grand
+        assert "SECOND     PASS: 2  FAIL: 0  WARN: 0  SKIP: 1" in grand
+        assert "ALL        PASS: 3  FAIL: 1  WARN: 0  SKIP: 1" in grand
+        assert "(1 failure: FIRST)" in grand
+
+    def test_runner_receives_args_and_kwargs(self):
+        calls = []
+        gtv.run_all_providers(
+            {"ONLY": lambda *a, **kw: calls.append((a, kw))},
+            "http://base",
+            1.5,
+            verbose=True,
+            gt_window=90,
+            far_future=10,
+        )
+        assert calls == [
+            (("http://base", 1.5), {"verbose": True, "gt_window": 90, "far_future": 10})
+        ]
+
+    def test_earlier_failure_does_not_suppress_empty_feed_warning(
+        self, monkeypatch, capsys
+    ):
+        """run_path_validation warns on an empty RidePATH feed only when FAIL_COUNT
+        is 0; an earlier provider's failure must not silence it."""
+        monkeypatch.setattr(gtv, "httpx", _StubHttpx())
+        monkeypatch.setattr(gtv, "fetch_ridepath_arrivals", lambda _client: ([], None))
+        gtv.run_all_providers(
+            {"FIRST": self._failing_runner, "PATH": gtv.run_path_validation},
+            "http://unused",
+            2.0,
+        )
+        out = capsys.readouterr().out
+        print(out)
+        assert (
+            "No arrivals from RidePATH API" in out
+        ), f"PATH empty-feed WARN was suppressed:\n{out}"
+        assert (gtv.FAIL_COUNT, gtv.WARN_COUNT) == (1, 1)
+
+    def test_all_passed_grand_summary(self, capsys):
+        gtv.run_all_providers({"ONLY": self._clean_runner}, "http://unused", 2.0)
+        out = capsys.readouterr().out
+        print(out)
+        assert "ALL PASSED" in out.split("========== GRAND TOTAL ==========")[1]
+        assert gtv.FAIL_COUNT == 0

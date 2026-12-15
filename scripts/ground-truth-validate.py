@@ -1385,6 +1385,36 @@ def print_summary(route_directions_tested: int) -> None:
         print(f"\n  {RED}{BOLD}FAILED{NC} ({FAIL_COUNT} failure{'s' if FAIL_COUNT != 1 else ''})")
 
 
+def run_all_providers(runners: dict[str, Callable[..., None]], *args: Any, **kwargs: Any) -> None:
+    """Run every provider runner with its own counters, then print a grand total.
+
+    The counters are reset before each runner so its SUMMARY and its
+    "no ground-truth data" guards (`FAIL_COUNT == 0`) see only that
+    provider's results (#2177). Afterwards they hold the grand total, so the
+    exit code still reflects every provider.
+    """
+    global PASS_COUNT, FAIL_COUNT, WARN_COUNT, SKIP_COUNT
+    results: dict[str, tuple[int, int, int, int]] = {}
+    for provider, runner in runners.items():
+        print(f"\n{BOLD}{'='*60}")
+        print(f" {provider}")
+        print(f"{'='*60}{NC}\n")
+        PASS_COUNT = FAIL_COUNT = WARN_COUNT = SKIP_COUNT = 0
+        runner(*args, **kwargs)
+        results[provider] = (PASS_COUNT, FAIL_COUNT, WARN_COUNT, SKIP_COUNT)
+
+    PASS_COUNT, FAIL_COUNT, WARN_COUNT, SKIP_COUNT = (sum(column) for column in zip(*results.values(), strict=True))
+    print(f"\n{BOLD}========== GRAND TOTAL =========={NC}")
+    for provider, (passed, failed, warned, skipped) in results.items():
+        print(f"  {provider:<10} PASS: {passed}  FAIL: {failed}  WARN: {warned}  SKIP: {skipped}")
+    print(f"  {'ALL':<10} PASS: {PASS_COUNT}  FAIL: {FAIL_COUNT}  WARN: {WARN_COUNT}  SKIP: {SKIP_COUNT}")
+    if FAIL_COUNT == 0:
+        print(f"\n  {GREEN}{BOLD}ALL PASSED{NC}")
+    else:
+        failed_providers = ", ".join(p for p, counts in results.items() if counts[1] > 0)
+        print(f"\n  {RED}{BOLD}FAILED{NC} ({FAIL_COUNT} failure{'s' if FAIL_COUNT != 1 else ''}: {failed_providers})")
+
+
 def run_validation_loop(
     gt_arrivals: list[GroundTruthArrival],
     data_source: str,
@@ -2749,11 +2779,9 @@ def main() -> None:
     }
 
     if args.all:
-        for provider, runner in runners.items():
-            print(f"\n{BOLD}{'='*60}")
-            print(f" {provider}")
-            print(f"{'='*60}{NC}\n")
-            runner(args.base_url, args.tolerance, verbose=args.verbose, gt_window=args.window, far_future=args.far_future)
+        run_all_providers(
+            runners, args.base_url, args.tolerance, verbose=args.verbose, gt_window=args.window, far_future=args.far_future
+        )
     else:
         runner = runners.get(args.provider)
         if runner:
