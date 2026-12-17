@@ -33,6 +33,7 @@ from trackrat.collectors.service_alerts import collect_service_alerts
 from trackrat.collectors.subway.collector import SubwayCollector
 from trackrat.collectors.traintime import TrainTimeCollector
 from trackrat.collectors.wmata.collector import WMATACollector
+from trackrat.config.stations import expand_station_codes
 from trackrat.db.engine import (
     _is_postgresql_concurrency_error,
     get_session,
@@ -2577,6 +2578,12 @@ class SchedulerService:
 
         from trackrat.utils.time import calculate_delay, ensure_timezone_aware, now_et
 
+        # Match the rider's codes through station equivalence (e.g. NP/PNK,
+        # HB/PHO): clients send the canonical route code while a provider may
+        # store the stop under its own code (issue #2181).
+        origin_codes = set(expand_station_codes(cast(str, token.origin_code)))
+        destination_codes = set(expand_station_codes(cast(str, token.destination_code)))
+
         # Calculate simple progress
         current_stop = None
         next_stop = None
@@ -2591,9 +2598,9 @@ class SchedulerService:
             origin_index = None
             destination_index = None
             for i, stop in enumerate(sorted_stops):
-                if stop.station_code == token.origin_code:
+                if stop.station_code in origin_codes:
                     origin_index = i
-                if stop.station_code == token.destination_code:
+                if stop.station_code in destination_codes:
                     destination_index = i
 
             # If we found both, filter stops to user's journey
@@ -2666,7 +2673,7 @@ class SchedulerService:
                     # If train is actually at the user's origin, show that
                     if (
                         actual_current_stop
-                        and actual_current_stop.station_code == token.origin_code
+                        and actual_current_stop.station_code in origin_codes
                     ):
                         current_stop = actual_current_stop
                         next_stop = actual_current_stop
@@ -2685,7 +2692,7 @@ class SchedulerService:
                         ),
                         user_journey_stops=total_user_stops,
                         train_at_origin=actual_current_stop
-                        and actual_current_stop.station_code == token.origin_code,
+                        and actual_current_stop.station_code in origin_codes,
                     )
                 else:
                     # Train has departed origin - find progression through journey
@@ -2765,7 +2772,7 @@ class SchedulerService:
         )
 
         for stop in stops_to_check:
-            if stop.station_code == token.origin_code:
+            if stop.station_code in origin_codes:
                 origin_stop = stop
                 # NJT inversion correction (issue #1504): at NJT intermediate
                 # stops the raw updated_departure is the immutable schedule
@@ -2795,7 +2802,7 @@ class SchedulerService:
                     current_time = now_et()
                     if best_departure < current_time:
                         has_train_departed = True
-            if stop.station_code == token.destination_code:
+            if stop.station_code in destination_codes:
                 destination_stop = stop
                 # Convert to ISO8601 string for iOS
                 arr_time = stop.updated_arrival or stop.scheduled_arrival
@@ -2812,7 +2819,7 @@ class SchedulerService:
         # Determine status based on user's journey context
         if not has_train_departed:
             # Train hasn't left user's origin yet
-            if current_stop and current_stop.station_code == token.origin_code:
+            if current_stop and current_stop.station_code in origin_codes:
                 # Train is at user's origin
                 if current_stop.track:
                     journey_status = "BOARDING"
