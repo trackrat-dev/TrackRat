@@ -26,6 +26,7 @@ from trackrat.collectors.njt.refresh_outcome import mark_refresh_attempted
 from trackrat.collectors.subway.collector import _generate_train_id
 from trackrat.config.route_topology import find_route_for_segment
 from trackrat.config.stations import (
+    NJT_STATION_NAMES,
     SEPTA_METRO_SCHEDULE_ONLY_LINE_CODES,
     expand_station_codes,
     get_station_name,
@@ -2357,7 +2358,11 @@ class DepartureService:
                         stops_data = train_data.get("STOPS") or []
                         if stops_data:
                             await self._update_stops_from_embedded_data(
-                                db, journey, stops_data
+                                db,
+                                journey,
+                                stops_data,
+                                board_station_code=station_code,
+                                board_track=train_data.get("TRACK"),
                             )
                             journey_state = inspect(journey, raiseerr=False)
                             await apply_njt_capacity(
@@ -2394,6 +2399,12 @@ class DepartureService:
 
                         if not stops_data:
                             empty_stops_count += 1
+                            await self._apply_board_track_without_embedded_stops(
+                                db,
+                                journey,
+                                station_code=station_code,
+                                board_track=train_data.get("TRACK"),
+                            )
 
                         logger.debug(
                             "journey_updated_from_schedule",
@@ -2569,11 +2580,74 @@ class DepartureService:
         finally:
             await njt_client.close()
 
+    async def _apply_board_track_without_embedded_stops(
+        self,
+        session: AsyncSession,
+        journey: TrainJourney,
+        *,
+        station_code: str,
+        board_track: str | None,
+    ) -> None:
+        """Record top-level board TRACK even when NJT returns empty STOPS=[].
+
+        Leaves ``journey.last_updated_at`` and ``has_complete_journey`` untouched
+        so the second-pass ``getTrainStopList`` backfill still runs.
+        """
+        sanitized_track = sanitize_track(board_track) if board_track else None
+        if not sanitized_track:
+            return
+
+        await acquire_njt_journey_lock(session, journey.train_id, journey.journey_date)
+        board_station_codes = set(expand_station_codes(station_code))
+        stop = next(
+            (s for s in journey.stops if s.station_code in board_station_codes),
+            None,
+        )
+        if stop is None:
+            if station_code not in NJT_STATION_NAMES:
+                return
+            await session.execute(
+                pg_insert(JourneyStop)
+                .values(
+                    journey_id=journey.id,
+                    journey_date=journey.journey_date,
+                    station_code=station_code,
+                    station_name=get_station_name(station_code),
+                    stop_sequence=None,
+                )
+                .on_conflict_do_nothing(constraint="unique_journey_stop")
+            )
+            result = await session.execute(
+                select(JourneyStop).where(
+                    JourneyStop.journey_id == journey.id,
+                    JourneyStop.journey_date == journey.journey_date,
+                    JourneyStop.station_code == station_code,
+                )
+            )
+            stop = result.scalar_one()
+            journey.stops.append(stop)
+
+        if sanitized_track != stop.track:
+            old_track = stop.track
+            stop.track = sanitized_track
+            if not stop.track_assigned_at:
+                stop.track_assigned_at = now_et()
+            logger.debug(
+                "station_refresh_track_update",
+                train_id=journey.train_id,
+                station_code=stop.station_code,
+                old_track=old_track,
+                new_track=sanitized_track,
+            )
+
     async def _update_stops_from_embedded_data(
         self,
         session: AsyncSession,
         journey: TrainJourney,
         stops_data: list[dict[str, Any]],
+        *,
+        board_station_code: str | None = None,
+        board_track: str | None = None,
     ) -> None:
         """Update journey stops from embedded STOPS data in getTrainSchedule response.
 
@@ -2642,6 +2716,12 @@ class DepartureService:
         # renumbered stop.
         board_codes = {sd.get("STATION_2CHAR") for sd in stops_data}
         renumber_by_board = stops_by_code.keys() <= board_codes
+        board_station_codes = (
+            set(expand_station_codes(board_station_code))
+            if board_station_code
+            else set()
+        )
+        sanitized_board_track = sanitize_track(board_track) if board_track else None
 
         for i, stop_data in enumerate(stops_data):
             station_code = stop_data.get("STATION_2CHAR")
@@ -2792,22 +2872,30 @@ class DepartureService:
             if stop.stop_sequence is None:
                 stop.stop_sequence = i
 
-            # Update track if available in embedded data
-            track = stop_data.get("TRACK")
-            if track:
-                sanitized_track = sanitize_track(track)
-                if sanitized_track and sanitized_track != stop.track:
-                    old_track = stop.track
-                    stop.track = sanitized_track
-                    if not stop.track_assigned_at:
-                        stop.track_assigned_at = now_et()
-                    logger.debug(
-                        "station_refresh_track_update",
-                        train_id=journey.train_id,
-                        station_code=station_code,
-                        old_track=old_track,
-                        new_track=sanitized_track,
-                    )
+            # Update track from embedded data, preferring the departure board's
+            # top-level TRACK at the queried station (issue #2190): Penn
+            # Station Control posts pre-departure NY Penn tracks on the
+            # top-level getTrainSchedule item ~10-15 min before departure while
+            # STOPS[0]["TRACK"] is still blank, and discovery polls only every
+            # 30 minutes.
+            raw_stop_track = stop_data.get("TRACK")
+            sanitized_track = (
+                sanitized_board_track
+                if sanitized_board_track and station_code in board_station_codes
+                else (sanitize_track(raw_stop_track) if raw_stop_track else None)
+            )
+            if sanitized_track and sanitized_track != stop.track:
+                old_track = stop.track
+                stop.track = sanitized_track
+                if not stop.track_assigned_at:
+                    stop.track_assigned_at = now_et()
+                logger.debug(
+                    "station_refresh_track_update",
+                    train_id=journey.train_id,
+                    station_code=station_code,
+                    old_track=old_track,
+                    new_track=sanitized_track,
+                )
 
     def _normalize_line_code(self, line_code: str, data_source: str) -> str:
         """Normalize line code to canonical form for deduplication.
