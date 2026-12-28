@@ -5,6 +5,7 @@ Handles all communication with NJ Transit's rail data API.
 """
 
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -14,6 +15,7 @@ from trackrat.models.api import NJTransitTrainData
 from trackrat.settings import Settings, get_settings
 from trackrat.utils.metrics import track_api_call
 from trackrat.utils.sanitize import bounded_text
+from trackrat.utils.time import ET, now_et
 
 logger = get_logger(__name__)
 
@@ -34,6 +36,23 @@ NJT_5XX_WINDOW_SECONDS = 30.0
 NJT_5XX_COOLDOWN_SECONDS = 60.0
 _njt_recent_5xx_times: list[float] = []
 _njt_cooldown_until: float | None = None
+
+# Daily-quota latch (issue #2192). NJT answers an exhausted endpoint with HTTP
+# 500 and this marker in the body, e.g. {"errorMessage":"Daily usage
+# limit:40000. Your current daily usage: 40001"}, until its counter resets at
+# midnight ET. That is not an outage: counting it toward the 5xx cooldown kept
+# re-tripping a process-wide cooldown all day, which also blocked
+# getTrainSchedule — the station-board call that carries tracks — though only
+# getTrainStopList had run out. So the exhausted endpoint alone is skipped
+# until the next ET midnight, and the response never counts as a 5xx.
+NJT_DAILY_QUOTA_MARKER = "Daily usage limit"
+_njt_quota_exhausted_until: dict[str, datetime] = {}
+
+
+def _next_et_midnight(moment: datetime) -> datetime:
+    """The first ET midnight after ``moment``, when NJT's daily counters reset."""
+    next_day = moment.astimezone(ET).date() + timedelta(days=1)
+    return ET.localize(datetime.combine(next_day, datetime.min.time()))
 
 
 def njt_upstream_cooldown_remaining_seconds() -> float:
@@ -67,6 +86,16 @@ class NJTransitCooldownError(NJTransitAPIError):
     Callers handle it as the base upstream error (stamp, no strike); the
     subclass exists so upstream_api_requests records it as status="cooldown"
     rather than "error", since NJT was never called.
+    """
+
+    pass
+
+
+class NJTransitQuotaExhaustedError(NJTransitCooldownError):
+    """Raised without calling NJT while an endpoint's daily quota is spent.
+
+    A cooldown subclass, so callers and ``upstream_api_requests`` treat it as
+    a skip (no strike, freshness stamped, status="cooldown").
     """
 
     pass
@@ -180,8 +209,20 @@ class NJTransitClient:
                 cooldown is active. Callers handle it through the base class,
                 as a no-strike upstream error that still advances the
                 freshness clock.
+            NJTransitQuotaExhaustedError: Without calling NJT while this
+                endpoint's daily quota is spent (until the next ET midnight).
         """
         global _njt_cooldown_until
+        quota_reset_at = _njt_quota_exhausted_until.get(endpoint)
+        if quota_reset_at is not None:
+            if now_et() < quota_reset_at:
+                raise NJTransitQuotaExhaustedError(
+                    f"Skipped {endpoint}: NJT daily usage limit reached until "
+                    f"{quota_reset_at.isoformat()}"
+                )
+            del _njt_quota_exhausted_until[endpoint]
+            logger.info("njt_daily_quota_reset", endpoint=endpoint)
+
         if _njt_cooldown_until is not None:
             if time.monotonic() < _njt_cooldown_until:
                 raise NJTransitCooldownError(
@@ -232,9 +273,19 @@ class NJTransitClient:
                 error_type=type(e).__name__,
                 body_preview=body,
             )
+            if NJT_DAILY_QUOTA_MARKER in e.response.text:
+                if endpoint not in _njt_quota_exhausted_until:
+                    reset_at = _next_et_midnight(now_et())
+                    _njt_quota_exhausted_until[endpoint] = reset_at
+                    logger.error(
+                        "njt_daily_quota_exhausted",
+                        endpoint=endpoint,
+                        reset_at=reset_at.isoformat(),
+                        body_preview=body,
+                    )
             # Responses still in flight when the cooldown opened don't count
             # toward the next one, so it opens (and logs) once per outage.
-            if e.response.status_code >= 500 and _njt_cooldown_until is None:
+            elif e.response.status_code >= 500 and _njt_cooldown_until is None:
                 now = time.monotonic()
                 _njt_recent_5xx_times[:] = [
                     t

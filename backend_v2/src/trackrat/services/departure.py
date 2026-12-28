@@ -2452,14 +2452,25 @@ class DepartureService:
             # _stale_njt_station_conditions so yesterday-dated cross-midnight
             # runs still in progress after midnight are refreshed without
             # scanning historical weeks (issue #2066).
+            #
+            # Staleness here is the periodic sweep's interval, not the 60s
+            # board cutoff: each pass spends up to 50 getTrainStopList calls
+            # against NJT's 40,000/day quota, so at 60s a client polling a few
+            # hub boards re-fetched every train there each minute and drained
+            # the quota before 08:00 ET daily (issue #2192). Stamps are shared
+            # with the sweep, so board traffic can no longer refresh a train
+            # more often than the sweep would.
             previous_date = target_date - timedelta(days=1)
+            stale_past_cutoff = now_et() - timedelta(
+                minutes=get_settings().journey_update_interval_minutes
+            )
             remaining_stale_result = await db.execute(
                 select(TrainJourney)
                 .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
                 .where(
                     and_(
                         *_stale_njt_station_conditions(
-                            station_code, target_date, cutoff_time
+                            station_code, target_date, stale_past_cutoff
                         )
                     )
                 )

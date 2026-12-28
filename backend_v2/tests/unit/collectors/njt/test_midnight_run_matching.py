@@ -931,7 +931,8 @@ class TestBoardRefreshByRun:
         """After midnight, the second pass refreshes yesterday-dated runs still in progress."""
         today = now_et().date()
         yesterday = today - timedelta(days=1)
-        stale_at = now_et() - timedelta(minutes=5)
+        # Past the sweep interval the second pass now requires (#2192).
+        stale_at = now_et() - timedelta(minutes=30)
 
         in_progress = _row(
             "3888",
