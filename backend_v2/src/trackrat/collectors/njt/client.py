@@ -5,6 +5,7 @@ Handles all communication with NJ Transit's rail data API.
 """
 
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -14,6 +15,7 @@ from trackrat.models.api import NJTransitTrainData
 from trackrat.settings import Settings, get_settings
 from trackrat.utils.metrics import track_api_call
 from trackrat.utils.sanitize import bounded_text
+from trackrat.utils.time import ET, now_et
 
 logger = get_logger(__name__)
 
@@ -34,6 +36,57 @@ NJT_5XX_WINDOW_SECONDS = 30.0
 NJT_5XX_COOLDOWN_SECONDS = 60.0
 _njt_recent_5xx_times: list[float] = []
 _njt_cooldown_until: float | None = None
+
+# Daily-quota latch (issue #2192). NJT answers an exhausted endpoint with HTTP
+# 500 and this marker in the body, e.g. {"errorMessage":"Daily usage
+# limit:40000. Your current daily usage: 40001"}, until its counter resets at
+# midnight ET. That is not an outage: counting it toward the 5xx cooldown kept
+# re-tripping a process-wide cooldown all day, which also blocked
+# getTrainSchedule — the station-board call that carries tracks — though only
+# getTrainStopList had run out. So the exhausted endpoint alone is skipped
+# until the next ET midnight, and the response never counts as a 5xx.
+NJT_DAILY_QUOTA_MARKER = "Daily usage limit"
+# Within the first 65 minutes after ET midnight (covering NTP/reset-job skew at
+# midnight ET as well as a fixed-EST 01:00 EDT reset during DST), probe again
+# after 5 minutes instead of latching for the entire new day on a residual
+# prior-day counter.
+NJT_QUOTA_MIDNIGHT_GRACE_MINUTES = 65
+NJT_QUOTA_MIDNIGHT_PROBE_MINUTES = 5
+_njt_quota_exhausted_until: dict[str, datetime] = {}
+
+
+def _next_et_midnight(moment: datetime) -> datetime:
+    """The first ET midnight after ``moment``, when NJT's daily counters reset."""
+    next_day = moment.astimezone(ET).date() + timedelta(days=1)
+    return ET.localize(datetime.combine(next_day, datetime.min.time()))
+
+
+def _quota_reset_at(moment: datetime) -> datetime:
+    """Compute latch expiry for a quota error observed at ``moment``."""
+    eastern = moment.astimezone(ET)
+    day_start = ET.localize(datetime.combine(eastern.date(), datetime.min.time()))
+    if eastern - day_start < timedelta(minutes=NJT_QUOTA_MIDNIGHT_GRACE_MINUTES):
+        return eastern + timedelta(minutes=NJT_QUOTA_MIDNIGHT_PROBE_MINUTES)
+    return _next_et_midnight(eastern)
+
+
+def _latch_njt_daily_quota(endpoint: str, body_preview: str) -> None:
+    """Latch ``endpoint`` until its quota reset deadline and log once."""
+    if endpoint not in _njt_quota_exhausted_until:
+        reset_at = _quota_reset_at(now_et())
+        _njt_quota_exhausted_until[endpoint] = reset_at
+        logger.error(
+            "njt_daily_quota_exhausted",
+            endpoint=endpoint,
+            reset_at=reset_at.isoformat(),
+            body_preview=body_preview,
+        )
+
+
+def is_njt_quota_exhausted(endpoint: str) -> bool:
+    """Return True while ``endpoint`` is latched for daily-quota exhaustion."""
+    quota_reset_at = _njt_quota_exhausted_until.get(endpoint)
+    return quota_reset_at is not None and now_et() < quota_reset_at
 
 
 def njt_upstream_cooldown_remaining_seconds() -> float:
@@ -67,6 +120,16 @@ class NJTransitCooldownError(NJTransitAPIError):
     Callers handle it as the base upstream error (stamp, no strike); the
     subclass exists so upstream_api_requests records it as status="cooldown"
     rather than "error", since NJT was never called.
+    """
+
+    pass
+
+
+class NJTransitQuotaExhaustedError(NJTransitCooldownError):
+    """Raised without calling NJT while an endpoint's daily quota is spent.
+
+    A cooldown subclass, so callers and ``upstream_api_requests`` treat it as
+    a skip (no strike, freshness stamped, status="cooldown").
     """
 
     pass
@@ -180,8 +243,20 @@ class NJTransitClient:
                 cooldown is active. Callers handle it through the base class,
                 as a no-strike upstream error that still advances the
                 freshness clock.
+            NJTransitQuotaExhaustedError: Without calling NJT while this
+                endpoint's daily quota is spent (until the next ET midnight).
         """
         global _njt_cooldown_until
+        quota_reset_at = _njt_quota_exhausted_until.get(endpoint)
+        if quota_reset_at is not None:
+            if now_et() < quota_reset_at:
+                raise NJTransitQuotaExhaustedError(
+                    f"Skipped {endpoint}: NJT daily usage limit reached until "
+                    f"{quota_reset_at.isoformat()}"
+                )
+            del _njt_quota_exhausted_until[endpoint]
+            logger.info("njt_daily_quota_reset", endpoint=endpoint)
+
         if _njt_cooldown_until is not None:
             if time.monotonic() < _njt_cooldown_until:
                 raise NJTransitCooldownError(
@@ -208,15 +283,6 @@ class NJTransitClient:
 
             # NJ Transit API returns JSON
             result = response.json()
-            _njt_recent_5xx_times.clear()
-
-            logger.debug(
-                "njt_api_request_success",
-                endpoint=endpoint,
-                response_size=len(response.text),
-            )
-
-            return result  # type: ignore[no-any-return]
 
         except httpx.HTTPStatusError as e:
             # NJT answers some failures with a Cloudflare-style HTML page
@@ -232,9 +298,11 @@ class NJTransitClient:
                 error_type=type(e).__name__,
                 body_preview=body,
             )
+            if NJT_DAILY_QUOTA_MARKER in e.response.text:
+                _latch_njt_daily_quota(endpoint, body)
             # Responses still in flight when the cooldown opened don't count
             # toward the next one, so it opens (and logs) once per outage.
-            if e.response.status_code >= 500 and _njt_cooldown_until is None:
+            elif e.response.status_code >= 500 and _njt_cooldown_until is None:
                 now = time.monotonic()
                 _njt_recent_5xx_times[:] = [
                     t
@@ -269,6 +337,25 @@ class NJTransitClient:
                 error_type=type(e).__name__,
             )
             raise NJTransitAPIError(f"Failed to call {endpoint}: {detail}") from e
+
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("errorMessage"), str)
+            and NJT_DAILY_QUOTA_MARKER in result["errorMessage"]
+        ):
+            body = bounded_text(result["errorMessage"], NJT_ERROR_BODY_MAX_CHARS)
+            _latch_njt_daily_quota(endpoint, body)
+            raise NJTransitAPIError(f"HTTP 200 from {endpoint}: {body}")
+
+        _njt_recent_5xx_times.clear()
+
+        logger.debug(
+            "njt_api_request_success",
+            endpoint=endpoint,
+            response_size=len(response.text),
+        )
+
+        return result  # type: ignore[no-any-return]
 
     @track_api_call(
         api_name="njtransit",

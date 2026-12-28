@@ -85,15 +85,18 @@ def reset_njt_upstream_cooldown():
     ``collectors.njt.client`` counts 5xx responses module-wide (issue #2007), so
     any test that drives a few 5xx through ``_make_request`` would otherwise
     leave the cooldown armed or open, and an unrelated later test calling the
-    client would be short-circuited depending on test order.
+    client would be short-circuited depending on test order. The daily-quota
+    latch (issue #2192) is process-global for the same reason.
     """
     from trackrat.collectors.njt import client as njt_client_module
 
     njt_client_module._njt_recent_5xx_times.clear()
     njt_client_module._njt_cooldown_until = None
+    njt_client_module._njt_quota_exhausted_until.clear()
     yield
     njt_client_module._njt_recent_5xx_times.clear()
     njt_client_module._njt_cooldown_until = None
+    njt_client_module._njt_quota_exhausted_until.clear()
 
 
 @pytest.fixture(autouse=True)

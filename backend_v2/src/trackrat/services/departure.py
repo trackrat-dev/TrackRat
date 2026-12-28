@@ -16,7 +16,11 @@ from sqlalchemy.orm import selectinload
 from structlog import get_logger
 
 from trackrat.collectors.njt.capacity import apply_njt_capacity
-from trackrat.collectors.njt.client import NJTransitClient, TrainNotFoundError
+from trackrat.collectors.njt.client import (
+    NJTransitClient,
+    TrainNotFoundError,
+    is_njt_quota_exhausted,
+)
 from trackrat.collectors.njt.journey import JourneyCollector as NJTJourneyCollector
 from trackrat.collectors.njt.journey import (
     njt_row_for_board_item,
@@ -2265,9 +2269,12 @@ class DepartureService:
 
             # Extract all train IDs for bulk loading
             train_ids = []
+            empty_stops_train_ids: set[str] = set()
             for train_data in train_items:
                 if train_id := train_data.get("TRAIN_ID"):
                     train_ids.append(train_id)
+                    if not (train_data.get("STOPS") or []):
+                        empty_stops_train_ids.add(train_id)
 
             if not train_ids:
                 logger.info(
@@ -2443,6 +2450,13 @@ class DepartureService:
                 )
                 return
 
+            if is_njt_quota_exhausted("TrainData/getTrainStopList"):
+                logger.debug(
+                    "skipping_individual_refresh_quota_exhausted",
+                    station_code=station_code,
+                )
+                return
+
             # Second pass: Refresh any remaining stale journeys individually.
             # getTrainSchedule only returns upcoming trains, so trains past their
             # scheduled departure time won't be refreshed by the bulk update above.
@@ -2452,18 +2466,45 @@ class DepartureService:
             # _stale_njt_station_conditions so yesterday-dated cross-midnight
             # runs still in progress after midnight are refreshed without
             # scanning historical weeks (issue #2066).
+            #
+            # Staleness here is the periodic sweep's interval, not the 60s
+            # board cutoff, and far-future SCHEDULED rows created by the 00:30
+            # schedule sweep are excluded unless Pass 1 saw empty STOPS for
+            # them: each pass spends up to 50 getTrainStopList calls against
+            # NJT's 40,000/day quota, so polling hub boards previously drained
+            # the quota before 08:00 ET daily (issue #2192).
             previous_date = target_date - timedelta(days=1)
+            second_pass_now = now_et()
+            stale_past_cutoff = second_pass_now - timedelta(
+                minutes=get_settings().journey_update_interval_minutes
+            )
+            stale_past_horizon = second_pass_now + timedelta(minutes=30)
+            stop_scheduled_time = func.coalesce(
+                JourneyStop.scheduled_departure,
+                JourneyStop.scheduled_arrival,
+                TrainJourney.scheduled_departure,
+            )
+            in_second_pass_window = (
+                or_(
+                    stop_scheduled_time <= stale_past_horizon,
+                    TrainJourney.train_id.in_(empty_stops_train_ids),
+                )
+                if empty_stops_train_ids
+                else (stop_scheduled_time <= stale_past_horizon)
+            )
             remaining_stale_result = await db.execute(
                 select(TrainJourney)
                 .join(JourneyStop, JourneyStop.journey_id == TrainJourney.id)
                 .where(
                     and_(
                         *_stale_njt_station_conditions(
-                            station_code, target_date, cutoff_time
-                        )
+                            station_code, target_date, stale_past_cutoff
+                        ),
+                        in_second_pass_window,
                     )
                 )
                 .options(*_njt_refresh_load_options(previous_date, target_date))
+                .order_by(TrainJourney.last_updated_at.asc())
                 .limit(50)
             )
             remaining_stale = list(remaining_stale_result.scalars().unique().all())
@@ -2546,6 +2587,9 @@ class DepartureService:
                             error=str(e) or repr(e),
                             error_type=type(e).__name__,
                         )
+
+                    if is_njt_quota_exhausted("TrainData/getTrainStopList"):
+                        break
 
                 logger.info(
                     "stale_past_trains_refresh_complete",
