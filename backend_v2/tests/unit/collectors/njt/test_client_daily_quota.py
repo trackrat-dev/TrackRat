@@ -17,8 +17,9 @@ Process-global state is reset around every test by the autouse
 """
 
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 import pytz
 from structlog.testing import capture_logs
@@ -35,12 +36,18 @@ from tests.unit.collectors.njt.test_client_upstream_cooldown import (
 from trackrat.collectors.njt import client as client_module
 from trackrat.collectors.njt.client import (
     NJT_5XX_TRIP_COUNT,
+    NJT_QUOTA_MIDNIGHT_GRACE_MINUTES,
+    NJT_QUOTA_MIDNIGHT_PROBE_MINUTES,
     NJTransitAPIError,
     NJTransitCooldownError,
     NJTransitQuotaExhaustedError,
     _next_et_midnight,
+    _quota_reset_at,
+    is_njt_quota_exhausted,
     njt_upstream_cooldown_remaining_seconds,
 )
+from trackrat.collectors.njt.schedule import NJTScheduleCollector
+from trackrat.models.database import TrainJourney
 from trackrat.utils.metrics import upstream_api_requests
 from trackrat.utils.time import ET, now_et
 
@@ -78,14 +85,19 @@ async def test_quota_response_latches_the_endpoint_until_et_midnight():
     """The first quota 500 is an ordinary upstream error that reached NJT. After
     it, the endpoint is skipped without a request until the next ET midnight,
     and the error is logged once."""
+    morning = ET.localize(datetime(2026, 12, 28, 8, 0))
     client = await _stubbed_client()
     client._client.post = AsyncMock(return_value=_quota_exhausted())
 
-    with capture_logs() as logs:
+    with (
+        patch.object(client_module, "now_et", return_value=morning),
+        capture_logs() as logs,
+    ):
         first = await _call(client)
         print(f"first call: {first!r}; {_state()}")
         skipped = [await _call(client) for _ in range(10)]
         print(f"skipped calls: {[type(s).__name__ for s in skipped]}")
+        assert is_njt_quota_exhausted(STOP_LIST) is True
 
     assert type(first) is NJTransitAPIError, type(first).__name__
     assert "Daily usage limit" in str(first)
@@ -100,7 +112,7 @@ async def test_quota_response_latches_the_endpoint_until_et_midnight():
     )
 
     reset_at = client_module._njt_quota_exhausted_until[STOP_LIST]
-    assert reset_at == _next_et_midnight(now_et()), _state()
+    assert reset_at == _next_et_midnight(morning), _state()
     exhausted = [e for e in logs if e["event"] == "njt_daily_quota_exhausted"]
     assert len(exhausted) == 1, exhausted
     assert exhausted[0]["log_level"] == "error"
@@ -256,3 +268,105 @@ async def test_latch_uses_et_wall_clock():
     assert client_module._njt_quota_exhausted_until[STOP_LIST] == ET.localize(
         datetime(2026, 12, 28)
     )
+
+
+@pytest.mark.asyncio
+async def test_post_midnight_quota_response_probes_shortly_instead_of_locking_out_day():
+    """A quota error right after ET midnight (clock/cron skew) or at 01:00 EDT
+    (fixed-EST reset during DST) probes again in 5 minutes rather than locking
+    out the entire new service day for ~24 hours."""
+    just_after_midnight = ET.localize(datetime(2026, 12, 28, 0, 0, 1))
+    edt_before_est_reset = ET.localize(datetime(2026, 7, 15, 1, 0, 0))
+    past_grace = ET.localize(
+        datetime(2026, 12, 28, 0, 0)
+        + timedelta(minutes=NJT_QUOTA_MIDNIGHT_GRACE_MINUTES)
+    )
+
+    assert _quota_reset_at(just_after_midnight) == just_after_midnight + timedelta(
+        minutes=NJT_QUOTA_MIDNIGHT_PROBE_MINUTES
+    )
+    assert _quota_reset_at(edt_before_est_reset) == edt_before_est_reset + timedelta(
+        minutes=NJT_QUOTA_MIDNIGHT_PROBE_MINUTES
+    )
+    assert _quota_reset_at(past_grace) == ET.localize(datetime(2026, 12, 29))
+
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=_quota_exhausted())
+    with patch.object(client_module, "now_et", return_value=just_after_midnight):
+        await _call(client)
+    print(f"post-midnight latch: {_state()}")
+    assert client_module._njt_quota_exhausted_until[
+        STOP_LIST
+    ] == just_after_midnight + timedelta(minutes=NJT_QUOTA_MIDNIGHT_PROBE_MINUTES)
+
+
+@pytest.mark.asyncio
+async def test_http_200_error_message_quota_payload_also_latches():
+    """NJT returns some API errors as HTTP 200 JSON errorMessage payloads; a
+    daily-quota message on HTTP 200 must latch identically without disturbing
+    null or list HTTP 200 responses."""
+    response_200_quota = Mock(spec=httpx.Response)
+    response_200_quota.status_code = 200
+    response_200_quota.text = QUOTA_BODY
+    response_200_quota.raise_for_status = Mock(return_value=None)
+    response_200_quota.json = Mock(
+        return_value={
+            "errorMessage": "Daily usage limit:40000. Your current daily usage: 40001"
+        }
+    )
+
+    morning = ET.localize(datetime(2026, 12, 28, 9, 0))
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=response_200_quota)
+    with patch.object(client_module, "now_et", return_value=morning):
+        first = await _call(client, STOP_LIST)
+        second = await _call(client, STOP_LIST)
+    print(f"http 200 quota: first={first!r}, second={second!r}; {_state()}")
+
+    assert type(first) is NJTransitAPIError
+    assert type(second) is NJTransitQuotaExhaustedError
+    assert client._client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_stop_list_sweep_abandons_remaining_trains_on_quota_latch(
+    db_session,
+):
+    """If getTrainStopList trips the daily-quota latch during the 00:30 stop-list
+    sweep, remaining trains are marked abandoned without sleeping or logging
+    tracebacks for each remaining train."""
+    today = now_et().date()
+    journeys = [
+        TrainJourney(
+            train_id=tid,
+            journey_date=today,
+            data_source="NJT",
+            line_code="NE",
+            line_name="Northeast Corridor",
+            destination="New York",
+            origin_station_code="TR",
+            terminal_station_code="NY",
+            observation_type="SCHEDULED",
+            scheduled_departure=now_et() + timedelta(hours=2),
+            has_complete_journey=False,
+        )
+        for tid in ("3801", "3802", "3803")
+    ]
+    db_session.add_all(journeys)
+    await db_session.commit()
+
+    client = await _stubbed_client()
+    client._client.post = AsyncMock(return_value=_quota_exhausted())
+    collector = NJTScheduleCollector(client=client)
+
+    with capture_logs() as logs:
+        stats = await collector._collect_stop_lists_for_scheduled_trains(db_session)
+    print(f"sweep stats: {stats}")
+
+    assert client._client.post.await_count == 1
+    assert stats["stop_collections_attempted"] == 1
+    assert stats["stop_collections_failed"] == 1
+    assert stats["stop_collections_abandoned"] == 2
+    abandoned = [e for e in logs if e["event"] == "stop_collection_abandoned_njt_quota"]
+    assert len(abandoned) == 1
+    assert abandoned[0]["remaining_trains"] == 2

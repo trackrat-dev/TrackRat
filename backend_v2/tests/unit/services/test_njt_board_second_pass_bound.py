@@ -80,3 +80,100 @@ async def test_train_staler_than_the_sweep_interval_is_still_refreshed(db_sessio
     print(f"getTrainStopList calls after 3 board views: {client.calls}")
 
     assert client.calls == ["3921"], client.calls
+
+
+@pytest.mark.asyncio
+async def test_far_future_scheduled_train_is_excluded_from_second_pass(db_session):
+    """Evening SCHEDULED trains created by the 00:30 schedule sweep must not be
+    polled every 15 minutes all day by hub board views."""
+    interval = get_settings().journey_update_interval_minutes
+    stale_at = now_et() - timedelta(minutes=interval + 10)
+    await _persist_journey(
+        db_session,
+        train_id="3922",
+        last_updated_at=stale_at,
+        with_stop_at="NP",
+    )
+    future_journey = await _persist_journey(
+        db_session,
+        train_id="3999",
+        last_updated_at=stale_at,
+        with_stop_at="NP",
+    )
+    future_journey.observation_type = "SCHEDULED"
+    future_journey.scheduled_departure = now_et() + timedelta(hours=4)
+    await db_session.refresh(future_journey, ["stops"])
+    future_journey.stops[0].scheduled_departure = now_et() + timedelta(hours=4)
+    future_journey.last_updated_at = stale_at
+    await db_session.commit()
+
+    client = _UpstreamErrorNJTClient(with_schedule=True)
+    await _board_view(db_session, client)
+    print(f"getTrainStopList calls (due vs +4h future): {client.calls}")
+
+    assert client.calls == ["3922"], client.calls
+
+
+@pytest.mark.asyncio
+async def test_far_future_board_train_with_empty_stops_is_still_backfilled(db_session):
+    """If Pass 1's getTrainSchedule lists a +2h train with empty STOPS=[], Pass 2
+    still backfills it via getTrainStopList despite being >30m ahead."""
+    interval = get_settings().journey_update_interval_minutes
+    stale_at = now_et() - timedelta(minutes=interval + 10)
+    future_board_train = await _persist_journey(
+        db_session,
+        train_id="3980",
+        last_updated_at=stale_at,
+        with_stop_at="NP",
+    )
+    future_board_train.scheduled_departure = now_et() + timedelta(hours=2)
+    await db_session.refresh(future_board_train, ["stops"])
+    future_board_train.stops[0].scheduled_departure = now_et() + timedelta(hours=2)
+    future_board_train.last_updated_at = stale_at
+    await db_session.commit()
+
+    class _EmptyStopsBoardClient(_UpstreamErrorNJTClient):
+        async def get_train_schedule_with_stops(self, station_code: str) -> dict:
+            return {"ITEMS": [{"TRAIN_ID": "3980", "STOPS": []}]}
+
+    client = _EmptyStopsBoardClient(with_schedule=True)
+    await _board_view(db_session, client)
+    print(f"getTrainStopList calls for empty-STOPS +2h board train: {client.calls}")
+
+    assert client.calls == ["3980"], client.calls
+
+
+@pytest.mark.asyncio
+async def test_second_pass_short_circuits_when_stop_list_quota_is_latched(db_session):
+    """Once TrainData/getTrainStopList latches on daily quota exhaustion, Pass 2
+    stops immediately without iterating remaining stale journeys."""
+    from trackrat.collectors.njt import client as client_module
+
+    interval = get_settings().journey_update_interval_minutes
+    await _persist_journey(
+        db_session,
+        train_id="3931",
+        last_updated_at=now_et() - timedelta(minutes=interval + 20),
+        with_stop_at="NP",
+    )
+    await _persist_journey(
+        db_session,
+        train_id="3932",
+        last_updated_at=now_et() - timedelta(minutes=interval + 10),
+        with_stop_at="NP",
+    )
+
+    class _LatchingClient(_UpstreamErrorNJTClient):
+        async def get_train_stop_list(self, train_id: str) -> None:
+            self.calls.append(train_id)
+            client_module._njt_quota_exhausted_until["TrainData/getTrainStopList"] = (
+                now_et() + timedelta(hours=4)
+            )
+            raise client_module.NJTransitAPIError("Daily usage limit:40000")
+
+    client = _LatchingClient(with_schedule=True)
+    await _board_view(db_session, client)
+    await _board_view(db_session, client)
+    print(f"getTrainStopList calls across 2 views with latch: {client.calls}")
+
+    assert client.calls == ["3931"], client.calls
