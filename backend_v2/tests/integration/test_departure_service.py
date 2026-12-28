@@ -982,7 +982,8 @@ class TestDepartureServiceIntegration:
             terminal_station_code="TR",
             scheduled_departure=now_et() - timedelta(hours=1),  # Past departure
             first_seen_at=now_et() - timedelta(hours=2),
-            last_updated_at=now_et() - timedelta(minutes=10),  # Stale
+            # Past the sweep interval the second pass requires (#2192)
+            last_updated_at=now_et() - timedelta(minutes=30),
             has_complete_journey=True,
             update_count=1,
         )
@@ -1195,7 +1196,8 @@ class TestDepartureServiceIntegration:
             terminal_station_code="TR",
             scheduled_departure=now_et() - timedelta(hours=1),  # Past departure
             first_seen_at=now_et() - timedelta(hours=2),
-            last_updated_at=now_et() - timedelta(minutes=10),  # Stale
+            # Past the sweep interval the second pass requires (#2192)
+            last_updated_at=now_et() - timedelta(minutes=30),
             has_complete_journey=True,
             update_count=1,
         )

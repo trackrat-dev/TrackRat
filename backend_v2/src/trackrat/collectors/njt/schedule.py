@@ -17,6 +17,8 @@ from structlog import get_logger
 from trackrat.collectors.njt.client import (
     NJTransitClient,
     NJTransitNullDataError,
+    NJTransitQuotaExhaustedError,
+    is_njt_quota_exhausted,
     njt_upstream_cooldown_remaining_seconds,
 )
 from trackrat.collectors.njt.journey import (
@@ -658,6 +660,15 @@ class NJTScheduleCollector:
 
         cooldown_waited = 0.0
         for index, journey_id in enumerate(journey_ids):
+            if is_njt_quota_exhausted("TrainData/getTrainStopList"):
+                stats["stop_collections_abandoned"] = len(journey_ids) - index
+                logger.warning(
+                    "stop_collection_abandoned_njt_quota",
+                    attempted=stats["stop_collections_attempted"],
+                    remaining_trains=stats["stop_collections_abandoned"],
+                )
+                break
+
             # Wait out an upstream-5xx cooldown rather than being skipped
             # through it: at one train per ~0.25s the sweep would otherwise
             # spend a 60s cooldown failing ~240 trains. Before session.get,
@@ -745,6 +756,17 @@ class NJTScheduleCollector:
                     journey_id=journey_id,
                 )
                 continue
+
+            except NJTransitQuotaExhaustedError:
+                await session.rollback()
+                stats["stop_collections_attempted"] -= 1
+                stats["stop_collections_abandoned"] = len(journey_ids) - index
+                logger.warning(
+                    "stop_collection_abandoned_njt_quota",
+                    attempted=stats["stop_collections_attempted"],
+                    remaining_trains=stats["stop_collections_abandoned"],
+                )
+                break
 
             except Exception as e:
                 # Clear the failed transaction so the next train starts clean.
