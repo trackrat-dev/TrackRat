@@ -148,6 +148,34 @@ fi
 
 echo "   ✅ No lapsed or not-yet-active GTFS bundles"
 
+# NJT daily-quota latch (issue #2195)
+#
+# Reported but never fatal. NJT's counter resets at ET midnight, and a deploy
+# can neither cause nor fix an exhausted quota, so failing here would only
+# block every deploy for the rest of an already-exhausted day. The
+# njt_daily_quota_exhausted alert policy is what pages. A deployment predating
+# the check has no njt_quota block and reads as not latched.
+echo ""
+echo "🎫 Checking NJT daily quota..."
+
+NJT_QUOTA_LATCHED=$(python3 -c '
+import json
+
+with open("/tmp/health-response.json") as fh:
+    health = json.load(fh)
+
+quota = health.get("checks", {}).get("njt_quota") or {}
+for endpoint, reset_at in sorted((quota.get("exhausted_endpoints") or {}).items()):
+    print(f"{endpoint} (until {reset_at})")
+' 2>/dev/null || echo "unknown (could not parse the health response)")
+
+if [[ -n "$NJT_QUOTA_LATCHED" ]]; then
+    echo "   ⚠️  WARN: NJT daily quota exhausted; calls are skipped until reset:"
+    while IFS= read -r line; do echo "      $line"; done <<< "$NJT_QUOTA_LATCHED"
+else
+    echo "   ✅ No NJT endpoint is latched for daily quota"
+fi
+
 # API Endpoint Tests
 echo ""
 echo "🧪 Testing API endpoints..."

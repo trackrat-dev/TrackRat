@@ -127,6 +127,44 @@ resource "google_logging_metric" "train_follows" {
 }
 
 # =============================================================================
+# NJT DAILY QUOTA EXHAUSTION METRIC (issue #2195)
+# Tracks: njt_daily_quota_exhausted, logged at error once per endpoint per latch
+# by collectors/njt/client.py when NJT answers "Daily usage limit".
+# Drives the "NJT Daily Quota Exhausted" alert in monitoring.tf. /health only
+# degrades while latched, so nothing paged on the week-long getTrainStopList
+# exhaustion of 12-20..12-28 (#2192).
+# =============================================================================
+resource "google_logging_metric" "njt_daily_quota_exhausted" {
+  count = local.metrics_enabled ? 1 : 0
+
+  name        = "njt_daily_quota_exhausted"
+  description = "NJT endpoints latched for daily usage-limit exhaustion"
+  filter = join(" AND ", [
+    "logName=\"projects/${var.project_id}/logs/cos_containers\"",
+    "jsonPayload._HOSTNAME=~\"^trackrat-${var.environment}-\"",
+    "jsonPayload.event=\"njt_daily_quota_exhausted\"",
+  ])
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+
+    labels {
+      key         = "endpoint"
+      value_type  = "STRING"
+      description = "NJT endpoint whose daily quota ran out"
+    }
+  }
+
+  label_extractors = {
+    "endpoint" = "EXTRACT(jsonPayload.endpoint)"
+  }
+
+  depends_on = [google_project_service.apis["logging.googleapis.com"]]
+}
+
+# =============================================================================
 # PROVIDER AUTH FAILURE METRIC
 # Tracks: upstream transit-provider auth failures in structured collector logs.
 # Drives the "Provider API Auth Failure" alert in monitoring.tf.
