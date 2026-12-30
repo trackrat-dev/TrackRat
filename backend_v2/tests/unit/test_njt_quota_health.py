@@ -12,19 +12,27 @@ pin the three surfaces that now expose it:
 * the Terraform log metric and alert, coupled to the event name client.py logs.
 """
 
-import json
+import socket
 import subprocess
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import uvicorn
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from tests.conftest import TEST_DATABASE_URL
 from tests.unit.test_disk_alerting import _extract_block
+from trackrat.api import health
 from trackrat.collectors.njt import client as client_module
 from trackrat.collectors.njt.client import get_njt_quota_status
+from trackrat.db.engine import get_db
+from trackrat.settings import get_settings
 from trackrat.utils.time import now_et
 
 STOP_LIST = "TrainData/getTrainStopList"
@@ -110,48 +118,47 @@ def test_readiness_ignores_the_quota_latch(client) -> None:
 # --- scripts/verify-deployment.sh -------------------------------------------
 
 
-def _health_body(njt_quota: dict | None) -> dict:
-    checks: dict = {
-        "gtfs_feeds": {
-            "status": "healthy",
-            "lapsed_sources": [],
-            "not_yet_active_sources": [],
-        }
-    }
-    if njt_quota is not None:
-        checks["njt_quota"] = njt_quota
-    return {"status": "healthy", "checks": checks}
-
-
 @pytest.fixture
-def health_server() -> Iterator[tuple[str, dict]]:
-    """Serves the given /health JSON; every other path 404s (non-fatal there)."""
-    state: dict = {"body": _health_body(None)}
+def health_server(test_settings, sync_engine) -> Iterator[str]:
+    """The application's real health router over HTTP, on the test database.
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802 - http.server API
-            if self.path != "/health":
-                self.send_response(404)
-                self.end_headers()
-                return
-            payload = json.dumps(state["body"]).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload)
+    NullPool, so no connection outlives the request that opened it on the
+    server thread's event loop.
 
-        def log_message(self, *args: object) -> None:
-            pass
+    The latch is module state in this process, so a test arms it directly and
+    the served /health reports it exactly as a deployment would.
+    """
+    engine = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    async def get_test_db() -> AsyncIterator[AsyncSession]:
+        async with sessions() as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(health.router)
+    app.dependency_overrides[get_db] = get_test_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+    thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [sock]}, daemon=True
+    )
     thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        assert (
+            thread.is_alive() and time.monotonic() < deadline
+        ), "uvicorn did not start"
+        time.sleep(0.05)
     try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", state
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
     finally:
-        server.shutdown()
-        server.server_close()
+        server.should_exit = True
         thread.join()
+        sock.close()
 
 
 def _verify(url: str) -> subprocess.CompletedProcess:
@@ -168,35 +175,19 @@ def _verify(url: str) -> subprocess.CompletedProcess:
 
 
 def test_verify_deployment_warns_but_passes_on_latched_quota(health_server) -> None:
-    url, state = health_server
-    state["body"] = _health_body(
-        {
-            "status": "warning",
-            "exhausted_endpoints": {STOP_LIST: "2026-12-30T00:00:00-05:00"},
-        }
-    )
+    reset_at = now_et() + timedelta(hours=5)
+    client_module._njt_quota_exhausted_until[STOP_LIST] = reset_at
 
-    result = _verify(url)
+    result = _verify(health_server)
 
     assert result.returncode == 0
     assert "WARN: NJT daily quota exhausted" in result.stdout
-    assert f"{STOP_LIST} (until 2026-12-30T00:00:00-05:00)" in result.stdout
+    assert f"{STOP_LIST} (until {reset_at.isoformat()})" in result.stdout
     assert "All critical checks passed" in result.stdout
 
 
-@pytest.mark.parametrize(
-    "njt_quota",
-    [
-        {"status": "healthy", "exhausted_endpoints": {}},
-        None,  # a deployment predating the check
-    ],
-    ids=["not-latched", "no-njt_quota-block"],
-)
-def test_verify_deployment_reports_no_latch(health_server, njt_quota) -> None:
-    url, state = health_server
-    state["body"] = _health_body(njt_quota)
-
-    result = _verify(url)
+def test_verify_deployment_reports_no_latch(health_server) -> None:
+    result = _verify(health_server)
 
     assert result.returncode == 0
     assert "No NJT endpoint is latched for daily quota" in result.stdout
