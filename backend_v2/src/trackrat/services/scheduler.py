@@ -23,7 +23,7 @@ from trackrat.collectors.lirr.collector import LIRRCollector
 from trackrat.collectors.mbta.collector import MBTACollector
 from trackrat.collectors.metra.collector import MetraCollector
 from trackrat.collectors.mnr.collector import MNRCollector
-from trackrat.collectors.njt.client import NJTransitClient
+from trackrat.collectors.njt.client import NJTransitClient, is_njt_quota_exhausted
 from trackrat.collectors.njt.discovery import TrainDiscoveryCollector
 from trackrat.collectors.njt.schedule import NJTScheduleCollector
 from trackrat.collectors.path.collector import PathCollector
@@ -102,6 +102,20 @@ BOOT_DISK_PATH = "/"
 # attempt hit its lock_timeout has finished before the last one.
 PARTITION_TOPUP_MAX_ATTEMPTS = 5
 PARTITION_TOPUP_RETRY_BASE_DELAY = 5.0
+
+
+def _njt_stop_list_quota_latched(job: str) -> bool:
+    """True, logged at debug, while getTrainStopList's daily quota is latched.
+
+    Every job these NJT schedulers queue calls getTrainStopList, so while it is
+    latched each one is a guaranteed skip that still opens a DB session and
+    stamps ``last_updated_at``, which makes frozen stop data read as fresh
+    (issue #2196).
+    """
+    if not is_njt_quota_exhausted("TrainData/getTrainStopList"):
+        return False
+    logger.debug("njt_scheduling_skipped_quota_exhausted", job=job)
+    return True
 
 
 class SchedulerService:
@@ -1305,6 +1319,9 @@ class SchedulerService:
            This ensures track assignments, delays, and status changes are captured
            more frequently near departure time.
         """
+        if _njt_stop_list_quota_latched("departure_collections"):
+            return
+
         window_start = now_et()
         hot_window_end = window_start + timedelta(
             minutes=self.settings.hot_train_window_minutes
@@ -1435,6 +1452,9 @@ class SchedulerService:
         length as ``total_active_trains``, which is clamped by the limit and
         so could never reveal a backlog.
         """
+        if _njt_stop_list_quota_latched("periodic_updates"):
+            return
+
         # Find trains that need periodic updates
         current_time = now_et()
         cutoff_time = current_time - timedelta(
@@ -1659,6 +1679,9 @@ class SchedulerService:
         Args:
             discovery_result: Result from train discovery containing all train IDs
         """
+        if _njt_stop_list_quota_latched("njt_batch_collection"):
+            return
+
         # Collect all train IDs from all stations
         all_train_ids = []
         for station_result in discovery_result.get("station_results", {}).values():
@@ -2187,6 +2210,7 @@ class SchedulerService:
 
             from trackrat.collectors.njt.client import (
                 NJTransitAPIError,
+                NJTransitCooldownError,
                 NJTransitNullDataError,
                 TrainNotFoundError,
             )
@@ -2325,7 +2349,14 @@ class SchedulerService:
                     else:
                         error_count = journey_api_error_count
 
-                logger.warning(
+                # A cooldown or quota skip never called NJT, and repeats for
+                # every queued train until it lifts: debug, not warning (#2196).
+                log = (
+                    logger.debug
+                    if isinstance(e, NJTransitCooldownError)
+                    else logger.warning
+                )
+                log(
                     "train_upstream_error_skipped_sync",
                     train_id=train_id,
                     journey_id=journey_id,
