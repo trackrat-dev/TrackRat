@@ -89,6 +89,20 @@ def is_njt_quota_exhausted(endpoint: str) -> bool:
     return quota_reset_at is not None and now_et() < quota_reset_at
 
 
+def get_njt_quota_status() -> dict[str, datetime]:
+    """Endpoints currently latched for daily-quota exhaustion, with reset times.
+
+    Expired entries are only deleted lazily on the endpoint's next request, so
+    they are filtered here rather than trusted (issue #2195).
+    """
+    now = now_et()
+    return {
+        endpoint: reset_at
+        for endpoint, reset_at in _njt_quota_exhausted_until.items()
+        if now < reset_at
+    }
+
+
 def njt_upstream_cooldown_remaining_seconds() -> float:
     """Seconds until the upstream-5xx cooldown ends; 0.0 when none is active.
 

@@ -138,6 +138,57 @@ resource "google_monitoring_alert_policy" "provider_auth_failure" {
   ]
 }
 
+# Alert policy - fires when any NJT endpoint latches for daily-quota exhaustion.
+# Backed by google_logging_metric.njt_daily_quota_exhausted (see metrics.tf).
+# The event is logged once per endpoint per latch, so a single point is a real
+# exhaustion rather than noise: threshold > 0. The latch lasts until ET
+# midnight, and an instance restart re-logs it on the next quota hit.
+resource "time_sleep" "wait_njt_quota_metric" {
+  count = var.environment == "production" ? 1 : 0
+
+  depends_on      = [google_logging_metric.njt_daily_quota_exhausted]
+  create_duration = "60s"
+
+  triggers = {
+    metric_name = google_logging_metric.njt_daily_quota_exhausted[0].name
+  }
+}
+
+resource "google_monitoring_alert_policy" "njt_daily_quota_exhausted" {
+  count = var.environment == "production" ? 1 : 0
+
+  display_name = "NJT Daily Quota Exhausted"
+  combiner     = "OR"
+
+  conditions {
+    display_name = "NJT endpoint latched for daily usage limit"
+
+    condition_threshold {
+      filter          = "resource.type = \"gce_instance\" AND metric.type = \"logging.googleapis.com/user/${google_logging_metric.njt_daily_quota_exhausted[0].name}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+    }
+  }
+
+  notification_channels = [google_monitoring_notification_channel.email[0].name]
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  depends_on = [
+    google_project_service.apis["monitoring.googleapis.com"],
+    time_sleep.wait_njt_quota_metric,
+  ]
+}
+
 # Alert policies - data disk utilization on the persistent disk.
 # Backed by google_logging_metric.data_disk_usage_percent (see metrics.tf),
 # populated by SchedulerService.check_resource_usage every 15 minutes.

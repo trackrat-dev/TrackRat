@@ -11,6 +11,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
+from trackrat.collectors.njt.client import get_njt_quota_status
 from trackrat.db.engine import get_db
 from trackrat.models.database import DiscoveryRun, TrainJourney
 from trackrat.services.departure import ALL_DATA_SOURCES
@@ -139,6 +140,22 @@ async def health_check(
         }
     except Exception as e:
         health_status["checks"]["discovery"] = {"status": "unhealthy", "error": str(e)}
+
+    # NJT daily-quota latch (issue #2195). While an endpoint is latched every
+    # call to it is skipped until the next ET midnight, yet discovery and
+    # data_freshness keep reporting healthy, because mark_refresh_attempted
+    # still advances last_updated_at. That let a week of getTrainStopList
+    # exhaustion pass unnoticed. The check is a `warning` so /health degrades.
+    # /health/ready is left alone: a MIG restart would wipe the in-memory latch
+    # and spend the next request re-tripping it.
+    quota_latched = get_njt_quota_status()
+    health_status["checks"]["njt_quota"] = {
+        "status": "warning" if quota_latched else "healthy",
+        "exhausted_endpoints": {
+            endpoint: reset_at.isoformat()
+            for endpoint, reset_at in sorted(quota_latched.items())
+        },
+    }
 
     # GTFS static feed freshness.
     #
