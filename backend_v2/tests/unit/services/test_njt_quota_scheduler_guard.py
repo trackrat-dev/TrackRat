@@ -13,6 +13,7 @@ queued job is observable through ``get_jobs()``. Each "latched" test is paired
 with the same seed while unlatched, proving the seed would otherwise be queued.
 """
 
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -32,10 +33,7 @@ from tests.unit.services.test_periodic_update_selection import (
     _scheduled_train_ids,
 )
 from trackrat.collectors.njt import client as client_module
-from trackrat.collectors.njt.client import (
-    NJTransitCooldownError,
-    NJTransitQuotaExhaustedError,
-)
+from trackrat.collectors.njt.client import NJTransitClient
 from trackrat.collectors.njt.journey import JourneyCollector
 from trackrat.utils.time import now_et
 
@@ -234,18 +232,25 @@ async def test_batch_collection_queues_nothing_while_latched(db_session):
 # --- skip logging level ----------------------------------------------------
 
 
-class _QuotaLatchedNJTClient(_UpstreamErrorNJTClient):
-    """What the client raises, without calling NJT, while the latch is set."""
+@asynccontextmanager
+async def _njt_client_for(case: str, settings) -> AsyncIterator[object]:
+    """The client a skip case sees.
 
-    async def get_train_stop_list(self, train_id: str) -> None:
-        self.calls.append(train_id)
-        raise NJTransitQuotaExhaustedError(f"{STOP_LIST} daily quota exhausted")
-
-
-class _CooldownNJTClient(_UpstreamErrorNJTClient):
-    async def get_train_stop_list(self, train_id: str) -> None:
-        self.calls.append(train_id)
-        raise NJTransitCooldownError("NJT upstream cooldown active")
+    "quota" and "cooldown" use the real ``NJTransitClient`` with the
+    process-wide latch or 5xx cooldown armed, so the real ``_make_request``
+    raises before any request leaves the process. "real-upstream-error" needs
+    NJT itself to fail, which no local state can produce, so it keeps the
+    shared HTTP-error double from the #1827 freshness tests.
+    """
+    if case == "real-upstream-error":
+        yield _UpstreamErrorNJTClient()
+        return
+    if case == "quota":
+        _latch_stop_list()
+    else:
+        client_module._njt_cooldown_until = time.monotonic() + 60
+    async with NJTransitClient(settings) as client:
+        yield client
 
 
 def _event_calls(mock, event: str) -> list:
@@ -253,36 +258,38 @@ def _event_calls(mock, event: str) -> list:
 
 
 @pytest.mark.parametrize(
-    "client_cls, expected_level",
+    "case, expected_level",
     [
-        (_QuotaLatchedNJTClient, "debug"),
-        (_CooldownNJTClient, "debug"),
-        (_UpstreamErrorNJTClient, "warning"),
+        ("quota", "debug"),
+        ("cooldown", "debug"),
+        ("real-upstream-error", "warning"),
     ],
-    ids=["quota", "cooldown", "real-upstream-error"],
 )
 @pytest.mark.asyncio
 async def test_scheduler_skip_log_level(
-    db_session, test_settings, client_cls, expected_level
+    db_session, test_settings, case, expected_level
 ):
     """Skips that never called NJT are debug; real upstream failures stay warning."""
     await _persist_journey(
         db_session, train_id="4101", last_updated_at=now_et() - timedelta(hours=1)
     )
     service = scheduler_module.SchedulerService(test_settings)
-    service.njt_client = client_cls()
 
-    with (
-        patch.object(scheduler_module.logger, "debug") as debug,
-        patch.object(scheduler_module.logger, "warning") as warning,
-    ):
-        result = await service._collect_single_njt_journey_safe("4101", now_et().date())
+    async with _njt_client_for(case, test_settings) as client:
+        service.njt_client = client
+        with (
+            patch.object(scheduler_module.logger, "debug") as debug,
+            patch.object(scheduler_module.logger, "warning") as warning,
+        ):
+            result = await service._collect_single_njt_journey_safe(
+                "4101", now_et().date()
+            )
 
     by_level = {
         "debug": _event_calls(debug, "train_upstream_error_skipped_sync"),
         "warning": _event_calls(warning, "train_upstream_error_skipped_sync"),
     }
-    print(f"{client_cls.__name__}: result={result} logged={by_level}")
+    print(f"{case}: result={result} logged={by_level}")
     assert len(by_level[expected_level]) == 1
     other = "warning" if expected_level == "debug" else "debug"
     assert by_level[other] == []
@@ -291,33 +298,34 @@ async def test_scheduler_skip_log_level(
 
 
 @pytest.mark.parametrize(
-    "client_cls, expected_level",
+    "case, expected_level",
     [
-        (_QuotaLatchedNJTClient, "debug"),
-        (_CooldownNJTClient, "debug"),
-        (_UpstreamErrorNJTClient, "warning"),
+        ("quota", "debug"),
+        ("cooldown", "debug"),
+        ("real-upstream-error", "warning"),
     ],
-    ids=["quota", "cooldown", "real-upstream-error"],
 )
 @pytest.mark.asyncio
-async def test_collector_skip_log_level(db_session, client_cls, expected_level):
+async def test_collector_skip_log_level(
+    db_session, test_settings, case, expected_level
+):
     journey = await _persist_journey(
         db_session, train_id="4201", last_updated_at=now_et() - timedelta(hours=1)
     )
-    collector = JourneyCollector(client_cls())
-
     before = now_et()
-    with (
-        patch.object(journey_module.logger, "debug") as debug,
-        patch.object(journey_module.logger, "warning") as warning,
-    ):
-        await collector.collect_journey_details(db_session, journey)
+    async with _njt_client_for(case, test_settings) as client:
+        collector = JourneyCollector(client)
+        with (
+            patch.object(journey_module.logger, "debug") as debug,
+            patch.object(journey_module.logger, "warning") as warning,
+        ):
+            await collector.collect_journey_details(db_session, journey)
 
     by_level = {
         "debug": _event_calls(debug, "train_upstream_error_skipped"),
         "warning": _event_calls(warning, "train_upstream_error_skipped"),
     }
-    print(f"{client_cls.__name__}: logged={by_level}")
+    print(f"{case}: logged={by_level}")
     assert len(by_level[expected_level]) == 1
     other = "warning" if expected_level == "debug" else "debug"
     assert by_level[other] == []
