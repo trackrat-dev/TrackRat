@@ -808,8 +808,8 @@ class TestDepartureServiceIntegration:
 
         # API returns 2 NJT + 2 Amtrak trains
         mock_items = [
-            {"TRAIN_ID": "3840", "DESTINATION": "Trenton", "STOPS": []},
-            {"TRAIN_ID": "3842", "DESTINATION": "Trenton", "STOPS": []},
+            {"TRAIN_ID": "3840", "DESTINATION": "Trenton Transit Ctr", "STOPS": []},
+            {"TRAIN_ID": "3842", "DESTINATION": "Trenton Transit Ctr", "STOPS": []},
             {"TRAIN_ID": "A2150", "DESTINATION": "Boston", "STOPS": []},
             {"TRAIN_ID": "A2160", "DESTINATION": "Washington", "STOPS": []},
         ]
@@ -828,18 +828,21 @@ class TestDepartureServiceIntegration:
                 db_session, "NY", now_et().date(), skip_individual_refresh=True
             )
 
-        # Verify only NJT trains were updated
-        updated = await db_session.execute(
-            select(TrainJourney).where(
-                and_(
-                    TrainJourney.data_source == "NJT",
-                    TrainJourney.update_count > 1,
-                )
-            )
+        # The NJT rows took the board's destination; the Amtrak items matched
+        # no row and created none.
+        journeys = list(
+            (await db_session.execute(select(TrainJourney).order_by(TrainJourney.id)))
+            .scalars()
+            .all()
         )
-        updated_journeys = list(updated.scalars().all())
-        assert len(updated_journeys) == 2
-        assert all(j.train_id in njt_ids for j in updated_journeys)
+        print(
+            "after refresh: "
+            f"{[(j.train_id, j.destination, j.update_count) for j in journeys]}"
+        )
+        assert sorted(j.train_id for j in journeys) == njt_ids
+        assert all(j.destination == "Trenton Transit Ctr" for j in journeys)
+        # Empty STOPS update no times, so they don't count as an update (#2197).
+        assert all(j.update_count == 1 for j in journeys)
 
     async def test_bulk_refresh_empty_api_response(self, db_session: AsyncSession):
         """Test that station refresh handles empty API response gracefully."""

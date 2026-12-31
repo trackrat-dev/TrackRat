@@ -24,6 +24,7 @@ from sqlalchemy.orm import selectinload
 from trackrat.collectors.njt.journey import JourneyCollector
 from trackrat.models.api import NJTransitStopData, NJTransitTrainData
 from trackrat.models.database import JourneyStop, TrainJourney
+import trackrat.services.departure as departure_module
 from trackrat.services.departure import DepartureService
 from trackrat.utils.time import now_et
 
@@ -261,9 +262,13 @@ async def test_bulk_refresh_updates_changed_top_level_track_and_preserves_assign
     assert stops["NY"].track == "7"
     assert stops["MW"].track == "2"
 
-    # Age last_updated_at past the 60s station gate, then deliver a board track change.
+    # Age last_updated_at and the board's bulk-refresh cooldown past the 60s
+    # station gate (#2197), then deliver a board track change.
     journey.last_updated_at = now_et() - timedelta(minutes=2)
     await db_session.commit()
+    departure_module._njt_board_refreshed_at["NY"] -= (
+        departure_module.NJT_BOARD_REFRESH_COOLDOWN_SECONDS + 1
+    )
 
     with patch(
         "trackrat.services.departure.NJTransitClient",

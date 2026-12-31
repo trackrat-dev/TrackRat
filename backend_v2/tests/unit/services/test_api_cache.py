@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
+from trackrat.config.stations import canonical_station_code
 from trackrat.models.api import (
     AggregateStats,
     HistoricalRouteInfo,
@@ -638,6 +639,25 @@ class TestApiCacheService:
                 store_call = mock_store.call_args_list[i]
                 assert store_call.kwargs["endpoint"] == "/api/v2/trains/departures"
                 assert store_call.kwargs["ttl_seconds"] == 120
+
+            # Stored under the canonical codes trains.py reads with (#2197):
+            # PHO, PNK and SL01 entries were written under keys no read used.
+            stored_stations = [
+                code
+                for store_call in mock_store.call_args_list
+                for code in (
+                    store_call.kwargs["params"]["from_station"],
+                    store_call.kwargs["params"]["to_station"],
+                )
+                if code
+            ]
+            non_canonical = sorted(
+                {c for c in stored_stations if canonical_station_code(c) != c}
+            )
+            print(f"non-canonical precompute station codes: {non_canonical}")
+            assert non_canonical == []
+            assert {"HB", "NP", "SA31"} <= set(stored_stations)
+            assert not {"PHO", "PNK", "SL01"} & set(stored_stations)
 
     @pytest.mark.asyncio
     async def test_precompute_departure_handles_errors(self, cache_service, mock_db):
