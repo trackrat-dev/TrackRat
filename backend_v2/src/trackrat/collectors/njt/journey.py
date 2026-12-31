@@ -18,6 +18,7 @@ from trackrat.collectors.njt.capacity import apply_njt_capacity
 from trackrat.collectors.njt.client import (
     NJTransitAPIError,
     NJTransitClient,
+    NJTransitCooldownError,
     NJTransitNullDataError,
     TrainNotFoundError,
 )
@@ -934,7 +935,14 @@ class JourneyCollector:
                 # a different problem — the upstream-5xx cooldown in client.py
                 # (#2007) — and expiring live trains is not a substitute for it.
                 mark_refresh_attempted(journey)
-                logger.warning(
+                # A cooldown or quota skip never called NJT, and repeats for
+                # every train until it lifts: debug, not warning (#2196).
+                log = (
+                    logger.debug
+                    if isinstance(e, NJTransitCooldownError)
+                    else logger.warning
+                )
+                log(
                     "train_upstream_error_skipped",
                     train_id=journey.train_id,
                     journey_id=journey.id,
