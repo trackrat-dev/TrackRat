@@ -100,6 +100,21 @@ def reset_njt_upstream_cooldown():
 
 
 @pytest.fixture(autouse=True)
+def reset_njt_board_refresh_cooldown():
+    """Reset the per-board getTrainSchedule cooldown around each test.
+
+    ``services.departure`` records each NJT board's last bulk refresh
+    process-wide (issue #2197), so a test refreshing "NY" would otherwise put
+    the next test's first "NY" refresh inside the 60s cooldown.
+    """
+    from trackrat.services import departure as departure_module
+
+    departure_module._njt_board_refreshed_at.clear()
+    yield
+    departure_module._njt_board_refreshed_at.clear()
+
+
+@pytest.fixture(autouse=True)
 def reset_amtrak_client_state():
     """Reset the Amtrak client's process-global cache, cooldown, and lock around each test.
 

@@ -146,10 +146,12 @@ class TestBulkRefreshEmptyStops:
                 f"but was bumped to {journey.last_updated_at}"
             )
 
-            # update_count SHOULD be incremented (tracks refresh attempts)
+            # update_count is NOT incremented: an item with empty STOPS updates
+            # no times, and counting it inflated update_count past 1,500 per
+            # train by 06:24 ET at hub boards (issue #2197)
             assert (
-                journey.update_count == 1
-            ), f"update_count should be 1 (attempt counted), got {journey.update_count}"
+                journey.update_count == 0
+            ), f"update_count should stay 0 (no stop data), got {journey.update_count}"
 
             # has_complete_journey should NOT be set
             assert (

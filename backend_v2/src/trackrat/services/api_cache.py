@@ -16,6 +16,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
+from trackrat.config.stations import canonical_station_code
 from trackrat.db.engine import get_session
 from trackrat.models.api import CongestionMapResponse
 from trackrat.models.database import CachedApiResponse
@@ -549,8 +550,18 @@ class ApiCacheService:
 
         # Generate both hide_departed variants for each route
         # Include data_sources key to match the cache lookup in trains.py
+        # Keyed by canonical codes, the way trains.py looks entries up: the
+        # PHO, PNK and SL01 entries were stored under codes no read ever used
+        # (issue #2197).
         popular_routes: list[dict[str, Any]] = []
-        for route in base_routes:
+        for base_route in base_routes:
+            to_station = base_route["to_station"]
+            route = {
+                "from_station": canonical_station_code(base_route["from_station"]),
+                "to_station": (
+                    canonical_station_code(to_station) if to_station else None
+                ),
+            }
             # hide_departed=false (web/default)
             popular_routes.append(
                 {

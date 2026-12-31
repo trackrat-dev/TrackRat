@@ -375,8 +375,36 @@ def _destination_prefix(destination: str | None) -> str:
 
 
 # Tracks station codes currently being refreshed in background tasks.
-# Prevents duplicate concurrent JIT refreshes for the same station.
+# Prevents duplicate concurrent JIT refreshes for the same station. Keyed on
+# the NJT board code (``njt_board_station_code``), so PHO and HB share a slot.
 _refreshing_stations: set[str] = set()
+
+# Minimum seconds between two getTrainSchedule calls for one NJT board in this
+# process (issue #2197). The DB staleness check that gates the refresh cannot
+# provide this: the bulk pass stamps only the trains on NJT's board, and rows it
+# never stamps (later in the day, empty STOPS, trains no longer listed) keep
+# that check true all day, so every board view and precompute route re-called
+# getTrainSchedule for the same station.
+NJT_BOARD_REFRESH_COOLDOWN_SECONDS = 60.0
+
+# time.monotonic() of each NJT board's last successful getTrainSchedule call.
+_njt_board_refreshed_at: dict[str, float] = {}
+
+
+def njt_board_station_code(station_code: str) -> str | None:
+    """The NJT code whose getTrainSchedule board serves ``station_code``.
+
+    PATH's Hoboken (PHO) and Newark (PNK) share an equivalence group with one
+    NJT station, whose board they read; asking NJT for "PHO" spends a call on a
+    code NJT does not know. Returns None when no equivalent code is an NJT
+    station, so callers skip the NJT refresh. An NJT code maps to itself:
+    Secaucus's SE, TS and SC are separate NJT boards and stay distinct.
+    """
+    for code in expand_station_codes(station_code):
+        if code in NJT_STATION_NAMES:
+            return code
+    return None
+
 
 # Strong references to background tasks to prevent GC before completion.
 # asyncio.create_task only holds a weak reference; without this set, tasks
@@ -988,27 +1016,30 @@ class DepartureService:
         # filter, we run the refresh inline so the user sees them immediately.
         jit_start = time.perf_counter()
         jit_ran_inline = False
-        if "NJT" in allowed_sources:
+        njt_board_code = (
+            njt_board_station_code(from_station) if "NJT" in allowed_sources else None
+        )
+        if njt_board_code is not None:
             # skip_inline_refresh is tested first so an opting-out caller also
             # avoids the _has_imminent_scheduled_njt probe — one query per board,
             # and trip search issues up to 13 of them (issue #1793).
             if (
                 not skip_inline_refresh
                 and target_date == today
-                and from_station not in _refreshing_stations
+                and njt_board_code not in _refreshing_stations
                 and await self._has_imminent_scheduled_njt(
                     db, from_station, target_date
                 )
             ):
                 jit_ran_inline = await self._run_inline_jit_refresh(
-                    from_station,
+                    njt_board_code,
                     target_date,
                     hide_departed,
                 )
             if not jit_ran_inline:
                 await self._maybe_trigger_background_refresh(
                     db,
-                    from_station,
+                    njt_board_code,
                     target_date,
                     skip_individual_refresh,
                     hide_departed,
@@ -2233,6 +2264,18 @@ class DepartureService:
             hide_departed: If True, skip refreshing past trains since they won't be
                 shown in the response anyway.
         """
+        # The bulk pass runs at most once per NJT_BOARD_REFRESH_COOLDOWN_SECONDS
+        # per board (issue #2197). Inside the cooldown only the second pass can
+        # still be due, so a caller that skips it has nothing left to do.
+        last_board_refresh = _njt_board_refreshed_at.get(station_code)
+        board_due = (
+            last_board_refresh is None
+            or time.monotonic() - last_board_refresh
+            >= NJT_BOARD_REFRESH_COOLDOWN_SECONDS
+        )
+        if not board_due and (skip_individual_refresh or hide_departed):
+            logger.debug("station_board_refresh_cooldown", station_code=station_code)
+            return
 
         # Check if station data needs refresh (60 second staleness)
         cutoff_time = now_et() - timedelta(seconds=60)
@@ -2259,14 +2302,22 @@ class DepartureService:
         # Refresh entire station using getTrainSchedule (with embedded STOPS)
         njt_client = NJTransitClient()
         try:
-            schedule_data = await njt_client.get_train_schedule_with_stops(station_code)
-
-            train_items = schedule_data.get("ITEMS") or []
-            logger.info(
-                "station_refresh_retrieved",
-                station_code=station_code,
-                train_count=len(train_items),
-            )
+            train_items: list[dict[str, Any]] = []
+            if board_due:
+                schedule_data = await njt_client.get_train_schedule_with_stops(
+                    station_code
+                )
+                _njt_board_refreshed_at[station_code] = time.monotonic()
+                train_items = schedule_data.get("ITEMS") or []
+                logger.info(
+                    "station_refresh_retrieved",
+                    station_code=station_code,
+                    train_count=len(train_items),
+                )
+            else:
+                logger.debug(
+                    "station_board_refresh_cooldown", station_code=station_code
+                )
 
             # Extract all train IDs for bulk loading
             train_ids = []
@@ -2278,11 +2329,12 @@ class DepartureService:
                         empty_stops_train_ids.add(train_id)
 
             if not train_ids:
-                logger.info(
-                    "station_refresh_complete",
-                    station_code=station_code,
-                    updated_trains=0,
-                )
+                if board_due:
+                    logger.info(
+                        "station_refresh_complete",
+                        station_code=station_code,
+                        updated_trains=0,
+                    )
                 # Don't return early - still need to check for stale journeys
                 # that weren't in the bulk refresh (second pass)
             else:
@@ -2355,8 +2407,6 @@ class DepartureService:
                         # Clean color value (remove trailing spaces)
                         if backcolor := train_data.get("BACKCOLOR"):
                             journey.line_color = backcolor.strip()
-                        journey.update_count = (journey.update_count or 0) + 1
-
                         # Update stops from embedded STOPS data.
                         # Only mark fresh (last_updated_at) when STOPS are
                         # actually populated — otherwise the second-pass
@@ -2364,6 +2414,9 @@ class DepartureService:
                         # and the train permanently shows null real-time times.
                         stops_data = train_data.get("STOPS") or []
                         if stops_data:
+                            # Counted only when the board carried stop data: an
+                            # item with empty STOPS updates no times (#2197).
+                            journey.update_count = (journey.update_count or 0) + 1
                             await self._update_stops_from_embedded_data(
                                 db,
                                 journey,
