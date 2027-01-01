@@ -498,7 +498,7 @@ class TestJITIntegrationScenarios:
 
         service = JustInTimeUpdateService(njt_client=mock_njt_client)
 
-        # Start with incomplete journey (which always needs refresh)
+        # Start with an incomplete journey last attempted past the refresh floor
         journey = Mock(spec=TrainJourney)
         journey.train_id = "1234"
         journey.data_source = "NJT"
@@ -507,7 +507,9 @@ class TestJITIntegrationScenarios:
         journey.is_completed = False
         journey.is_cancelled = False
         journey.is_expired = False
-        journey.last_updated_at = datetime.now(UTC)  # Fresh but incomplete
+        journey.last_updated_at = datetime.now(UTC) - timedelta(
+            seconds=MIN_REFRESH_AGE_SECONDS + 5
+        )  # Fresh by staleness, but incomplete
         journey.api_error_count = 0
 
         mock_db.scalar.return_value = journey
