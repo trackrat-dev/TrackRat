@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from trackrat.collectors.njt.client import NJTransitClient
 from trackrat.models.database import TrainJourney
-from trackrat.services.jit import JustInTimeUpdateService
+from trackrat.services.jit import MIN_REFRESH_AGE_SECONDS, JustInTimeUpdateService
 from trackrat.settings import Settings
 
 
@@ -173,11 +173,45 @@ class TestJustInTimeUpdateService:
         assert jit_service.needs_refresh(sample_journey) is False
 
     def test_needs_refresh_for_incomplete_journey(self, jit_service, sample_journey):
-        """Test that incomplete journeys always need refresh."""
+        """Incomplete journeys refresh once past the floor, even if otherwise fresh."""
         sample_journey.has_complete_journey = False
-        sample_journey.last_updated_at = datetime.now(UTC)  # Even if fresh
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(
+            seconds=MIN_REFRESH_AGE_SECONDS + 5
+        )
 
         assert jit_service.needs_refresh(sample_journey) is True
+
+    def test_incomplete_journey_within_floor_not_refreshed(
+        self, jit_service, sample_journey
+    ):
+        """Issue #2198: a just-attempted incomplete journey is not re-fetched."""
+        sample_journey.has_complete_journey = False
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(seconds=2)
+
+        assert jit_service.needs_refresh(sample_journey) is False
+
+    def test_force_refresh_bypasses_staleness_past_floor(
+        self, jit_service, sample_journey
+    ):
+        """Forced refresh ignores the 60s staleness threshold but not the floor."""
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(
+            seconds=MIN_REFRESH_AGE_SECONDS + 5
+        )
+        assert jit_service.needs_refresh(sample_journey) is False
+        assert jit_service.needs_refresh(sample_journey, force_refresh=True) is True
+
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(seconds=2)
+        assert jit_service.needs_refresh(sample_journey, force_refresh=True) is False
+
+    @pytest.mark.parametrize("flag", ["is_completed", "is_cancelled", "is_expired"])
+    def test_force_refresh_respects_lifecycle_guard(
+        self, jit_service, sample_journey, flag
+    ):
+        """Issue #2198: forced refresh never touches a finished journey."""
+        setattr(sample_journey, flag, True)
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(minutes=10)
+
+        assert jit_service.needs_refresh(sample_journey, force_refresh=True) is False
 
     def test_needs_refresh_for_completed_journey(self, jit_service, sample_journey):
         """Test that completed journeys don't need refresh."""
@@ -304,8 +338,8 @@ class TestJustInTimeUpdateService:
         self, jit_service, mock_db, sample_journey
     ):
         """Test force refresh even when data is fresh."""
-        # Make journey fresh
-        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(seconds=10)
+        # Fresh by the 60s threshold, but past the forced-refresh floor
+        sample_journey.last_updated_at = datetime.now(UTC) - timedelta(seconds=30)
         mock_db.scalar.return_value = sample_journey
 
         mock_collector = AsyncMock()
