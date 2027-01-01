@@ -20,7 +20,7 @@ least one automatic writer that can clear it (see the invariant below):
 
 | Flag | Meaning | Set by | Cleared by | Blocks |
 |---|---|---|---|---|
-| `is_expired` | Row abandoned (feed lost the train / sustained mismatch) | 3-strike not-found / sustained-mismatch backstops in collectors | NJT: discovery reactivation (`reactivated_expired_train`). Amtrak: reobservation via JIT refresh, or the batch requeue of expired rows (#1500). SEPTA: a valid nonempty feed snapshot or successful JIT refresh reobserves omission-expired journeys. GTFS-RT (SUBWAY, LIRR, MNR, BART, MBTA, Metra): reobservation in `_process_trip` or JIT `collect_journey_details` via `mta_common.update_journey_metadata` for non-completed, non-cancelled journeys (#1982, #2088). | JIT (`needs_refresh`), background collection candidacy |
+| `is_expired` | Row abandoned (feed lost the train / sustained mismatch) | 3-strike not-found / sustained-mismatch backstops in collectors | NJT: discovery reactivation (`reactivated_expired_train`). Amtrak: the batch requeue of expired rows (#1500) — JIT never refreshes an expired row, even with `refresh=true` (#2198). SEPTA: a valid nonempty feed snapshot or successful JIT refresh reobserves omission-expired journeys. GTFS-RT (SUBWAY, LIRR, MNR, BART, MBTA, Metra): reobservation in `_process_trip` or JIT `collect_journey_details` via `mta_common.update_journey_metadata` for non-completed, non-cancelled journeys (#1982, #2088). | JIT (`needs_refresh`), background collection candidacy |
 | `is_completed` | Run finished | Terminal-arrival detection; completion-on-expiry backstops (GTFS-RT: `mta_common.expire_unseen_journey` when the last live estimate is within `UNSEEN_COMPLETION_GRACE`, #2001); Amtrak `trainState == "Terminated"` | Nothing (final state) | JIT, batch collection, Live Activity updates end |
 | `is_cancelled` | Run annulled | NJT: API `STOP_STATUS` (all stops or terminal cancelled). Amtrak: `trainState == "Cancelled"` | Amtrak: reobservation. **NJT: nothing — known one-way door, issue #1498** | JIT, all scheduler NJT update queries, discovery fuzzy re-match |
 | `api_error_count` | Strike counter toward expiry | Incremented on not-found / mismatch | Reset on any successful fetch/reobservation (all collectors and paths that use it) | ≥3 triggers the expiry backstops |
@@ -32,6 +32,14 @@ door: one transient feed gap or data glitch strands the row for its lifetime
 shape shipped four times (#1115, #1489, #1498, #1500) before it was named.
 When adding a new gate to `JustInTimeUpdateService.needs_refresh` or a new
 scheduler candidate filter, identify the clearer first.
+
+`needs_refresh` also applies a `MIN_REFRESH_AGE_SECONDS` (15s) floor to the
+two paths that otherwise bypass staleness — `force_refresh` and
+`has_complete_journey=False` — so `?refresh=true` and an NJT train whose stop
+list never completes cannot call `getTrainStopList` on every request. NJT JIT
+refreshes take the journey lock before collecting and re-check `needs_refresh`
+on the re-read committed row, so concurrent requests coalesce (#2198). The
+floor sits well under the ~60s Live Activity track poll.
 
 SEPTA omission strikes are reconciled only from a successfully fetched,
 nonempty whole-system snapshot. HTTP, network, and protobuf failures and

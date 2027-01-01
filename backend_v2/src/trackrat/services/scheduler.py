@@ -3892,9 +3892,8 @@ class SchedulerService:
                                         )
                                         break
 
-                            if (
-                                force_refresh_for_track
-                                or self.jit_service.needs_refresh(journey)
+                            if self.jit_service.needs_refresh(
+                                journey, force_refresh=force_refresh_for_track
                             ):
                                 logger.info(
                                     "live_activity_journey_stale",

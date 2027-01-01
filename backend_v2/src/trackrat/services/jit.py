@@ -29,6 +29,7 @@ from trackrat.collectors.wmata.collector import WMATACollector
 from trackrat.db.engine import retry_on_deadlock
 from trackrat.models.database import TrainJourney
 from trackrat.settings import get_settings
+from trackrat.utils.locks import acquire_njt_journey_lock
 from trackrat.utils.time import (
     is_stale,
     now_et,
@@ -37,6 +38,13 @@ from trackrat.utils.time import (
 )
 
 logger = get_logger(__name__)
+
+# Minimum age before a forced or incomplete-journey refresh may call upstream
+# again (issue #2198). Without it `?refresh=true` and NJT trains whose stop
+# list keeps returning no data (`has_complete_journey` never flips) called
+# getTrainStopList on every request. Well under the ~60s Live Activity track
+# poll, which forces a refresh every cycle and must still get through.
+MIN_REFRESH_AGE_SECONDS = 15
 
 
 class JustInTimeUpdateService:
@@ -316,7 +324,7 @@ class JustInTimeUpdateService:
             return None
 
         # Check if data needs refresh
-        needs_refresh = force_refresh or self.needs_refresh(journey)
+        needs_refresh = self.needs_refresh(journey, force_refresh=force_refresh)
 
         if needs_refresh:
             logger.info(
@@ -336,11 +344,35 @@ class JustInTimeUpdateService:
                 # After rollback, we must re-query the journey since ORM objects are detached
                 async def do_refresh() -> TrainJourney | None:
                     # Re-query journey to get fresh state after potential rollback
-                    fresh_journey = await session.scalar(stmt)
+                    fresh_journey: TrainJourney | None = await session.scalar(stmt)
                     if not fresh_journey:
                         raise ValueError(
                             f"Journey {train_id} disappeared during refresh"
                         )
+                    if fresh_journey.data_source == "NJT":
+                        # Coalesce concurrent single-train requests: wait out
+                        # any writer holding this journey, then re-read the
+                        # committed row and skip if that writer just refreshed
+                        # it (issue #2198).
+                        await acquire_njt_journey_lock(
+                            session, fresh_journey.train_id, fresh_journey.journey_date
+                        )
+                        fresh_journey = await session.scalar(
+                            stmt.execution_options(populate_existing=True)
+                        )
+                        if not fresh_journey:
+                            raise ValueError(
+                                f"Journey {train_id} disappeared during refresh"
+                            )
+                        if not self.needs_refresh(
+                            fresh_journey, force_refresh=force_refresh
+                        ):
+                            logger.info(
+                                "journey_refresh_coalesced",
+                                train_id=train_id,
+                                journey_id=fresh_journey.id,
+                            )
+                            return fresh_journey
                     collector = await self.get_collector_for_journey(fresh_journey)
                     if collector is None:
                         # Schedule-only source (e.g., PATCO) - no JIT refresh available
@@ -433,11 +465,13 @@ class JustInTimeUpdateService:
     }
     _HIGH_FREQ_STALENESS_SECONDS = 240  # 4 min; SEPTA RR collects every 2 min
 
-    def needs_refresh(self, journey: TrainJourney) -> bool:
+    def needs_refresh(self, journey: TrainJourney, force_refresh: bool = False) -> bool:
         """Determine if a journey needs a data refresh.
 
         Args:
             journey: Journey to check
+            force_refresh: Caller wants a refresh even if the data looks fresh;
+                still subject to the lifecycle guard and MIN_REFRESH_AGE_SECONDS
 
         Returns:
             True if data should be refreshed
@@ -446,12 +480,15 @@ class JustInTimeUpdateService:
         if journey.is_completed or journey.is_cancelled or journey.is_expired:
             return False
 
-        # Always refresh if no complete journey data
-        if not journey.has_complete_journey:
+        # Never refreshed (or attempted) yet
+        if journey.last_updated_at is None:
             return True
 
-        # Check staleness
-        if journey.last_updated_at is None:
+        # Floor for the paths that otherwise bypass staleness (issue #2198)
+        if not is_stale(journey.last_updated_at, MIN_REFRESH_AGE_SECONDS):
+            return False
+
+        if force_refresh or not journey.has_complete_journey:
             return True
 
         # High-frequency collector sources use longer staleness to avoid
