@@ -16,7 +16,10 @@ serving, which only a live probe (the line-coverage sweep) can see.
 """
 
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1285,3 +1288,89 @@ def test_empty_board_ran_recently_warn_is_evening_only(
         assert not calls, f"recent-departures queried outside the gate: {calls}"
     else:
         assert any("/trains/recent-departures?" in c for c in calls), calls
+
+
+# --- Phase 2 interpreter (#2200) ---
+#
+# route_topology imports trackrat.config.* (and, through the package, settings.py's
+# pydantic), so under bare system python3 the random-route picker failed to import
+# and Phase 2 was silently skipped. backend_python runs it in backend_v2's Poetry
+# virtualenv when poetry is available, else falls back to bare python3.
+
+REPO_ROOT = E2E_SCRIPT.parents[1]
+POETRY = shutil.which("poetry")
+# Prints which interpreter ran and whether the picker's import resolves there.
+PROBE = (
+    "import sys\n"
+    "try:\n"
+    "    import trackrat.config.route_topology as rt\n"
+    "    n = len(rt.get_routes_for_data_source('NJT'))\n"
+    "except ImportError as e:\n"
+    "    n = repr(e)\n"
+    "print(sys.prefix)\n"
+    "print(n)"
+)
+
+
+def _bare_python_bin(tmp_path: Path) -> Path:
+    """A PATH dir whose only python3 is the base (non-venv) interpreter."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    base = Path(sys.base_prefix) / "bin" / "python3"
+    assert base.exists(), f"base interpreter missing: {base}"
+    (bin_dir / "python3").symlink_to(base)
+    return bin_dir
+
+
+def _run_backend_python(repo_root: Path, path: str) -> tuple[int, list[str]]:
+    script = f'REPO_ROOT="{repo_root}"\n{_shell_function("backend_python")}\n'
+    script += f"backend_python -c {shlex.quote(PROBE)}\n"
+    env = {"PATH": path, "HOME": os.environ.get("HOME", "/tmp")}
+    proc = subprocess.run(
+        ["/bin/bash", "-c", script], capture_output=True, text=True, env=env
+    )
+    print(f"PATH={path}\nrc={proc.returncode}\nstdout:\n{proc.stdout}")
+    print(f"stderr:\n{proc.stderr}")
+    return proc.returncode, proc.stdout.splitlines()
+
+
+@pytest.mark.skipif(POETRY is None, reason="poetry not on PATH")
+def test_backend_python_runs_the_picker_in_the_poetry_venv(tmp_path: Path) -> None:
+    """With poetry available, route_topology imports even though the only bare
+    python3 on PATH cannot see the backend."""
+    bare = _bare_python_bin(tmp_path)
+    rc, out = _run_backend_python(REPO_ROOT, f"{bare}:{Path(POETRY).parent}")
+    assert rc == 0
+    prefix, njt_routes = out[-2], out[-1]
+    assert prefix != sys.base_prefix, "ran bare python3, not the Poetry venv"
+    assert njt_routes.isdigit() and int(njt_routes) > 0, njt_routes
+
+
+def test_backend_python_falls_back_to_python3_without_poetry(tmp_path: Path) -> None:
+    """No poetry on PATH: the bare python3 runs, and the import error surfaces so
+    the caller's fail-soft 'Skipping random routes' branch is taken."""
+    bare = _bare_python_bin(tmp_path)
+    rc, out = _run_backend_python(REPO_ROOT, str(bare))
+    assert rc == 0
+    assert out[-2] == sys.base_prefix, f"expected bare python3, ran {out[-2]}"
+    assert "ModuleNotFoundError" in out[-1], out[-1]
+
+
+@pytest.mark.skipif(POETRY is None, reason="poetry not on PATH")
+def test_backend_python_falls_back_when_the_venv_cannot_import_trackrat(
+    tmp_path: Path,
+) -> None:
+    """poetry present but no backend project at REPO_ROOT: the probe fails and
+    bare python3 runs instead of poetry erroring out."""
+    bare = _bare_python_bin(tmp_path)
+    rc, out = _run_backend_python(tmp_path, f"{bare}:{Path(POETRY).parent}")
+    assert rc == 0
+    assert out[-2] == sys.base_prefix, f"expected bare python3, ran {out[-2]}"
+
+
+def test_random_route_picker_runs_through_backend_python() -> None:
+    """The Phase 2 call site uses backend_python, not bare python3."""
+    text = E2E_SCRIPT.read_text()
+    picker = re.search(r"^  if (\S+) -c \"\nimport random, importlib\.util", text, re.M)
+    assert picker, "Phase 2 random-route picker call site not found"
+    assert picker.group(1) == "backend_python", picker.group(0)

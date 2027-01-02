@@ -50,6 +50,19 @@ trap 'rm -rf "$TMPDIR"' EXIT
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# python3 with the backend importable. route_topology's package imports
+# (trackrat.config.*, and through it settings.py's pydantic) resolve only in
+# backend_v2's Poetry virtualenv, so run there when poetry can; otherwise fall
+# back to bare python3 and let the caller's import error surface (#2200).
+backend_python() {
+  if command -v poetry >/dev/null 2>&1 \
+    && poetry -C "$REPO_ROOT/backend_v2" run python3 -c 'import trackrat' >/dev/null 2>&1; then
+    poetry -C "$REPO_ROOT/backend_v2" run python3 "$@"
+  else
+    python3 "$@"
+  fi
+}
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -600,7 +613,7 @@ if [[ "$NO_RANDOM" != "true" ]]; then
   seed_arg=""
   if [[ -n "$SEED" ]]; then seed_arg="random.seed($SEED)"; fi
 
-  if python3 -c "
+  if backend_python -c "
 import random, importlib.util, os, sys, datetime
 root = '${REPO_ROOT}/backend_v2/src/trackrat/config'
 def _load(name):
